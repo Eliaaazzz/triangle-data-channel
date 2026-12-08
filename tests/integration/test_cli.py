@@ -1,0 +1,190 @@
+"""Everything as real programs: the three entry points, the demo script and a cloud crash.
+
+These tests start ``python -m cloud_service``, ``python -m robot`` and ``python -m user``
+exactly as a person would, and read their output.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+
+import pytest
+
+from demo import ROOT, ManagedProcess, free_port
+
+HOST = "127.0.0.1"
+ROBOT_ID = "jetbot-01"
+WAIT = 30.0
+SECRET = "cli-test-secret-0123456789abcdefg"
+QUIET = {"MESH_QUIET_HEARTBEATS": "1"}
+
+
+class Stage:
+    """Starts programs and stops whatever is still running when the test ends."""
+
+    def __init__(self) -> None:
+        self.port = free_port(HOST)
+        self.url = f"ws://{HOST}:{self.port}"
+        self._started: list[ManagedProcess] = []
+
+    def start(
+        self, label: str, module: str, *arguments: str, env: dict[str, str] | None = None
+    ) -> ManagedProcess:
+        process = ManagedProcess(label, module, arguments, env={**QUIET, **(env or {})}, echo=False)
+        self._started.append(process)
+        return process
+
+    def cloud(self, *extra: str, env: dict[str, str] | None = None) -> ManagedProcess:
+        flags = extra or ("--dev",)
+        cloud = self.start(
+            "cloud", "cloud_service", "--host", HOST, "--port", str(self.port), *flags, env=env
+        )
+        cloud.wait_for_line("cloud service listening", WAIT)
+        return cloud
+
+    def robot(self, cloud: ManagedProcess, env: dict[str, str] | None = None) -> ManagedProcess:
+        robot = self.start(
+            "robot", "robot", "--robot-id", ROBOT_ID, "--cloud-url", self.url, env=env
+        )
+        cloud.wait_for_line(f"robot {ROBOT_ID} registered", WAIT)
+        return robot
+
+    def user(self, *arguments: str, env: dict[str, str] | None = None) -> ManagedProcess:
+        return self.start("user", "user", "--cloud-url", self.url, *arguments, env=env)
+
+    def close(self) -> None:
+        for process in reversed(self._started):
+            process.kill()
+
+
+@pytest.fixture
+def stage() -> Iterator[Stage]:
+    stage = Stage()
+    try:
+        yield stage
+    finally:
+        stage.close()
+
+
+def text(process: ManagedProcess) -> str:
+    return "\n".join(process.lines)
+
+
+def test_the_demo_script_shows_every_step_of_the_brief() -> None:
+    script = "say hi player; sleep 1.2; forward; sleep 0.5; stop; quit"
+    result = subprocess.run(
+        [sys.executable, "demo.py", "--script", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    output = result.stdout
+    assert result.returncode == 0, output + result.stderr
+    # Robot -> Player and User: the sensor sample of the brief.
+    assert "player | " in output
+    assert f'RECV robot/{ROBOT_ID}/sensor from=robot seq=1 {{"state": 25.5}}' in output
+    # Player -> User: the processed sample of the brief.
+    assert f"RECV robot/{ROBOT_ID}/processed from=player seq=1" in output
+    assert '{"state": 25.5, "status": "normal"}' in output
+    # User -> Player: data published by the user reaches the Player.
+    player_lines = [line for line in output.splitlines() if line.startswith("player |")]
+    assert any('"note": "hi player"' in line for line in player_lines)
+    # User -> Robot: commands, executed through the JetBot style API.
+    assert f'RECV robot/{ROBOT_ID}/command from=user seq=1 {{"command": "forward"' in output
+    assert "forward(speed=0.50) -> motors left=+0.50 right=+0.50" in output
+    assert '{"command": "stop"}' in output
+    assert "stop() -> motors left=+0.00 right=+0.00" in output
+    assert "Stopped (confirmed idle)." in output
+    assert "exited with code 0" in output  # the Player left in order
+
+
+def test_list_connect_errors_and_exit_codes(stage: Stage) -> None:
+    unreachable = stage.user("list")
+    assert unreachable.wait(WAIT) == 3  # no cloud service yet
+
+    cloud = stage.cloud()
+    empty = stage.user("list")
+    assert empty.wait(WAIT) == 0
+
+    stage.robot(cloud)
+    listing = stage.user("list")
+    assert listing.wait(WAIT) == 0
+    assert ROBOT_ID in text(listing)
+    assert "online" in text(listing)
+
+    missing = stage.user("connect", "no-such-robot", "--script", "quit")
+    assert missing.wait(WAIT) == 1
+    assert "ROBOT_NOT_FOUND" in text(missing)
+
+    session = stage.user("connect", ROBOT_ID, "--script", "forward 0.8; sleep 0.3; stop; quit")
+    assert session.wait(WAIT) == 0
+    assert "Stopped (confirmed idle)." in text(session)
+
+
+def test_tokens_gate_the_command_line_programs(stage: Stage) -> None:
+    secret = {"MESH_AUTH_SECRET": SECRET}
+
+    def token(role: str, identity: str) -> str:
+        result = subprocess.run(
+            [sys.executable, "-m", "cloud_service.tokens", role, identity],
+            cwd=ROOT,
+            env={**os.environ, **secret},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    refused = stage.start("cloud", "cloud_service", "--host", HOST, "--port", str(stage.port))
+    assert refused.wait(WAIT) == 2  # no secret and no --dev: the server refuses to start
+    assert "MESH_AUTH_SECRET" in text(refused)
+
+    cloud = stage.cloud("--log-level", "INFO", env=secret)
+    stage.robot(cloud, env={"MESH_TOKEN": token("robot", ROBOT_ID)})
+
+    anonymous = stage.user("list")
+    assert anonymous.wait(WAIT) == 1
+    assert "UNAUTHORIZED" in text(anonymous)
+
+    operator = {"MESH_TOKEN": token("user", "operator")}
+    listing = stage.user("list", env=operator)
+    assert listing.wait(WAIT) == 0
+    assert ROBOT_ID in text(listing)
+
+    session = stage.user("connect", ROBOT_ID, "--script", "forward; stop; quit", env=operator)
+    assert session.wait(WAIT) == 0
+    # No program ever prints a secret or a token.
+    for process in (cloud, listing, session):
+        assert SECRET not in text(process)
+        assert operator["MESH_TOKEN"] not in text(process)
+
+
+def test_a_cloud_crash_takes_its_player_down_and_the_robot_recovers(stage: Stage) -> None:
+    cloud = stage.cloud()
+    robot = stage.robot(cloud)
+    user = stage.user("connect", ROBOT_ID, "--script", "forward; sleep 60; quit")
+    robot.wait_for_line("forward(speed=0.50)", WAIT)
+
+    cloud.kill()  # no goodbye of any kind
+
+    # The Player notices through its lifeline and exits. The output stream it shares with
+    # the cloud service only closes once both processes are gone.
+    assert cloud.wait_for_output_end(WAIT), "the Player outlived the cloud service"
+    assert "lifeline closed" in text(cloud)
+    # The robot stops its motors at once and starts reconnecting.
+    robot.wait_for_line("safety stop reason=control_lost", WAIT)
+    robot.wait_for_line("stop() -> motors left=+0.00 right=+0.00", WAIT)
+    assert robot.returncode is None
+    # The operator is told and gets a distinct exit code.
+    assert user.wait(WAIT) == 3
+
+    again = stage.cloud()
+    again.wait_for_line(f"robot {ROBOT_ID} registered", WAIT)  # the same robot process is back
+    retry = stage.user("connect", ROBOT_ID, "--script", "forward; stop; quit")
+    assert retry.wait(WAIT) == 0

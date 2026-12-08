@@ -1,0 +1,237 @@
+"""One command demo: a cloud service, a robot and a scripted operator on this machine.
+
+    python demo.py
+    python demo.py --all                      # also print the periodic status heartbeats
+    python demo.py --script "forward; sleep 2; stop; quit"
+
+Every entity is a real, separate program, started the same way the README starts them by
+hand. Their output is relayed here with a prefix, so one terminal shows what each entity
+receives. The Player is spawned by the cloud service when the operator connects.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_ROBOT_ID = "jetbot-01"
+DEFAULT_SCRIPT = (
+    "say hello from the operator; sleep 2.5; forward; sleep 2.5; "
+    "left 0.3; sleep 1.5; stop; sleep 1; status; quit"
+)
+START_TIMEOUT = 20.0
+STOP_TIMEOUT = 5.0
+DEFAULT_TIME_LIMIT = 300.0
+QUIET_ENV = "MESH_QUIET_HEARTBEATS"
+PLAYER_MARK = "[player"
+# The demo runs the cloud service in dev mode, which refuses to start next to a secret.
+AUTH_ENV = ("MESH_AUTH_SECRET", "MESH_TOKEN", "MESH_DEV")
+WINDOWS = os.name == "nt"
+# Windows: each program gets its own process group, so it can be sent Ctrl+Break alone.
+NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
+def free_port(host: str = DEFAULT_HOST) -> int:
+    """A TCP port that is free right now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((host, 0))
+        return int(probe.getsockname()[1])
+
+
+class ManagedProcess:
+    """A child Python module whose output is relayed line by line with a prefix."""
+
+    def __init__(
+        self,
+        label: str,
+        module: str,
+        arguments: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        echo: bool = True,
+    ) -> None:
+        self.label = label
+        self.lines: list[str] = []
+        self._echo = echo
+        self._changed = threading.Condition()
+        self._finished = False
+        self._process = subprocess.Popen(
+            [sys.executable, "-u", "-m", module, *arguments],
+            cwd=ROOT,
+            env={**os.environ, **(env or {})},
+            creationflags=NEW_GROUP,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self._reader = threading.Thread(target=self._relay, name=f"relay-{label}", daemon=True)
+        self._reader.start()
+
+    @property
+    def pid(self) -> int:
+        return self._process.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._process.poll()
+
+    @property
+    def output_closed(self) -> bool:
+        """True once every process that held this output stream has exited."""
+        return self._finished
+
+    def _relay(self) -> None:
+        assert self._process.stdout is not None
+        for raw in self._process.stdout:
+            line = raw.rstrip("\n")
+            with self._changed:
+                self.lines.append(line)
+                self._changed.notify_all()
+            if self._echo:
+                # The Player writes to the stream of the cloud service that spawned it.
+                label = "player" if PLAYER_MARK in line else self.label
+                sys.stdout.write(f"{label:>6} | {line}\n")
+                sys.stdout.flush()
+        with self._changed:
+            self._finished = True
+            self._changed.notify_all()
+
+    def wait_for_line(self, fragment: str, timeout: float = START_TIMEOUT) -> str:
+        """Return the first output line that contains ``fragment``. Raise on timeout or exit."""
+        deadline = time.monotonic() + timeout
+        seen = 0
+        with self._changed:
+            while True:
+                for line in self.lines[seen:]:
+                    if fragment in line:
+                        return line
+                seen = len(self.lines)
+                remaining = deadline - time.monotonic()
+                if self._finished or remaining <= 0:
+                    raise TimeoutError(
+                        f"{self.label}: no output containing {fragment!r} "
+                        f"({'process output ended' if self._finished else 'timeout'})"
+                    )
+                self._changed.wait(remaining)
+
+    def wait_for_output_end(self, timeout: float) -> bool:
+        """Wait until the output stream closes: the process and its children are gone."""
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            while not self._finished:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._changed.wait(remaining)
+        return True
+
+    def wait(self, timeout: float | None = None) -> int:
+        code = self._process.wait(timeout)
+        self._reader.join(STOP_TIMEOUT)
+        return code
+
+    def interrupt(self) -> None:
+        """Ask the process to shut down in order, the way Ctrl+C in its terminal would."""
+        if WINDOWS:
+            # Windows cannot deliver Ctrl+C to one child of a shared console. Ctrl+Break
+            # reaches one process group, and the programs treat it like Ctrl+C.
+            try:
+                self._process.send_signal(signal.CTRL_BREAK_EVENT)
+            except OSError:  # no console to send it through
+                self._process.terminate()
+        else:
+            self._process.send_signal(signal.SIGINT)
+
+    def stop(self, timeout: float = STOP_TIMEOUT) -> int:
+        """Ask the process to stop, then make sure it did."""
+        if self._process.poll() is None:
+            self.interrupt()
+            try:
+                self._process.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+        return self.wait(timeout)
+
+    def kill(self) -> None:
+        """Die at once, without any cleanup."""
+        with contextlib.suppress(OSError):
+            self._process.kill()
+        self._process.wait()
+
+
+def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--host", default=DEFAULT_HOST, help="interface of the cloud service")
+    parser.add_argument("--port", type=int, default=0, help="cloud port, 0 picks a free one")
+    parser.add_argument("--robot-id", default=DEFAULT_ROBOT_ID)
+    parser.add_argument("--script", default=DEFAULT_SCRIPT, help="operator commands, ';' separated")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="print the periodic status heartbeats too (three entities, one per second each)",
+    )
+    parser.add_argument(
+        "--time-limit",
+        type=float,
+        default=DEFAULT_TIME_LIMIT,
+        help="give up when the operator script has not finished after this many seconds",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_arguments(argv)
+    port = args.port or free_port(args.host)
+    url = f"ws://{args.host}:{port}"
+    env = dict.fromkeys(AUTH_ENV, "")  # an empty value counts as unset
+    if not args.all:
+        env[QUIET_ENV] = "1"
+    started: list[ManagedProcess] = []
+    try:
+        cloud = ManagedProcess(
+            "cloud", "cloud_service", ["--dev", "--host", args.host, "--port", str(port)], env=env
+        )
+        started.append(cloud)
+        cloud.wait_for_line("cloud service listening")
+        robot = ManagedProcess(
+            "robot", "robot", ["--robot-id", args.robot_id, "--cloud-url", url], env=env
+        )
+        started.append(robot)
+        cloud.wait_for_line(f"robot {args.robot_id} registered")
+        user = ManagedProcess(
+            "user",
+            "user",
+            ["--cloud-url", url, "connect", args.robot_id, "--script", args.script],
+            env=env,
+        )
+        started.append(user)
+        return user.wait(args.time_limit)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"demo failed: the operator script ran longer than {args.time_limit} s\n")
+        return 1
+    except TimeoutError as exc:
+        sys.stderr.write(f"demo failed: {exc}\n")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        for process in reversed(started):
+            process.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
