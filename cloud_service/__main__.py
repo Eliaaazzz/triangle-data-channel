@@ -1,0 +1,63 @@
+"""Entry point of the cloud service: ``python -m cloud_service``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import signal
+import sys
+from collections.abc import Sequence
+
+from cloud_service.app import serve
+from cloud_service.config import CloudConfig
+from common.errors import ConfigError
+from common.logging_utils import setup_logging
+from common.signals import interrupt_on_break
+
+EXIT_OK = 0
+EXIT_CONFIG = 2
+EXIT_INTERRUPT = 130
+
+_logger = logging.getLogger("cloud")
+
+
+async def _run(config: CloudConfig) -> None:
+    stop = asyncio.Event()
+    # Windows has no SIGTERM delivery to asyncio. Ctrl+C works on every platform.
+    with contextlib.suppress(NotImplementedError):
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    async with serve(config) as cloud:
+        _logger.info(
+            "cloud service listening on %s (tls=%s, auth=%s). Press Ctrl+C to stop.",
+            cloud.url,
+            "on" if config.tls_enabled else "off",
+            "on" if config.auth_enabled else "OFF",
+        )
+        await stop.wait()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        config = CloudConfig.from_args(argv)
+    except ConfigError as exc:
+        setup_logging()
+        _logger.error("%s", exc)
+        return EXIT_CONFIG
+    setup_logging(config.log_level)
+    interrupt_on_break()
+    try:
+        # On Ctrl+C asyncio cancels _run, which leaves the ``async with`` block: sessions
+        # end, Players stop and sockets close before the process exits.
+        asyncio.run(_run(config))
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPT
+    except OSError as exc:
+        # The port is taken, or a certificate file cannot be read.
+        _logger.error("cannot serve on %s:%d: %s", config.host, config.port, exc)
+        return EXIT_CONFIG
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

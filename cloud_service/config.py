@@ -1,0 +1,268 @@
+"""Cloud service configuration.
+
+Precedence: command line flag, then ``MESH_*`` environment variable, then default.
+The auth secret is read from the environment only.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from common.auth import MIN_SECRET_CHARS, SECRET_ENV
+from common.config import (
+    DEFAULT_BIND_HOST,
+    DEFAULT_CLOUD_HOST,
+    DEFAULT_CLOUD_PORT,
+    DEFAULT_LOG_LEVEL,
+    ENV_PREFIX,
+    env_bool,
+    env_float,
+    env_int,
+    env_str,
+    is_loopback,
+    require_positive,
+    require_private_transport,
+)
+from common.errors import ConfigError
+
+_WILDCARD_HOSTS = {"0.0.0.0", "::", ""}
+
+
+@dataclass(frozen=True)
+class CloudConfig:
+    """Every tunable of the cloud service. Defaults follow docs/DESIGN.md."""
+
+    host: str = DEFAULT_CLOUD_HOST
+    port: int = DEFAULT_CLOUD_PORT
+    log_level: str = DEFAULT_LOG_LEVEL
+
+    # Security (docs/DESIGN.md section 10)
+    auth_secret: str | None = field(default=None, repr=False)
+    dev: bool = False
+    allow_insecure: bool = False
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    tls_ca: str | None = None  # CA the Player uses to verify this server (private CAs only)
+
+    # Robot liveness
+    heartbeat_interval: float = 1.0
+    heartbeat_timeout: float = 3.0
+    offline_retention: float = 30.0
+
+    # Connection handling
+    auth_timeout: float = 5.0
+    member_send_timeout: float = 1.0
+    ping_interval: float = 5.0
+    ping_timeout: float = 5.0
+    max_connections: int = 256
+
+    # Session setup and teardown
+    player_start_timeout: float = 10.0
+    session_setup_timeout: float = 10.0
+    player_stop_timeout: float = 3.0
+    max_sessions: int = 16
+
+    # Mesh settings sent to every session member in the session offer
+    status_interval: float = 1.0
+    handshake_interval: float = 0.1
+    peer_timeout: float = 3.0
+    command_ttl: float = 3.0
+
+    # Player processes
+    player_bind_host: str = DEFAULT_BIND_HOST
+    player_advertise_host: str | None = None
+    player_cloud_url: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in (
+            "heartbeat_interval",
+            "heartbeat_timeout",
+            "offline_retention",
+            "auth_timeout",
+            "member_send_timeout",
+            "ping_interval",
+            "ping_timeout",
+            "player_start_timeout",
+            "session_setup_timeout",
+            "player_stop_timeout",
+            "status_interval",
+            "handshake_interval",
+            "peer_timeout",
+            "command_ttl",
+        ):
+            require_positive(name, getattr(self, name))
+        for name in ("max_connections", "max_sessions"):
+            require_positive(name, getattr(self, name))
+        if not 0 <= self.port <= 65535:
+            raise ConfigError(f"port must be between 0 and 65535, got {self.port}")
+        if self.heartbeat_timeout <= self.heartbeat_interval:
+            raise ConfigError("heartbeat_timeout must be greater than heartbeat_interval")
+        if self.peer_timeout <= self.status_interval:
+            raise ConfigError("peer_timeout must be greater than status_interval")
+        if bool(self.tls_cert) != bool(self.tls_key):
+            raise ConfigError("TLS needs both a certificate and a key")
+        self._check_authentication()
+        if not is_loopback(self.host) and not self.tls_enabled and not self.allow_insecure:
+            raise ConfigError(
+                f"refusing to listen on {self.host or 'all interfaces'} without TLS: "
+                "pass --tls-cert and --tls-key, or --allow-insecure on a trusted network"
+            )
+        if self.player_cloud_url:
+            # The Player presents its one time token to this URL.
+            require_private_transport(
+                self.player_cloud_url, self.allow_insecure, "the Player token"
+            )
+
+    def _check_authentication(self) -> None:
+        """Authentication is on unless the operator asked for dev mode on this machine only."""
+        if self.dev:
+            if self.auth_secret:
+                raise ConfigError(
+                    f"--dev turns authentication off, and {SECRET_ENV} is set: remove one of them"
+                )
+            if not is_loopback(self.host):
+                raise ConfigError(
+                    "--dev runs without authentication and only listens on a loopback "
+                    f"address, got {self.host or 'all interfaces'}: set {SECRET_ENV}"
+                )
+        elif not self.auth_secret:
+            raise ConfigError(
+                f"no auth secret: set {SECRET_ENV}, or pass --dev to run without authentication"
+            )
+        elif len(self.auth_secret) < MIN_SECRET_CHARS:
+            raise ConfigError(
+                f"{SECRET_ENV} is too short to resist guessing: use at least "
+                f"{MIN_SECRET_CHARS} characters, for example from "
+                "python -m cloud_service.tokens secret"
+            )
+
+    @property
+    def tls_enabled(self) -> bool:
+        return bool(self.tls_cert and self.tls_key)
+
+    @property
+    def auth_enabled(self) -> bool:
+        return not self.dev
+
+    def local_url(self, port: int) -> str:
+        """URL that reaches the control plane on ``port`` from this machine."""
+        scheme = "wss" if self.tls_enabled else "ws"
+        host = DEFAULT_CLOUD_HOST if self.host in _WILDCARD_HOSTS else self.host
+        if ":" in host:  # an IPv6 literal needs brackets inside a URL
+            host = f"[{host}]"
+        return f"{scheme}://{host}:{port}"
+
+    def dial_back_url(self, port: int) -> str:
+        """URL a Player uses to reach the control plane: the override, or the local URL."""
+        return self.player_cloud_url or self.local_url(port)
+
+    @classmethod
+    def from_args(cls, argv: Sequence[str] | None = None) -> CloudConfig:
+        args = build_parser().parse_args(argv)
+        return cls(auth_secret=env_str("AUTH_SECRET"), **vars(args))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Command line interface of ``python -m cloud_service``."""
+    defaults = CloudConfig(dev=True)
+    parser = argparse.ArgumentParser(
+        prog="python -m cloud_service",
+        description="Control plane: robot registry, session setup and Player supervision. "
+        f"Every flag also reads the environment variable {ENV_PREFIX}<FLAG_NAME>.",
+    )
+    _add_listen_arguments(parser, defaults)
+    _add_security_arguments(parser)
+    _add_timing_arguments(parser, defaults)
+    _add_player_arguments(parser, defaults)
+    return parser
+
+
+def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
+    group = parser.add_argument_group("listen")
+    group.add_argument("--host", default=env_str("HOST", d.host), help="default %(default)s")
+    group.add_argument(
+        "--port", type=int, default=env_int("PORT", d.port), help="default %(default)s"
+    )
+    group.add_argument(
+        "--log-level",
+        default=env_str("LOG_LEVEL", d.log_level),
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="default %(default)s",
+    )
+    group.add_argument(
+        "--max-connections",
+        type=int,
+        default=env_int("MAX_CONNECTIONS", d.max_connections),
+        help="control connections served at once, default %(default)s",
+    )
+    group.add_argument(
+        "--max-sessions",
+        type=int,
+        default=env_int("MAX_SESSIONS", d.max_sessions),
+        help="sessions, and so Player processes, alive at once, default %(default)s",
+    )
+
+
+def _add_security_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group(
+        "security", f"The auth secret is read from {SECRET_ENV} and has no flag."
+    )
+    group.add_argument(
+        "--dev",
+        action="store_true",
+        default=env_bool("DEV", False),
+        help="run without authentication, for local development on a loopback address",
+    )
+    group.add_argument(
+        "--allow-insecure",
+        action="store_true",
+        default=env_bool("ALLOW_INSECURE", False),
+        help="allow a non loopback listen address without TLS",
+    )
+    group.add_argument("--tls-cert", default=env_str("TLS_CERT"), help="server certificate (PEM)")
+    group.add_argument("--tls-key", default=env_str("TLS_KEY"), help="server private key (PEM)")
+    group.add_argument(
+        "--tls-ca",
+        default=env_str("TLS_CA"),
+        help="CA bundle the Player uses to verify this server, for private CAs",
+    )
+
+
+def _add_timing_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
+    group = parser.add_argument_group("timing (seconds)")
+    for flag, name in (
+        ("--heartbeat-interval", "heartbeat_interval"),
+        ("--heartbeat-timeout", "heartbeat_timeout"),
+        ("--offline-retention", "offline_retention"),
+        ("--auth-timeout", "auth_timeout"),
+        ("--player-start-timeout", "player_start_timeout"),
+        ("--session-setup-timeout", "session_setup_timeout"),
+        ("--player-stop-timeout", "player_stop_timeout"),
+        ("--status-interval", "status_interval"),
+        ("--handshake-interval", "handshake_interval"),
+        ("--peer-timeout", "peer_timeout"),
+        ("--command-ttl", "command_ttl"),
+    ):
+        default = env_float(name.upper(), getattr(d, name))
+        group.add_argument(flag, type=float, default=default, help="default %(default)s")
+
+
+def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
+    group = parser.add_argument_group("player processes")
+    group.add_argument(
+        "--player-bind-host",
+        default=env_str("PLAYER_BIND_HOST", d.player_bind_host),
+        help="interface each Player's pub/sub server binds, default %(default)s",
+    )
+    group.add_argument(
+        "--player-advertise-host",
+        default=env_str("PLAYER_ADVERTISE_HOST"),
+        help="address robots and users dial to reach a Player, default: the bind host",
+    )
+    group.add_argument(
+        "--player-cloud-url",
+        default=env_str("PLAYER_CLOUD_URL"),
+        help="URL Players use to dial back to this server, default: this server on loopback",
+    )

@@ -1,0 +1,330 @@
+"""The whole system in one process, for tests: no sockets and no subprocesses.
+
+A real ``CloudServer`` serves ``MemoryChannel`` control links. Players run as tasks on the in
+memory pub/sub transport. Robots and users can be the real ``RobotAgent`` and ``UserClient``
+(system tests) or scripted peers that speak the protocol by hand (cloud service unit tests).
+
+    async with InProcessCloud() as cloud:
+        robot = await cloud.scripted()                # a raw control connection
+        await robot.send(Register(...))
+        agent = RobotAgent(config, transport=cloud.network.transport(), connect=cloud.connect)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Callable
+from dataclasses import replace
+
+from cloud_service.config import CloudConfig
+from cloud_service.player.runtime import PlayerConfig, PlayerRuntime
+from cloud_service.server import CloudServer
+from cloud_service.supervisor import PlayerHandle, PlayerLauncher, PlayerSpawnError, PlayerSpec
+from common.control import Connector, ControlChannel, MemoryChannel
+from common.errors import ControlConnectError
+from common.protocol import (
+    ConnectRobot,
+    Hello,
+    MeshReady,
+    PlayerHello,
+    Register,
+    Registered,
+    SessionActive,
+    SessionOffer,
+    SessionPeers,
+    SessionReady,
+    Welcome,
+)
+from common.pubsub.memory import MemoryNetwork
+from common.tasks import TaskSet
+from tests.harness import CloudEnd
+from tests.helpers import ROBOT_ID, eventually
+
+# The scripted end of a control connection. The class is shared with the entity harness.
+ScriptedPeer = CloudEnd
+
+STOP_TIMEOUT = 1.0
+
+_logger = logging.getLogger("tests.system")
+
+
+def fast_cloud_config(**overrides: object) -> CloudConfig:
+    """Cloud settings whose timeouts let failure tests finish in a fraction of a second."""
+    base = CloudConfig(
+        dev=True,
+        heartbeat_interval=0.05,
+        heartbeat_timeout=0.3,
+        offline_retention=0.4,
+        auth_timeout=0.3,
+        member_send_timeout=0.3,
+        player_start_timeout=1.0,
+        session_setup_timeout=1.0,
+        player_stop_timeout=0.5,
+        status_interval=0.05,
+        handshake_interval=0.01,
+        peer_timeout=0.3,
+        command_ttl=0.6,
+    )
+    return replace(base, **overrides)  # type: ignore[arg-type]
+
+
+class InProcessPlayerHandle(PlayerHandle):
+    def __init__(self, task: asyncio.Task[int], request_stop: Callable[[], None]) -> None:
+        self._task = task
+        self._request_stop = request_stop
+        self.stop_calls = 0
+
+    @property
+    def description(self) -> str:
+        return f"task {self._task.get_name()}"
+
+    @property
+    def running(self) -> bool:
+        return not self._task.done()
+
+    async def wait(self) -> int:
+        try:
+            return await asyncio.shield(self._task)
+        except asyncio.CancelledError:
+            if self._task.cancelled():
+                return -1  # stopped by force, like a killed process
+            raise
+
+    async def stop(self) -> None:
+        self.stop_calls += 1
+        self._request_stop()
+        try:
+            await asyncio.wait_for(asyncio.shield(self._task), STOP_TIMEOUT)
+        except asyncio.TimeoutError:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        except Exception:
+            _logger.exception("in process player failed")
+
+    def kill(self) -> None:
+        """Die without any cleanup, like ``kill -9``."""
+        self._task.cancel()
+
+
+class InProcessPlayerLauncher(PlayerLauncher):
+    """Runs each Player as a task. Flags simulate the ways a real Player process can fail."""
+
+    def __init__(self, network: MemoryNetwork, connect: Connector) -> None:
+        self._network = network
+        self._connect = connect
+        self.specs: list[PlayerSpec] = []
+        self.handles: list[InProcessPlayerHandle] = []
+        self.runtimes: list[PlayerRuntime] = []
+        # launch() raises, as when the executable is missing.
+        self.fail_to_start = False
+        # The process starts and exits at once with this code, as on an import error.
+        self.exit_code: int | None = None
+        # The process starts and never contacts the cloud service.
+        self.silent = False
+        # Replaces the token the Player presents.
+        self.token_override: str | None = None
+        # launch() does not return before this is set, like a process that is slow to start.
+        self.start_gate: asyncio.Event | None = None
+        self.abandoned_launches = 0
+
+    async def launch(self, spec: PlayerSpec) -> PlayerHandle:
+        self.specs.append(spec)
+        if self.fail_to_start:
+            raise PlayerSpawnError("simulated spawn failure")
+        if self.start_gate is not None:
+            try:
+                await self.start_gate.wait()
+            except asyncio.CancelledError:
+                self.abandoned_launches += 1
+                raise
+        if self.exit_code is not None:
+            handle = self._handle(self._exit(self.exit_code), lambda: None, spec)
+        elif self.silent:
+            hang = asyncio.Event()
+            handle = self._handle(self._hang(hang), hang.set, spec)
+        else:
+            config = PlayerConfig(
+                session_id=spec.session_id, token=self.token_override or spec.token
+            )
+            runtime = PlayerRuntime(
+                config, transport=self._network.transport(), connect=self._connect
+            )
+            self.runtimes.append(runtime)
+            handle = self._handle(runtime.run(), runtime.stop, spec)
+        self.handles.append(handle)
+        return handle
+
+    def _handle(
+        self, coroutine: object, request_stop: Callable[[], None], spec: PlayerSpec
+    ) -> InProcessPlayerHandle:
+        task: asyncio.Task[int] = asyncio.ensure_future(coroutine)  # type: ignore[arg-type]
+        task.set_name(f"player-{spec.session_id}")
+        return InProcessPlayerHandle(task, request_stop)
+
+    @staticmethod
+    async def _exit(code: int) -> int:
+        return code
+
+    @staticmethod
+    async def _hang(released: asyncio.Event) -> int:
+        await released.wait()
+        return 0
+
+    @property
+    def running(self) -> int:
+        """How many Players are alive right now."""
+        return sum(1 for handle in self.handles if handle.running)
+
+
+class _RemoteChannel(MemoryChannel):
+    """A memory channel that claims its peer is on another machine."""
+
+    @property
+    def remote_is_local(self) -> bool:
+        return False
+
+
+class InProcessCloud:
+    """A ``CloudServer`` on in memory channels. ``connect`` is the ``Connector`` clients use."""
+
+    def __init__(
+        self,
+        config: CloudConfig | None = None,
+        *,
+        network: MemoryNetwork | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.config = config or fast_cloud_config()
+        self.network = network or MemoryNetwork()
+        self.launcher = InProcessPlayerLauncher(self.network, self.connect)
+        if clock is None:
+            self.server = CloudServer(self.config, self.launcher)
+        else:
+            self.server = CloudServer(self.config, self.launcher, clock=clock)
+        self.refuse_connections = False
+        # How many launches a test already answered with ``scripted_player``.
+        self.claimed_players = 0
+        self._tasks = TaskSet(_logger)
+        self._scripted: list[ScriptedPeer] = []
+        self._count = 0
+
+    async def connect(self, *, remote: bool = False) -> ControlChannel:
+        """Open a control connection to the server, as ``websocket_connector`` would.
+
+        With ``remote`` the server sees a peer on another machine.
+        """
+        if self.refuse_connections:
+            raise ControlConnectError("in process cloud refuses connections")
+        self._count += 1
+        kind = _RemoteChannel if remote else MemoryChannel
+        client, server_end = kind.pair(f"client-{self._count}", "cloud")
+        self._tasks.spawn(
+            self.server.handle_connection(server_end), name=f"connection-{self._count}"
+        )
+        return client
+
+    async def scripted(self, *, remote: bool = False) -> ScriptedPeer:
+        """A raw control connection driven message by message from the test."""
+        channel = await self.connect(remote=remote)
+        assert isinstance(channel, MemoryChannel)
+        peer = ScriptedPeer(channel)
+        self._scripted.append(peer)
+        return peer
+
+    async def start(self) -> None:
+        await self.server.start()
+
+    async def close(self) -> None:
+        await self.server.close()
+        for peer in self._scripted:
+            with contextlib.suppress(Exception):
+                await peer.close()
+        await self._tasks.close()
+
+    async def __aenter__(self) -> InProcessCloud:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
+
+
+# ------------------------------------------------------------------------- scripted peers
+
+ROBOT_KEY = "robot-public-key"
+USER_KEY = "user-public-key"
+PLAYER_KEY = "player-public-key"
+ROBOT_ENDPOINT = "tcp://10.0.0.1:5001"
+USER_ENDPOINT = "tcp://10.0.0.2:5002"
+PLAYER_ENDPOINT = "tcp://10.0.0.3:5003"
+
+
+async def scripted_robot(
+    cloud: InProcessCloud,
+    robot_id: str = ROBOT_ID,
+    *,
+    instance: str = "instance-1",
+    key: str = ROBOT_KEY,
+    token: str | None = None,
+    remote: bool = False,
+) -> ScriptedPeer:
+    """A robot that registered and from then on only does what the test tells it."""
+    peer = await cloud.scripted(remote=remote)
+    await peer.send(Register(robot_id=robot_id, instance_id=instance, public_key=key, token=token))
+    await peer.expect(Registered)
+    return peer
+
+
+async def scripted_user(
+    cloud: InProcessCloud, user_id: str = "alice", *, key: str = USER_KEY, token: str | None = None
+) -> ScriptedPeer:
+    peer = await cloud.scripted()
+    await peer.send(Hello(user_id=user_id, public_key=key, token=token))
+    await peer.expect(Welcome)
+    return peer
+
+
+async def scripted_player(
+    cloud: InProcessCloud, *, key: str = PLAYER_KEY, token: str | None = None
+) -> tuple[ScriptedPeer, PlayerSpec]:
+    """Play the Player by hand for the session the launcher was asked to serve last.
+
+    Needs ``cloud.launcher.silent = True``, so that no real Player answers as well.
+    """
+    index = cloud.claimed_players
+    await eventually(lambda: len(cloud.launcher.specs) > index, what="player launch")
+    cloud.claimed_players += 1
+    spec = cloud.launcher.specs[index]
+    peer = await cloud.scripted()
+    hello = PlayerHello(session_id=spec.session_id, token=token or spec.token, public_key=key)
+    await peer.send(hello)
+    return peer, spec
+
+
+async def scripted_session(
+    cloud: InProcessCloud,
+    robot: ScriptedPeer,
+    user: ScriptedPeer,
+    *,
+    robot_id: str = ROBOT_ID,
+    req_id: str = "connect-1",
+) -> tuple[ScriptedPeer, str]:
+    """Walk three scripted members through the whole handshake. Return Player and session id."""
+    cloud.launcher.silent = True
+    await user.send(ConnectRobot(req_id=req_id, robot_id=robot_id))
+    player, spec = await scripted_player(cloud)
+    session_id = spec.session_id
+    await player.expect(SessionOffer)
+    await player.send(SessionReady(session_id=session_id, endpoint=PLAYER_ENDPOINT))
+    await robot.expect(SessionOffer)
+    await user.expect(SessionOffer)
+    await robot.send(SessionReady(session_id=session_id, endpoint=ROBOT_ENDPOINT))
+    await user.send(SessionReady(session_id=session_id, endpoint=USER_ENDPOINT))
+    for member in (player, robot, user):
+        await member.expect(SessionPeers)
+        await member.send(MeshReady(session_id=session_id))
+    for member in (player, robot, user):
+        await member.expect(SessionActive)
+    return player, session_id
