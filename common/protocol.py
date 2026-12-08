@@ -1,0 +1,385 @@
+"""Control plane protocol: every message as a typed dataclass, one codec, one validator.
+
+Wire format: one JSON object per message with a ``type`` field. The same messages travel
+over the WebSocket between the cloud service and the Robot, the User and the Player.
+
+Reference: docs/DESIGN.md section 5.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import ipaddress
+import json
+import re
+import types
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, ClassVar, TypeVar, Union, get_args, get_origin, get_type_hints
+
+from common.errors import ProtocolError
+
+PROTOCOL_VERSION = 1
+MAX_MESSAGE_BYTES = 64 * 1024
+
+_REGISTRY: dict[str, type[Message]] = {}
+_M = TypeVar("_M", bound="type[Message]")
+
+
+@dataclass(frozen=True)
+class Message:
+    """Base class. Subclasses are plain frozen dataclasses registered with ``@message``."""
+
+    TYPE: ClassVar[str] = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.TYPE, **dataclasses.asdict(self)}
+
+    def encode(self) -> str:
+        return json.dumps(self.to_dict(), separators=(",", ":"))
+
+
+def message(type_name: str) -> Any:
+    """Class decorator that binds a wire ``type`` name to a message class."""
+
+    def register(cls: _M) -> _M:
+        if type_name in _REGISTRY:
+            raise ValueError(f"duplicate message type {type_name!r}")
+        cls.TYPE = type_name
+        _REGISTRY[type_name] = cls
+        return cls
+
+    return register
+
+
+# --------------------------------------------------------------------------- nested values
+
+
+@dataclass(frozen=True)
+class PeerDescriptor:
+    """What one session member needs to know about another."""
+
+    public_key: str
+    endpoint: str | None = None
+
+
+@dataclass(frozen=True)
+class RobotInfo:
+    """One row of ``robot_list``."""
+
+    robot_id: str
+    status: str  # "online" or "offline"
+    busy: bool
+    operator: str | None
+    last_seen_age: float
+
+
+# --------------------------------------------------------------------------- robot <-> cloud
+
+
+@message("register")
+@dataclass(frozen=True)
+class Register(Message):
+    robot_id: str
+    instance_id: str
+    public_key: str
+    token: str | None = field(default=None, repr=False)
+    v: int = PROTOCOL_VERSION
+
+
+@message("registered")
+@dataclass(frozen=True)
+class Registered(Message):
+    robot_id: str
+    heartbeat_interval: float
+    heartbeat_timeout: float
+
+
+@message("heartbeat")
+@dataclass(frozen=True)
+class Heartbeat(Message):
+    seq: int
+
+
+@message("heartbeat_ack")
+@dataclass(frozen=True)
+class HeartbeatAck(Message):
+    seq: int
+
+
+# --------------------------------------------------------------------------- user <-> cloud
+
+
+@message("hello")
+@dataclass(frozen=True)
+class Hello(Message):
+    user_id: str
+    public_key: str
+    token: str | None = field(default=None, repr=False)
+    v: int = PROTOCOL_VERSION
+
+
+@message("welcome")
+@dataclass(frozen=True)
+class Welcome(Message):
+    user_id: str
+
+
+@message("list_robots")
+@dataclass(frozen=True)
+class ListRobots(Message):
+    req_id: str
+
+
+@message("robot_list")
+@dataclass(frozen=True)
+class RobotList(Message):
+    req_id: str
+    robots: list[RobotInfo] = field(default_factory=list)
+
+
+@message("connect_robot")
+@dataclass(frozen=True)
+class ConnectRobot(Message):
+    req_id: str
+    robot_id: str
+
+
+@message("disconnect_robot")
+@dataclass(frozen=True)
+class DisconnectRobot(Message):
+    req_id: str
+    session_id: str
+
+
+@message("disconnected")
+@dataclass(frozen=True)
+class Disconnected(Message):
+    req_id: str
+    session_id: str
+
+
+# --------------------------------------------------------------------------- player -> cloud
+
+
+@message("player_hello")
+@dataclass(frozen=True)
+class PlayerHello(Message):
+    session_id: str
+    token: str = field(repr=False)
+    public_key: str
+    v: int = PROTOCOL_VERSION
+
+
+# --------------------------------------------------------------------------- session setup
+
+
+@message("session_offer")
+@dataclass(frozen=True)
+class SessionOffer(Message):
+    """Directs a member to start its pub/sub server for a session.
+
+    ``peers`` always carries the public keys of both other members, so the node binds with a
+    complete allowlist (docs/DESIGN.md section 4.3). Endpoints are present for peers that are
+    already up.
+    """
+
+    session_id: str
+    robot_id: str
+    role: str
+    peers: dict[str, PeerDescriptor]
+    status_interval: float
+    handshake_interval: float
+    peer_timeout: float
+    command_ttl: float
+
+
+@message("session_ready")
+@dataclass(frozen=True)
+class SessionReady(Message):
+    session_id: str
+    endpoint: str
+
+
+@message("session_failed")
+@dataclass(frozen=True)
+class SessionFailed(Message):
+    session_id: str
+    reason: str
+
+
+@message("session_peers")
+@dataclass(frozen=True)
+class SessionPeers(Message):
+    session_id: str
+    peers: dict[str, PeerDescriptor]
+
+
+@message("mesh_ready")
+@dataclass(frozen=True)
+class MeshReady(Message):
+    session_id: str
+
+
+@message("session_active")
+@dataclass(frozen=True)
+class SessionActive(Message):
+    session_id: str
+    req_id: str | None = None
+
+
+@message("session_closed")
+@dataclass(frozen=True)
+class SessionClosed(Message):
+    session_id: str
+    reason: str
+    detail: str = ""
+
+
+# --------------------------------------------------------------------------- errors
+
+
+@message("error")
+@dataclass(frozen=True)
+class Error(Message):
+    code: str
+    message: str
+    req_id: str | None = None
+
+
+# --------------------------------------------------------------------------- codec
+
+
+def decode(raw: str | bytes) -> Message:
+    """Parse and validate one wire message. Raise ``ProtocolError`` on any problem."""
+    if len(raw) > MAX_MESSAGE_BYTES:
+        raise ProtocolError(f"message of {len(raw)} bytes exceeds {MAX_MESSAGE_BYTES}")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ProtocolError(f"invalid JSON: {exc}") from exc
+    except RecursionError as exc:  # thousands of nested brackets fit into one message
+        raise ProtocolError("invalid JSON: nested too deeply") from exc
+    if not isinstance(data, dict):
+        raise ProtocolError("message must be a JSON object")
+    type_name = data.get("type")
+    if not isinstance(type_name, str):
+        raise ProtocolError("message has no 'type'")
+    cls = _REGISTRY.get(type_name)
+    if cls is None:
+        raise ProtocolError(f"unknown message type {type_name!r}")
+    return _build(cls, data, type_name)
+
+
+@functools.cache
+def _field_types(cls: type) -> dict[str, Any]:
+    hints = get_type_hints(cls)
+    return {f.name: hints[f.name] for f in dataclasses.fields(cls)}
+
+
+def _build(cls: type[Any], data: dict[str, Any], path: str) -> Any:
+    """Construct dataclass ``cls`` from ``data``. Unknown keys are ignored (forward compatible)."""
+    kwargs: dict[str, Any] = {}
+    for f in dataclasses.fields(cls):
+        where = f"{path}.{f.name}"
+        if f.name in data:
+            kwargs[f.name] = _coerce(data[f.name], _field_types(cls)[f.name], where)
+        elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
+            raise ProtocolError(f"{where}: missing")
+    return cls(**kwargs)
+
+
+def _coerce(value: Any, expected: Any, path: str) -> Any:
+    origin = get_origin(expected)
+    if origin in (Union, types.UnionType):
+        options = get_args(expected)
+        if value is None:
+            if type(None) in options:
+                return None
+            raise ProtocolError(f"{path}: must not be null")
+        inner = next(o for o in options if o is not type(None))
+        return _coerce(value, inner, path)
+    if value is None:
+        raise ProtocolError(f"{path}: must not be null")
+    if expected is str:
+        if not isinstance(value, str):
+            raise ProtocolError(f"{path}: expected string")
+        return value
+    if expected is bool:
+        if not isinstance(value, bool):
+            raise ProtocolError(f"{path}: expected boolean")
+        return value
+    if expected is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ProtocolError(f"{path}: expected integer")
+        return value
+    if expected is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ProtocolError(f"{path}: expected number")
+        return float(value)
+    if origin is dict:
+        if not isinstance(value, dict):
+            raise ProtocolError(f"{path}: expected object")
+        value_type = get_args(expected)[1]
+        return {str(k): _coerce(v, value_type, f"{path}.{k}") for k, v in value.items()}
+    if origin is list:
+        if not isinstance(value, list):
+            raise ProtocolError(f"{path}: expected array")
+        item_type = get_args(expected)[0]
+        return [_coerce(v, item_type, f"{path}[{i}]") for i, v in enumerate(value)]
+    if dataclasses.is_dataclass(expected) and isinstance(expected, type):
+        if not isinstance(value, dict):
+            raise ProtocolError(f"{path}: expected object")
+        return _build(expected, value, path)
+    if isinstance(expected, type) and issubclass(expected, Enum):
+        try:
+            return expected(value)
+        except ValueError as exc:
+            raise ProtocolError(f"{path}: {value!r} is not a valid {expected.__name__}") from exc
+    raise ProtocolError(f"{path}: unsupported field type {expected!r}")  # pragma: no cover
+
+
+# --------------------------------------------------------------------------- endpoints
+
+# Assumption: hostnames and IPv4 addresses. IPv6 literals are rejected because the data
+# plane sockets are not configured for IPv6.
+_HOST = r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"
+_TCP_ENDPOINT = re.compile(rf"^tcp://(?P<host>{_HOST}):(?P<port>[0-9]{{1,5}})$")
+# A host whose last label is a number is an address, in one of the many spellings that C
+# libraries accept: "0", "127.1", "0x7f.0.0.1". Only the plain dotted form is allowed.
+_NUMERIC_HOST = re.compile(r"(^|\.)(0[xX][0-9A-Fa-f]*|[0-9]+)$")
+_LOCAL_NAMES = {"localhost"}
+
+
+def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> str:
+    """Accept only ``tcp://<concrete host>:<port 1..65535>``.
+
+    The cloud service relays advertised endpoints to other members, who dial them. Without
+    this check a member could make its peers dial other transports (``ipc://``,
+    ``inproc://``), several addresses at once, or a wildcard address.
+
+    ``allow_loopback=False`` also refuses loopback and link local addresses. The cloud
+    service passes it for a member whose control connection comes from another machine:
+    such an address would point that member's peers at a port on their own hosts.
+    """
+    if not isinstance(endpoint, str) or len(endpoint) > 300:
+        raise ProtocolError("endpoint must be a short string")
+    match = _TCP_ENDPOINT.fullmatch(endpoint)
+    if match is None:
+        raise ProtocolError(f"endpoint {endpoint!r} is not tcp://<host>:<port>")
+    if not 1 <= int(match["port"]) <= 65535:
+        raise ProtocolError(f"endpoint {endpoint!r} has an invalid port")
+    host = match["host"]
+    local = host.lower() in _LOCAL_NAMES
+    if _NUMERIC_HOST.search(host):
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ProtocolError(f"endpoint {endpoint!r} has a malformed address") from None
+        if address.is_unspecified or address.is_multicast or address.is_reserved:
+            raise ProtocolError(f"endpoint {endpoint!r} is no address of one host")
+        local = address.is_loopback or address.is_link_local
+    if local and not allow_loopback:
+        raise ProtocolError(f"endpoint {endpoint!r} is only reachable on the sender's own host")
+    return endpoint

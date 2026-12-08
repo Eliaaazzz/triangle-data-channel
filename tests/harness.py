@@ -1,0 +1,305 @@
+"""A stand-in for the cloud service and the two other session members.
+
+Unit tests for one entity (the Robot agent, the User client or the Player runtime) use it
+to play everything else: the test holds the server end of the control channel and runs the
+two other corners of the triangle as plain ``MeshSession`` objects on the in memory
+transport.
+
+Typical use for an entity that registers as a robot::
+
+    harness = MemberHarness(Role.ROBOT)
+    agent = RobotAgent(config, transport=harness.transport, connect=harness.connect)
+    task = asyncio.create_task(agent.run())
+    cloud = await harness.accept()
+    register = await cloud.expect(Register)
+    await cloud.send(Registered(robot_id=register.robot_id, heartbeat_interval=0.05,
+                                heartbeat_timeout=0.3))
+    session = await harness.open_session(cloud, public_key=register.public_key)
+    await session.user.publish(Topic.COMMAND, {"command": "stop"})
+    ...
+    await harness.close()
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+from typing import TypeVar
+
+from common.control import ControlChannel, MemoryChannel
+from common.errors import ChannelClosed, ControlConnectError, ProtocolError
+from common.mesh import MeshSession, MeshTimings
+from common.protocol import (
+    Heartbeat,
+    HeartbeatAck,
+    MeshReady,
+    Message,
+    PeerDescriptor,
+    SessionActive,
+    SessionClosed,
+    SessionOffer,
+    SessionPeers,
+    SessionReady,
+    validate_tcp_endpoint,
+)
+from common.pubsub.base import NodeIdentity
+from common.pubsub.memory import MemoryNetwork
+from common.topics import Role
+from tests.helpers import FAST, ROBOT_ID, Inbox
+
+_T = TypeVar("_T", bound=Message)
+
+DEFAULT_COMMAND_TTL = 0.6
+
+
+class CloudEnd:
+    """The server side of one control connection.
+
+    A background reader answers heartbeats and queues every other message for ``expect``.
+    """
+
+    def __init__(self, channel: MemoryChannel) -> None:
+        self.channel = channel
+        self.ack_heartbeats = True
+        self.heartbeats: list[Heartbeat] = []
+        self.closed = asyncio.Event()
+        self._inbox: asyncio.Queue[Message] = asyncio.Queue()
+        self._reader = asyncio.create_task(self._pump(), name="harness-cloud-end")
+
+    async def _pump(self) -> None:
+        try:
+            while True:
+                try:
+                    message = await self.channel.receive()
+                except ProtocolError:
+                    continue
+                if isinstance(message, Heartbeat):
+                    self.heartbeats.append(message)
+                    if self.ack_heartbeats:
+                        await self.channel.send(HeartbeatAck(seq=message.seq))
+                    continue
+                self._inbox.put_nowait(message)
+        except ChannelClosed:
+            self.closed.set()
+
+    async def expect(self, kind: type[_T], timeout: float = 3.0) -> _T:
+        """Return the next message, which must be of type ``kind``."""
+        try:
+            message = await asyncio.wait_for(self._inbox.get(), timeout)
+        except asyncio.TimeoutError:
+            raise AssertionError(f"no {kind.__name__} within {timeout} s") from None
+        assert isinstance(message, kind), f"expected {kind.__name__}, got {message!r}"
+        return message
+
+    def pending(self) -> list[Message]:
+        """Messages received and not yet consumed by ``expect``."""
+        return list(self._inbox._queue)  # type: ignore[attr-defined]
+
+    async def send(self, message: Message) -> None:
+        await self.channel.send(message)
+
+    async def close(self) -> None:
+        """Drop the connection, as a crashed or restarted cloud service would."""
+        await self.channel.close()
+        self._reader.cancel()
+        await asyncio.gather(self._reader, return_exceptions=True)
+        self.closed.set()
+
+
+class HarnessSession:
+    """The two members the test plays, already meshed with the entity under test."""
+
+    def __init__(
+        self,
+        session_id: str,
+        robot_id: str,
+        command_ttl: float,
+        peers: dict[Role, MeshSession],
+        endpoint: str,
+    ) -> None:
+        self.session_id = session_id
+        self.robot_id = robot_id
+        self.command_ttl = command_ttl
+        self.peers = peers
+        self.endpoint = endpoint  # the endpoint announced by the entity under test
+        self.inbox = {role: Inbox(session) for role, session in peers.items()}
+
+    @property
+    def robot(self) -> MeshSession:
+        return self.peers[Role.ROBOT]
+
+    @property
+    def user(self) -> MeshSession:
+        return self.peers[Role.USER]
+
+    @property
+    def player(self) -> MeshSession:
+        return self.peers[Role.PLAYER]
+
+    async def close(self) -> None:
+        await asyncio.gather(*(peer.close() for peer in self.peers.values()))
+
+
+class MemberHarness:
+    """See the module docstring. ``role`` is the role of the entity under test."""
+
+    def __init__(
+        self,
+        role: Role,
+        *,
+        network: MemoryNetwork | None = None,
+        timings: MeshTimings = FAST,
+        command_ttl: float = DEFAULT_COMMAND_TTL,
+        robot_id: str = ROBOT_ID,
+    ) -> None:
+        self.role = role
+        self.network = network or MemoryNetwork()
+        self.transport = self.network.transport()
+        self.timings = timings
+        self.command_ttl = command_ttl
+        self.robot_id = robot_id
+        self.refuse_connections = False
+        self.connect_attempts = 0
+        self.sessions: list[HarnessSession] = []
+        self._ends: list[CloudEnd] = []
+        self._accepted: asyncio.Queue[CloudEnd] = asyncio.Queue()
+        self._session_ids = itertools.count(1)
+
+    # ------------------------------------------------------------------ control plane
+
+    async def connect(self) -> ControlChannel:
+        """Pass this as the entity's connector. Each call is a new control connection."""
+        self.connect_attempts += 1
+        if self.refuse_connections:
+            raise ControlConnectError("connection refused by the test harness")
+        client, server = MemoryChannel.pair()
+        end = CloudEnd(server)
+        self._ends.append(end)
+        self._accepted.put_nowait(end)
+        return client
+
+    async def accept(self, timeout: float = 3.0) -> CloudEnd:
+        """The server side of the entity's next control connection."""
+        try:
+            return await asyncio.wait_for(self._accepted.get(), timeout)
+        except asyncio.TimeoutError:
+            raise AssertionError(f"the entity did not connect within {timeout} s") from None
+
+    # ------------------------------------------------------------------ session setup
+
+    async def _start_peers(
+        self, session_id: str, public_key: str
+    ) -> tuple[dict[Role, MeshSession], dict[Role, str], dict[Role, str]]:
+        others = [role for role in Role if role is not self.role]
+        identities: dict[Role, NodeIdentity] = {r: self.transport.new_identity() for r in others}
+        keys = {**{r: i.public_key for r, i in identities.items()}, self.role: public_key}
+        peers = {
+            role: MeshSession(
+                role=role,
+                robot_id=self.robot_id,
+                session_id=session_id,
+                node=self.transport.create_node(identities[role]),
+                peers={other: keys[other] for other in Role if other is not role},
+                timings=self.timings,
+                label="harness",
+            )
+            for role in others
+        }
+        endpoints = {role: await peer.start() for role, peer in peers.items()}
+        return peers, endpoints, keys
+
+    def _build_offer(
+        self, session_id: str, keys: dict[Role, str], endpoints: dict[Role, str]
+    ) -> SessionOffer:
+        # The offer names the Player's endpoint.
+        # The third member's endpoint follows in session_peers.
+        others = [role for role in Role if role is not self.role]
+        return SessionOffer(
+            session_id=session_id,
+            robot_id=self.robot_id,
+            role=self.role.value,
+            peers={
+                role.value: PeerDescriptor(
+                    public_key=keys[role],
+                    endpoint=endpoints[role] if role is Role.PLAYER else None,
+                )
+                for role in others
+            },
+            status_interval=self.timings.status_interval,
+            handshake_interval=self.timings.handshake_interval,
+            peer_timeout=self.timings.peer_timeout,
+            command_ttl=self.command_ttl,
+        )
+
+    async def _connect_peers(
+        self,
+        cloud: CloudEnd,
+        session_id: str,
+        peers: dict[Role, MeshSession],
+        keys: dict[Role, str],
+        endpoints: dict[Role, str],
+        entity_endpoint: str,
+    ) -> None:
+        first, second = list(peers)
+        await peers[first].connect_peer(second, endpoints[second])
+        await peers[second].connect_peer(first, endpoints[first])
+        for peer in peers.values():
+            await peer.connect_peer(self.role, entity_endpoint)
+        late = [role for role in peers if role is not Role.PLAYER]
+        if late:
+            await cloud.send(
+                SessionPeers(
+                    session_id=session_id,
+                    peers={
+                        role.value: PeerDescriptor(public_key=keys[role], endpoint=endpoints[role])
+                        for role in late
+                    },
+                )
+            )
+
+    async def open_session(
+        self,
+        cloud: CloudEnd,
+        *,
+        public_key: str,
+        activate: bool = True,
+        req_id: str | None = None,
+        session_id: str | None = None,
+    ) -> HarnessSession:
+        """Run the session handshake against the entity, in the cloud service's order.
+
+        ``public_key`` is the key the entity announced (in ``register``, ``hello`` or
+        ``player_hello``). With ``activate`` the entity also receives ``session_active``,
+        carrying ``req_id`` (pass the ``req_id`` of a user's ``connect_robot``).
+        """
+        session_id = session_id or f"session-{next(self._session_ids)}"
+        peers, endpoints, keys = await self._start_peers(session_id, public_key)
+        await cloud.send(self._build_offer(session_id, keys, endpoints))
+        ready = await cloud.expect(SessionReady)
+        assert ready.session_id == session_id
+        validate_tcp_endpoint(ready.endpoint)
+        session = HarnessSession(session_id, self.robot_id, self.command_ttl, peers, ready.endpoint)
+        self.sessions.append(session)
+        await self._connect_peers(cloud, session_id, peers, keys, endpoints, ready.endpoint)
+        mesh_ready = await cloud.expect(MeshReady)
+        assert mesh_ready.session_id == session_id
+        await asyncio.gather(*(peer.wait_ready(3.0) for peer in peers.values()))
+        if activate:
+            await cloud.send(SessionActive(session_id=session_id, req_id=req_id))
+        return session
+
+    async def close_session(
+        self, cloud: CloudEnd, session: HarnessSession, reason: str = "user_requested"
+    ) -> None:
+        """Tell the entity the session is over, then stop the two played members."""
+        with contextlib.suppress(ChannelClosed):
+            await cloud.send(SessionClosed(session_id=session.session_id, reason=reason))
+        await session.close()
+
+    # ------------------------------------------------------------------ teardown
+
+    async def close(self) -> None:
+        """Close every played member and every control connection."""
+        await asyncio.gather(*(session.close() for session in self.sessions))
+        await asyncio.gather(*(end.close() for end in self._ends))

@@ -1,0 +1,271 @@
+"""The ZeroMQ transport on real loopback sockets: contract, CURVE, limits and cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import socket
+import sys
+import threading
+
+import pytest
+import zmq
+import zmq.asyncio
+
+from common.errors import ConfigError, ProtocolError
+from common.pubsub import zmq_node
+from common.pubsub.base import PubSubNode, Transport
+from common.pubsub.zmq_node import ZmqOptions, ZmqTransport
+from common.topics import Role, Topic
+from tests.helpers import eventually, start_trio
+from tests.transport_contract import TOPIC, Endpoint, TransportContract, link_up
+
+
+class TestZmqTransport(TransportContract):
+    @pytest.fixture
+    def transport(self) -> Transport:
+        return ZmqTransport()
+
+    async def test_endpoint_is_an_ephemeral_loopback_port(
+        self, transport: Transport, nodes: list[Endpoint]
+    ) -> None:
+        first = await self.make(transport, nodes).start()
+        second = await self.make(transport, nodes).start()
+        assert re.fullmatch(r"tcp://127\.0\.0\.1:\d+", first.address)
+        assert first.address != second.address
+
+    async def test_client_without_curve_receives_nothing(
+        self, transport: Transport, nodes: list[Endpoint]
+    ) -> None:
+        publisher, member = await self.pair(transport, nodes)
+        await member.subscribe(publisher)
+        context = zmq.asyncio.Context()
+        plain = context.socket(zmq.SUB)
+        plain.setsockopt(zmq.LINGER, 0)
+        plain.setsockopt(zmq.SUBSCRIBE, b"")
+        plain.connect(publisher.address)
+        try:
+            await link_up(publisher, member)
+            for n in range(20):
+                await publisher.node.publish(TOPIC, b"{}", str(n).encode())
+                await asyncio.sleep(0.01)
+            await eventually(lambda: len(member.received) == 20)
+            assert await plain.poll(timeout=100) == 0
+        finally:
+            plain.close()
+            context.term()
+
+    async def test_client_with_an_unknown_key_receives_nothing(
+        self, transport: Transport, nodes: list[Endpoint]
+    ) -> None:
+        """A raw CURVE client that knows the server key but is not on the allowlist."""
+        publisher, member = await self.pair(transport, nodes)
+        await member.subscribe(publisher)
+        public, secret = zmq.curve_keypair()
+        context = zmq.asyncio.Context()
+        intruder = context.socket(zmq.SUB)
+        intruder.setsockopt(zmq.LINGER, 0)
+        intruder.setsockopt(zmq.CURVE_SERVERKEY, publisher.identity.public_key.encode())
+        intruder.setsockopt(zmq.CURVE_PUBLICKEY, public)
+        intruder.setsockopt(zmq.CURVE_SECRETKEY, secret)
+        intruder.setsockopt(zmq.SUBSCRIBE, b"")
+        intruder.connect(publisher.address)
+        try:
+            await link_up(publisher, member)
+            for n in range(20):
+                await publisher.node.publish(TOPIC, b"{}", str(n).encode())
+                await asyncio.sleep(0.01)
+            await eventually(lambda: len(member.received) == 20)
+            assert await intruder.poll(timeout=100) == 0
+        finally:
+            intruder.close()
+            context.term()
+
+    async def test_receiver_cuts_off_a_peer_that_exceeds_the_frame_limit(
+        self, transport: Transport, nodes: list[Endpoint]
+    ) -> None:
+        """A member that bypasses the sender side check loses that link for good.
+
+        libzmq disconnects the peer and does not redial after a protocol violation. The
+        mesh layer then reports the peer lost (peer_timeout), which is the safe outcome.
+        """
+        rogue_transport = ZmqTransport(ZmqOptions(max_message_bytes=1024 * 1024))
+        rogue = Endpoint(rogue_transport)
+        strict, lenient = self.make(transport, nodes), Endpoint(rogue_transport)
+        nodes.extend([rogue, lenient])
+        await rogue.start(strict, lenient)
+        await strict.start(rogue)
+        await lenient.start(rogue)
+        await strict.subscribe(rogue)
+        await lenient.subscribe(rogue)
+        await link_up(rogue, strict)
+        await link_up(rogue, lenient)
+        await asyncio.sleep(0.1)
+        strict.received.clear()  # probes of the second link_up also reached this node
+
+        await rogue.node.publish(TOPIC, b"{}", b"x" * 100_000)
+        for n in range(30):
+            await rogue.node.publish(TOPIC, b"{}", str(n).encode())
+            await asyncio.sleep(0.02)
+        await eventually(lambda: len(lenient.received) == 31)  # the publisher is healthy
+        assert strict.received == []
+
+    async def test_connect_refuses_endpoints_that_are_not_tcp(
+        self, transport: Transport, nodes: list[Endpoint]
+    ) -> None:
+        node = await self.make(transport, nodes).start()
+        for endpoint in ("ipc:///tmp/x", "inproc://zeromq.zap.01", "tcp://0.0.0.0:5000"):
+            with pytest.raises(ProtocolError):
+                await node.node.connect(
+                    peer_id="peer", endpoint=endpoint, public_key="k" * 40, topics=[TOPIC]
+                )
+
+    async def test_closing_nodes_releases_their_threads(self, transport: Transport) -> None:
+        async def cycle() -> None:
+            endpoints = [Endpoint(transport) for _ in range(3)]
+            for endpoint in endpoints:
+                await endpoint.start(*endpoints)
+            for endpoint in endpoints:
+                for other in endpoints:
+                    if other is not endpoint:
+                        await endpoint.subscribe(other, peer_id=other.address)
+            await asyncio.gather(*(endpoint.node.close() for endpoint in endpoints))
+
+        def node_threads() -> list[str]:
+            # asyncio's executor keeps idle worker threads by design. Everything else that
+            # appears while nodes exist (the ZAP authenticator threads) must be gone.
+            return sorted(
+                t.name for t in threading.enumerate() if not t.name.startswith("asyncio_")
+            )
+
+        await cycle()  # warm up: the event loop's own helper thread now exists
+        baseline = node_threads()
+        for _ in range(3):
+            await cycle()
+        await eventually(lambda: node_threads() == baseline, timeout=5.0)
+
+
+async def test_unencrypted_mode_exists_for_benchmark_comparison() -> None:
+    transport = ZmqTransport(ZmqOptions(secure=False))
+    publisher, subscriber = Endpoint(transport), Endpoint(transport)
+    try:
+        await publisher.start()
+        await subscriber.start()
+        await subscriber.subscribe(publisher)
+        await link_up(publisher, subscriber)
+        await publisher.node.publish(TOPIC, b"{}", b"plain")
+        await eventually(lambda: subscriber.payloads() == [b"plain"])
+    finally:
+        await asyncio.gather(publisher.node.close(), subscriber.node.close())
+
+
+def test_windows_without_tornado_is_refused_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # pyzmq needs tornado to work with asyncio's default event loop on Windows. A missing
+    # package must be reported when the program starts, with the command that fixes it.
+    monkeypatch.setattr(zmq_node, "_tornado_installed", lambda: False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(ConfigError, match=r"tornado.*pip install -r requirements\.txt"):
+        ZmqTransport()
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert ZmqTransport().options.bind_host == "127.0.0.1"
+
+
+def test_wildcard_bind_needs_an_advertise_host() -> None:
+    with pytest.raises(ConfigError, match="advertise"):
+        ZmqTransport(ZmqOptions(bind_host="0.0.0.0"))
+
+
+async def test_advertise_host_replaces_the_bind_host_in_the_endpoint() -> None:
+    transport = ZmqTransport(ZmqOptions(bind_host="0.0.0.0", advertise_host="127.0.0.1"))
+    endpoint = Endpoint(transport)
+    try:
+        await endpoint.start()
+        assert re.fullmatch(r"tcp://127\.0\.0\.1:\d+", endpoint.address)
+    finally:
+        await endpoint.node.close()
+
+
+async def test_triangle_over_real_sockets_with_curve() -> None:
+    """The brief's mesh: three pub/sub servers, six encrypted directed links."""
+    trio = await start_trio(ZmqTransport())
+    try:
+        await trio.wait_ready(10.0)
+        await trio.robot.publish(Topic.SENSOR, {"state": 25.5})
+        await trio.player.publish(Topic.PROCESSED, {"state": 25.5, "status": "normal"})
+        await trio.user.publish(Topic.COMMAND, {"command": "forward"})
+        robot, user, player = Role.ROBOT, Role.USER, Role.PLAYER
+        await eventually(lambda: trio.inbox[player].payloads(Topic.SENSOR) == [{"state": 25.5}])
+        await eventually(lambda: trio.inbox[user].payloads(Topic.SENSOR) == [{"state": 25.5}])
+        await eventually(
+            lambda: (
+                trio.inbox[user].payloads(Topic.PROCESSED) == [{"state": 25.5, "status": "normal"}]
+            )
+        )
+        await eventually(
+            lambda: trio.inbox[robot].payloads(Topic.COMMAND) == [{"command": "forward"}]
+        )
+        assert trio.inbox[player].payloads(Topic.COMMAND) == []
+        for role, session in trio.sessions.items():
+            for other in Role:
+                if other is not role:
+                    assert session.stats.received[(other, Topic.STATUS)] > 0
+    finally:
+        await trio.close()
+
+
+async def test_member_of_another_session_cannot_join_the_triangle() -> None:
+    """Allowlists are per session: valid keys of one session open nothing in another."""
+    transport = ZmqTransport()
+    first = await start_trio(transport, session_id="session-a")
+    second = await start_trio(transport, session_id="session-b", connect=False)
+    try:
+        await first.wait_ready(10.0)
+        # The user of session B dials the robot of session A.
+        await second.user.connect_peer(Role.ROBOT, first.endpoints[Role.ROBOT])
+        await first.robot.publish(Topic.SENSOR, {"state": 1.0})
+        await eventually(lambda: len(first.inbox[Role.USER].payloads(Topic.SENSOR)) == 1)
+        await asyncio.sleep(0.3)
+        assert second.inbox[Role.USER].messages == []
+        assert second.user.stats.dropped == 0  # nothing even arrived
+    finally:
+        await asyncio.gather(first.close(), second.close())
+
+
+async def test_a_cancelled_close_still_releases_the_port_and_the_threads() -> None:
+    transport = ZmqTransport()
+
+    async def ignore(*frame: object) -> None:
+        return None
+
+    async def linked_pair() -> tuple[PubSubNode, PubSubNode, str]:
+        first, second = transport.new_identity(), transport.new_identity()
+        node, peer = transport.create_node(first), transport.create_node(second)
+        endpoint = await node.start(authorized_keys=[second.public_key], on_message=ignore)
+        peer_endpoint = await peer.start(authorized_keys=[first.public_key], on_message=ignore)
+        await node.connect(
+            peer_id="user", endpoint=peer_endpoint, public_key=second.public_key, topics=["x"]
+        )
+        return node, peer, endpoint
+
+    def node_threads() -> list[str]:
+        return sorted(t.name for t in threading.enumerate() if not t.name.startswith("asyncio_"))
+
+    node, peer, _ = await linked_pair()
+    await asyncio.gather(node.close(), peer.close())
+    baseline = node_threads()  # the event loop's own helper thread exists from here on
+
+    node, peer, endpoint = await linked_pair()
+    try:
+        closing = asyncio.create_task(node.close())
+        await asyncio.sleep(0)  # close() now waits for the link's receive task
+        closing.cancel()
+        await asyncio.gather(closing, return_exceptions=True)
+        await node.close()  # returns when the teardown the first call began is complete
+        host, port = endpoint.removeprefix("tcp://").rsplit(":", 1)
+        with socket.socket() as probe:
+            probe.bind((host, int(port)))  # the port is free again
+        with pytest.raises(RuntimeError, match="not running"):
+            await node.publish("x", b"{}", b"{}")
+    finally:
+        await peer.close()
+    await eventually(lambda: node_threads() == baseline, timeout=5.0)

@@ -1,0 +1,155 @@
+"""Helpers shared by the test modules."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable, Collection
+
+from common.mesh import MeshMessage, MeshSession, MeshTimings
+from common.pubsub.base import MessageHandler, NodeIdentity, PubSubNode, Transport
+from common.topics import Role, Topic
+
+# Timings that make liveness tests finish in a fraction of a second.
+FAST = MeshTimings(status_interval=0.05, handshake_interval=0.01, peer_timeout=0.3)
+ROBOT_ID = "jetbot-01"
+SESSION_ID = "session-1"
+
+
+async def eventually(
+    predicate: Callable[[], bool], *, timeout: float = 3.0, interval: float = 0.005, what: str = ""
+) -> None:
+    """Wait until ``predicate()`` is true. Fail the test with ``what`` on timeout."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"condition not met within {timeout} s: {what or predicate}")
+        await asyncio.sleep(interval)
+
+
+class Inbox:
+    """Collects the messages a mesh session receives, per topic."""
+
+    def __init__(self, session: MeshSession) -> None:
+        self.messages: list[MeshMessage] = []
+        for topic in Topic:
+            session.on(topic, self.messages.append)
+
+    def payloads(self, topic: Topic, sender: Role | None = None) -> list[dict]:
+        return [
+            dict(m.payload)
+            for m in self.messages
+            if m.topic is topic and (sender is None or m.sender is sender)
+        ]
+
+    def events(self, sender: Role | None = None) -> list[dict]:
+        """Status messages that are events or notes, without the periodic heartbeats."""
+        return [p for p in self.payloads(Topic.STATUS, sender) if "event" in p or "note" in p]
+
+
+class Trio:
+    """Three mesh sessions on one transport: the triangle of the brief."""
+
+    def __init__(self, sessions: dict[Role, MeshSession], endpoints: dict[Role, str]) -> None:
+        self.sessions = sessions
+        self.endpoints = endpoints
+        self.inbox = {role: Inbox(session) for role, session in sessions.items()}
+
+    @property
+    def robot(self) -> MeshSession:
+        return self.sessions[Role.ROBOT]
+
+    @property
+    def user(self) -> MeshSession:
+        return self.sessions[Role.USER]
+
+    @property
+    def player(self) -> MeshSession:
+        return self.sessions[Role.PLAYER]
+
+    async def connect_all(self) -> None:
+        """Every member subscribes to both others: six directed links."""
+        for role, session in self.sessions.items():
+            for other in Role:
+                if other is not role:
+                    await session.connect_peer(other, self.endpoints[other])
+
+    async def wait_ready(self, timeout: float = 5.0) -> None:
+        await asyncio.gather(*(s.wait_ready(timeout) for s in self.sessions.values()))
+
+    async def close(self) -> None:
+        await asyncio.gather(*(s.close() for s in self.sessions.values()))
+
+
+async def start_trio(
+    transport: Transport,
+    *,
+    timings: MeshTimings = FAST,
+    robot_id: str = ROBOT_ID,
+    session_id: str = SESSION_ID,
+    identities: dict[Role, NodeIdentity] | None = None,
+    connect: bool = True,
+) -> Trio:
+    """Start robot, user and player sessions. With ``connect``, also link every pair."""
+    identities = identities or {role: transport.new_identity() for role in Role}
+    sessions = {
+        role: MeshSession(
+            role=role,
+            robot_id=robot_id,
+            session_id=session_id,
+            node=transport.create_node(identities[role]),
+            peers={other: identities[other].public_key for other in Role if other is not role},
+            timings=timings,
+            label="test",
+        )
+        for role in Role
+    }
+    endpoints = {role: await session.start() for role, session in sessions.items()}
+    trio = Trio(sessions, endpoints)
+    if connect:
+        await trio.connect_all()
+    return trio
+
+
+class GatedCloseTransport(Transport):
+    """Wraps a transport. Its nodes finish ``close()`` only once ``gate`` is set.
+
+    Releasing real sockets takes a moment. Tests use this to look at what happens meanwhile.
+    """
+
+    def __init__(self, inner: Transport, gate: asyncio.Event) -> None:
+        self._inner = inner
+        self.gate = gate
+        self.closing = asyncio.Event()  # set when the first node began to close
+        self.closed_nodes = 0
+
+    def new_identity(self) -> NodeIdentity:
+        return self._inner.new_identity()
+
+    def create_node(self, identity: NodeIdentity) -> PubSubNode:
+        return _GatedCloseNode(self._inner.create_node(identity), self)
+
+
+class _GatedCloseNode(PubSubNode):
+    def __init__(self, inner: PubSubNode, owner: GatedCloseTransport) -> None:
+        self._inner = inner
+        self._owner = owner
+
+    async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
+        return await self._inner.start(authorized_keys=authorized_keys, on_message=on_message)
+
+    async def connect(
+        self, *, peer_id: str, endpoint: str, public_key: str, topics: Collection[str]
+    ) -> None:
+        await self._inner.connect(
+            peer_id=peer_id, endpoint=endpoint, public_key=public_key, topics=topics
+        )
+
+    async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
+        await self._inner.publish(topic, header, payload)
+
+    async def close(self) -> None:
+        self._owner.closing.set()
+        await self._owner.gate.wait()
+        await self._inner.close()
+        self._owner.closed_nodes += 1

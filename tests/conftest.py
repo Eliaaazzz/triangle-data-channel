@@ -1,0 +1,30 @@
+"""Shared pytest configuration.
+
+Tests are marked by location: everything under ``tests/unit`` is ``unit`` (no sockets),
+everything under ``tests/integration`` is ``integration`` (real sockets and processes).
+Run one group with ``pytest -m unit`` or ``pytest -m integration``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from common.pubsub.memory import MemoryNetwork
+
+_TESTS_ROOT = Path(__file__).parent
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        relative = Path(str(item.fspath)).resolve().relative_to(_TESTS_ROOT.resolve())
+        group = relative.parts[0] if relative.parts else ""
+        if group in ("unit", "integration"):
+            item.add_marker(getattr(pytest.mark, group))
+
+
+@pytest.fixture
+def network() -> MemoryNetwork:
+    """A fresh in memory network per test."""
+    return MemoryNetwork()

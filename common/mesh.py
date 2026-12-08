@@ -1,0 +1,465 @@
+"""``MeshSession``: one entity's membership in the pub/sub mesh of one robot session.
+
+It sits on a ``PubSubNode`` and adds everything that is the same for Robot, User and Player:
+
+- the topic matrix on publish, subscribe and receive,
+- the message envelope (sender, session, sequence number, timestamp),
+- status heartbeats, peer liveness and mesh readiness,
+- logging of every received message, which is how each entity prints what it receives.
+
+Assumption: "print all data it receives" in the brief means one log line per received
+message. The Player's lines appear on the output of the cloud service that spawned it.
+
+Reference: docs/DESIGN.md sections 4.4 and 6.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import logging
+import math
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from common.errors import MeshError, ProtocolError, TopicPermissionError
+from common.logging_utils import entity_logger
+from common.pubsub.base import PubSubNode
+from common.tasks import TaskSet, Teardown, wait_for
+from common.teleop import STATE_OFFLINE, STATE_ONLINE
+from common.topics import (
+    Role,
+    Topic,
+    can_publish,
+    can_receive,
+    parse_topic,
+    topic_name,
+    topics_from,
+)
+
+
+@dataclass(frozen=True)
+class MeshTimings:
+    """Intervals shared by all members of a session. The cloud service dictates them."""
+
+    status_interval: float = 1.0
+    handshake_interval: float = 0.1
+    peer_timeout: float = 3.0
+
+    def __post_init__(self) -> None:
+        # A member takes these from the offer. Zero or NaN would spin its heartbeat loop.
+        for name in ("status_interval", "handshake_interval", "peer_timeout"):
+            value = getattr(self, name)
+            number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not number or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a positive number, got {value!r}")
+
+
+@dataclass(frozen=True)
+class MeshMessage:
+    """A validated message received from a peer."""
+
+    topic: Topic
+    topic_name: str
+    sender: Role
+    seq: int
+    ts_ns: int
+    payload: Mapping[str, Any]
+    ref: int | None = None
+
+
+@dataclass
+class MeshStats:
+    """Counters for tests, benchmarks and the link verification report."""
+
+    sent: Counter[Topic] = field(default_factory=Counter)
+    received: Counter[tuple[Role, Topic]] = field(default_factory=Counter)
+    # Messages a peer sent that never arrived, detected from holes in the sequence numbers.
+    gaps: Counter[tuple[Role, Topic]] = field(default_factory=Counter)
+    # Frames discarded by validation (wrong sender, session, topic or shape).
+    dropped: int = 0
+
+
+@dataclass
+class _Peer:
+    role: Role
+    public_key: str
+    endpoint: str | None = None
+    last_seen: float | None = None
+    alive: bool = False
+    was_lost: bool = False
+    hears: frozenset[str] = frozenset()
+    last_seq: dict[Topic, int] = field(default_factory=dict)
+
+
+TopicHandler = Callable[[MeshMessage], "Awaitable[None] | None"]
+PeerHandler = Callable[[Role], None]
+StatusProvider = Callable[[], Mapping[str, Any]]
+
+
+class MeshSession:
+    """See the module docstring."""
+
+    def __init__(
+        self,
+        *,
+        role: Role,
+        robot_id: str,
+        session_id: str,
+        node: PubSubNode,
+        peers: Mapping[Role, str],
+        timings: MeshTimings | None = None,
+        label: str | None = None,
+        quiet_heartbeats: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if role in peers:
+            raise ValueError(f"{role.value} cannot be its own peer")
+        self.role = role
+        self.robot_id = robot_id
+        self.session_id = session_id
+        self.timings = timings or MeshTimings()
+        self.stats = MeshStats()
+        self._node = node
+        self._peers = {r: _Peer(role=r, public_key=key) for r, key in peers.items()}
+        self._clock = clock
+        self._quiet_heartbeats = quiet_heartbeats
+        self._logger = entity_logger(role.value, label or robot_id)
+        self._handlers: dict[Topic, TopicHandler] = {}
+        self._lost_handlers: list[PeerHandler] = []
+        self._recovered_handlers: list[PeerHandler] = []
+        self._status_provider: StatusProvider | None = None
+        self._sequence: Counter[Topic] = Counter()
+        self._ready = asyncio.Event()
+        self._kick = asyncio.Event()
+        self._tasks = TaskSet(self._logger)
+        self._started = False
+        self._closed = False
+        self._teardown = Teardown(self._shut_down, name=f"{role.value}-mesh-close")
+
+    # ------------------------------------------------------------------ configuration
+
+    def on(self, topic: Topic, handler: TopicHandler) -> None:
+        """Register the handler for a topic. Handlers for one peer run in arrival order."""
+        self._handlers[topic] = handler
+
+    def on_peer_lost(self, handler: PeerHandler) -> None:
+        """``handler(role)`` runs when a peer goes silent or says goodbye. It must not block."""
+        self._lost_handlers.append(handler)
+
+    def on_peer_recovered(self, handler: PeerHandler) -> None:
+        """``handler(role)`` runs when a lost peer is heard again. It must not block."""
+        self._recovered_handlers.append(handler)
+
+    def set_status_provider(self, provider: StatusProvider) -> None:
+        """``provider()`` returns extra fields merged into every status heartbeat."""
+        self._status_provider = provider
+
+    # ------------------------------------------------------------------ lifecycle
+
+    async def start(self) -> str:
+        """Bind the node with the peers' keys as its allowlist. Return the endpoint to advertise."""
+        if self._started or self._closed:
+            raise MeshError("mesh session was already started")
+        endpoint = await self._node.start(
+            authorized_keys=[peer.public_key for peer in self._peers.values()],
+            on_message=self._on_frames,
+        )
+        self._started = True
+        self._tasks.spawn(self._heartbeat_loop(), name=f"{self.role.value}-status-heartbeat")
+        self._tasks.spawn(self._liveness_loop(), name=f"{self.role.value}-peer-liveness")
+        return endpoint
+
+    async def connect_peer(self, role: Role, endpoint: str) -> None:
+        """Subscribe to the topics ``role`` may publish to this member. Idempotent."""
+        peer = self._peers.get(role)
+        if peer is None:
+            raise ValueError(f"{role.value} is not a member of this session")
+        if not self._started or self._closed:
+            raise MeshError("mesh session is not running")
+        if peer.endpoint is not None:
+            return
+        topics = [topic_name(self.robot_id, t) for t in topics_from(self.role, role)]
+        await self._node.connect(
+            peer_id=role.value, endpoint=endpoint, public_key=peer.public_key, topics=topics
+        )
+        peer.endpoint = endpoint
+
+    async def close(self) -> None:
+        """Say goodbye, stop the background tasks and release the node. Idempotent.
+
+        Every caller returns once the node is released. A caller that is cancelled does not
+        interrupt the teardown (see ``common.tasks.Teardown``).
+        """
+        await self._teardown()
+
+    async def _shut_down(self) -> None:
+        try:
+            if self._started:
+                try:
+                    # Peers react to this at once. Without it they would wait for peer_timeout.
+                    await self.publish_status(state=STATE_OFFLINE)
+                except Exception as exc:
+                    self._logger.debug("could not publish the offline status: %s", exc)
+        finally:
+            self._closed = True
+            try:
+                await self._tasks.close()
+            finally:
+                await self._node.close()
+
+    async def __aenter__(self) -> MeshSession:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
+
+    # ------------------------------------------------------------------ readiness and liveness
+
+    @property
+    def ready(self) -> bool:
+        """True once every peer has been heard and every peer has reported hearing us."""
+        return self._ready.is_set()
+
+    async def wait_ready(self, timeout: float | None = None) -> None:
+        await wait_for(self._ready.wait(), timeout)
+
+    def peer_alive(self, role: Role) -> bool:
+        return self._peers[role].alive
+
+    def peer_hears(self, role: Role) -> frozenset[str]:
+        """The peers ``role`` listed in its latest status heartbeat."""
+        return self._peers[role].hears
+
+    def check_liveness(self) -> None:
+        """Mark peers lost when they have been silent longer than ``peer_timeout``."""
+        now = self._clock()
+        for peer in self._peers.values():
+            if peer.alive and peer.last_seen is not None:
+                silent = now - peer.last_seen
+                if silent > self.timings.peer_timeout:
+                    self._mark_lost(peer, f"silent for {silent:.1f} s")
+
+    # ------------------------------------------------------------------ publishing
+
+    async def publish(
+        self, topic: Topic, payload: Mapping[str, Any], *, ref: int | None = None
+    ) -> int:
+        """Publish ``payload`` on ``topic``. Return the sequence number used.
+
+        ``ref`` is the sequence number of the message this one answers (section 6.3).
+        """
+        if not can_publish(self.role, topic):
+            raise TopicPermissionError(f"{self.role.value} may not publish {topic.value}")
+        if not self._started or self._closed:
+            raise MeshError("mesh session is not running")
+        self._sequence[topic] += 1
+        seq = self._sequence[topic]
+        header: dict[str, Any] = {
+            "sender": self.role.value,
+            "session": self.session_id,
+            "seq": seq,
+            "ts_ns": time.time_ns(),
+        }
+        if ref is not None:
+            header["ref"] = ref
+        await self._node.publish(
+            topic_name(self.robot_id, topic),
+            json.dumps(header, separators=(",", ":")).encode("utf-8"),
+            json.dumps(payload).encode("utf-8"),
+        )
+        self.stats.sent[topic] += 1
+        return seq
+
+    async def publish_status(self, **fields: Any) -> int:
+        """Publish a status message now. ``fields`` override the periodic ones."""
+        return await self.publish(Topic.STATUS, self._status_payload(fields))
+
+    def _status_payload(self, extra: Mapping[str, Any]) -> dict[str, Any]:
+        body: dict[str, Any] = {"entity": self.role.value, "state": STATE_ONLINE}
+        if self._status_provider is not None:
+            body.update(self._status_provider())
+        body.update(extra)
+        body["hears"] = sorted(peer.role.value for peer in self._peers.values() if peer.alive)
+        return body
+
+    # ------------------------------------------------------------------ receiving
+
+    async def _on_frames(self, peer_id: str, name: str, header: bytes, payload: bytes) -> None:
+        if self._closed:
+            return
+        try:
+            message = self._decode(peer_id, name, header, payload)
+        except ProtocolError as exc:
+            self.stats.dropped += 1
+            self._logger.warning("dropped a frame from %s on %s: %s", peer_id, name, exc)
+            return
+        peer = self._peers[message.sender]
+        self.stats.received[(message.sender, message.topic)] += 1
+        self._track_sequence(peer, message)
+        self._log_received(message)
+        goodbye = message.topic is Topic.STATUS and message.payload.get("state") == STATE_OFFLINE
+        if goodbye:
+            # A goodbye is the orderly end of a peer and no cause for alarm.
+            self._mark_lost(peer, "said goodbye", logging.INFO)
+        else:
+            self._mark_alive(peer)
+            if message.topic is Topic.STATUS:
+                self._absorb_hears(peer, message.payload)
+        handler = self._handlers.get(message.topic)
+        if handler is not None:
+            try:
+                result = handler(message)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                self._logger.exception("handler for %s failed", message.topic.value)
+        self._update_ready()
+
+    def _decode(self, peer_id: str, name: str, header: bytes, payload: bytes) -> MeshMessage:
+        try:
+            sender = Role(peer_id)
+        except ValueError as exc:
+            raise ProtocolError(f"unknown peer {peer_id!r}") from exc
+        if sender not in self._peers:
+            raise ProtocolError(f"{peer_id} is not a member of this session")
+        robot_id, topic = parse_topic(name)
+        if robot_id != self.robot_id:
+            raise ProtocolError(f"topic belongs to robot {robot_id!r}")
+        if not can_receive(self.role, sender, topic):
+            raise ProtocolError(
+                f"{sender.value} may not publish {topic.value} to {self.role.value}"
+            )
+        head = _json_object(header, "header")
+        # The link identifies the sender (section 6.2). The header must agree with it.
+        if head.get("sender") != peer_id:
+            raise ProtocolError(f"header names sender {head.get('sender')!r}")
+        if head.get("session") != self.session_id:
+            raise ProtocolError("frame belongs to another session")
+        seq, ts_ns, ref = head.get("seq"), head.get("ts_ns"), head.get("ref")
+        if not _is_int(seq) or not _is_int(ts_ns) or (ref is not None and not _is_int(ref)):
+            raise ProtocolError("header has malformed seq, ts_ns or ref")
+        return MeshMessage(
+            topic=topic,
+            topic_name=name,
+            sender=sender,
+            seq=seq,
+            ts_ns=ts_ns,
+            payload=_json_object(payload, "payload"),
+            ref=ref,
+        )
+
+    def _track_sequence(self, peer: _Peer, message: MeshMessage) -> None:
+        previous = peer.last_seq.get(message.topic)
+        if previous is not None and message.seq > previous + 1:
+            self.stats.gaps[(peer.role, message.topic)] += message.seq - previous - 1
+        peer.last_seq[message.topic] = message.seq
+
+    def _log_received(self, message: MeshMessage) -> None:
+        payload = message.payload
+        heartbeat = (
+            message.topic is Topic.STATUS
+            and "event" not in payload
+            and "note" not in payload
+            and payload.get("state") != STATE_OFFLINE
+        )
+        log = self._logger.debug if (heartbeat and self._quiet_heartbeats) else self._logger.info
+        log(
+            "RECV %s from=%s seq=%d %s",
+            message.topic_name,
+            message.sender.value,
+            message.seq,
+            json.dumps(payload),
+        )
+
+    def _absorb_hears(self, peer: _Peer, payload: Mapping[str, Any]) -> None:
+        hears = payload.get("hears")
+        listed = (
+            frozenset(h for h in hears if isinstance(h, str))
+            if isinstance(hears, list)
+            else frozenset()
+        )
+        if listed != peer.hears:
+            peer.hears = listed
+
+    def _mark_alive(self, peer: _Peer) -> None:
+        peer.last_seen = self._clock()
+        if peer.alive:
+            return
+        peer.alive = True
+        self._kick.set()  # our "hears" list changed: tell the mesh now
+        if peer.was_lost:
+            peer.was_lost = False
+            self._logger.info("peer %s is back", peer.role.value)
+            self._notify(self._recovered_handlers, peer.role)
+
+    def _mark_lost(self, peer: _Peer, why: str, level: int = logging.WARNING) -> None:
+        if not peer.alive:
+            return
+        peer.alive = False
+        peer.was_lost = True
+        peer.hears = frozenset()
+        self._kick.set()
+        self._logger.log(level, "peer %s lost: %s", peer.role.value, why)
+        self._notify(self._lost_handlers, peer.role)
+
+    def _notify(self, handlers: list[PeerHandler], role: Role) -> None:
+        for handler in handlers:
+            try:
+                handler(role)
+            except Exception:
+                self._logger.exception("peer handler failed for %s", role.value)
+
+    def _update_ready(self) -> None:
+        if self._ready.is_set():
+            return
+        me = self.role.value
+        if all(peer.alive and me in peer.hears for peer in self._peers.values()):
+            self._ready.set()
+            self._logger.info(
+                "mesh ready: links to and from %s verified",
+                ", ".join(sorted(peer.role.value for peer in self._peers.values())),
+            )
+
+    # ------------------------------------------------------------------ background loops
+
+    async def _heartbeat_loop(self) -> None:
+        # The loop also ends on the closed flag, so it does not depend on the cancellation
+        # alone (see ``common.tasks.wait_for``).
+        while not self._closed:
+            self._kick.clear()
+            try:
+                await self.publish_status()
+            except MeshError as exc:
+                self._logger.debug("status heartbeat skipped: %s", exc)
+            timings = self.timings
+            interval = timings.status_interval if self.ready else timings.handshake_interval
+            # Wake early when the set of peers we hear changes.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await wait_for(self._kick.wait(), interval)
+
+    async def _liveness_loop(self) -> None:
+        interval = max(min(self.timings.peer_timeout / 4, 0.25), 0.01)
+        while not self._closed:
+            await asyncio.sleep(interval)
+            self.check_liveness()
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _json_object(raw: bytes, what: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise ProtocolError(f"{what} is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise ProtocolError(f"{what} must be a JSON object")
+    return value

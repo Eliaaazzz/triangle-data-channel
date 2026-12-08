@@ -1,0 +1,434 @@
+"""MeshParticipant: the entity side of the session handshake, with the test as the cloud."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from collections.abc import AsyncIterator, Collection
+
+import pytest
+
+from common.errors import ChannelClosed
+from common.mesh import MeshSession
+from common.participant import LOCAL_CLOSE, MeshParticipant
+from common.protocol import (
+    Heartbeat,
+    MeshReady,
+    Message,
+    PeerDescriptor,
+    SessionActive,
+    SessionClosed,
+    SessionFailed,
+    SessionOffer,
+    SessionPeers,
+    SessionReady,
+)
+from common.pubsub.base import MessageHandler, NodeIdentity, PubSubNode, Transport
+from common.pubsub.memory import MemoryNetwork
+from common.topics import Role, Topic
+from tests.helpers import ROBOT_ID, SESSION_ID, GatedCloseTransport, eventually
+
+R, U, P = Role.ROBOT, Role.USER, Role.PLAYER
+
+
+class Member:
+    """One participant plus a record of what it sent and which hooks ran."""
+
+    def __init__(self, role: Role, transport: Transport) -> None:
+        self.role = role
+        self.identity = transport.new_identity()
+        self.sent: list[Message] = []
+        self.hooks: list[tuple] = []
+        self.fail_send = False
+        self.participant = MeshParticipant(
+            role=role,
+            label="test",
+            identity=self.identity,
+            transport=transport,
+            send=self._send,
+            configure=lambda session, offer: self.hooks.append(("configure", offer.command_ttl)),
+            on_active=lambda session: self.hooks.append(("active", session.session_id)),
+            on_end=lambda reason, detail: self.hooks.append(("end", reason, detail)),
+        )
+
+    async def _send(self, message: Message) -> None:
+        if self.fail_send:
+            raise ChannelClosed("control channel is gone")
+        self.sent.append(message)
+
+    def sent_of(self, kind: type) -> list:
+        return [m for m in self.sent if isinstance(m, kind)]
+
+    @property
+    def endpoint(self) -> str:
+        return self.sent_of(SessionReady)[0].endpoint
+
+
+class Cloud:
+    """Drives three members through the handshake the way the cloud service does."""
+
+    def __init__(self, network: MemoryNetwork) -> None:
+        self.network = network
+        self.transport = network.transport()
+        self.members = {role: Member(role, self.transport) for role in Role}
+
+    def offer(
+        self, role: Role, *, session_id: str = SESSION_ID, known: Collection[Role] = ()
+    ) -> SessionOffer:
+        peers = {
+            other.value: PeerDescriptor(
+                public_key=self.members[other].identity.public_key,
+                endpoint=self.members[other].endpoint if other in known else None,
+            )
+            for other in Role
+            if other is not role
+        }
+        return SessionOffer(
+            session_id=session_id,
+            robot_id=ROBOT_ID,
+            role=role.value,
+            peers=peers,
+            status_interval=0.05,
+            handshake_interval=0.01,
+            peer_timeout=0.3,
+            command_ttl=3.0,
+        )
+
+    def peers(self, role: Role, others: Collection[Role]) -> SessionPeers:
+        return SessionPeers(
+            session_id=SESSION_ID,
+            peers={
+                other.value: PeerDescriptor(
+                    public_key=self.members[other].identity.public_key,
+                    endpoint=self.members[other].endpoint,
+                )
+                for other in others
+            },
+        )
+
+    async def run_to_mesh_ready(self) -> None:
+        m = self.members
+        await m[P].participant.handle(self.offer(P))
+        await m[R].participant.handle(self.offer(R, known=[P]))
+        await m[U].participant.handle(self.offer(U, known=[P]))
+        await m[P].participant.handle(self.peers(P, [R, U]))
+        await m[R].participant.handle(self.peers(R, [U]))
+        await m[U].participant.handle(self.peers(U, [R]))
+        for member in m.values():
+            await eventually(
+                lambda member=member: member.sent_of(MeshReady) != [],
+                what=f"{member.role.value} reports mesh_ready",
+            )
+
+    async def activate(self) -> None:
+        for member in self.members.values():
+            await member.participant.handle(SessionActive(session_id=SESSION_ID))
+
+    async def close(self) -> None:
+        await asyncio.gather(*(m.participant.close() for m in self.members.values()))
+
+
+@pytest.fixture
+async def cloud(network: MemoryNetwork) -> AsyncIterator[Cloud]:
+    cloud = Cloud(network)
+    yield cloud
+    await cloud.close()
+
+
+async def test_full_handshake_reaches_active_on_all_three(cloud: Cloud) -> None:
+    await cloud.run_to_mesh_ready()
+    for member in cloud.members.values():
+        assert [type(m) for m in member.sent] == [SessionReady, MeshReady]
+        assert member.sent_of(MeshReady)[0].session_id == SESSION_ID
+        assert not member.participant.active
+    await cloud.activate()
+    for member in cloud.members.values():
+        assert member.participant.active
+        assert member.hooks == [("configure", 3.0), ("active", SESSION_ID)]
+    assert cloud.network.node_count == 3
+
+
+async def test_the_pub_sub_server_is_up_before_session_ready_is_sent(cloud: Cloud) -> None:
+    player = cloud.members[P]
+    await player.participant.handle(cloud.offer(P))
+    assert cloud.network.node_count == 1
+    assert player.sent == [SessionReady(session_id=SESSION_ID, endpoint=player.endpoint)]
+
+
+async def test_session_closed_runs_the_hook_and_releases_the_node(cloud: Cloud) -> None:
+    await cloud.run_to_mesh_ready()
+    await cloud.activate()
+    robot = cloud.members[R]
+    closed = SessionClosed(session_id=SESSION_ID, reason="user_requested", detail="bye")
+    assert await robot.participant.handle(closed) is True
+    assert robot.hooks[-1] == ("end", "user_requested", "bye")
+    assert robot.participant.session is None
+    assert not robot.participant.active
+    assert cloud.network.node_count == 2
+    # A repeated close for the finished session is ignored.
+    await robot.participant.handle(closed)
+    assert [h for h in robot.hooks if h[0] == "end"] == [("end", "user_requested", "bye")]
+
+
+async def test_local_close_reports_the_given_reason(cloud: Cloud) -> None:
+    await cloud.run_to_mesh_ready()
+    robot = cloud.members[R]
+    await robot.participant.close()
+    assert robot.hooks[-1] == ("end", LOCAL_CLOSE, "")
+    await robot.participant.close("control_lost", "socket closed")  # no session: no hook
+    assert [h for h in robot.hooks if h[0] == "end"] == [("end", LOCAL_CLOSE, "")]
+
+
+async def test_a_member_can_join_a_new_session_after_the_previous_one_ended(cloud: Cloud) -> None:
+    robot = cloud.members[R]
+    await robot.participant.handle(cloud.offer(R, session_id="first"))
+    await robot.participant.handle(SessionClosed(session_id="first", reason="user_requested"))
+    await robot.participant.handle(cloud.offer(R, session_id="second"))
+    assert [m.session_id for m in robot.sent_of(SessionReady)] == ["first", "second"]
+    assert robot.participant.session is not None
+    assert robot.participant.session.session_id == "second"
+    assert cloud.network.node_count == 1
+
+
+async def test_messages_for_another_session_are_ignored(cloud: Cloud) -> None:
+    await cloud.run_to_mesh_ready()
+    robot = cloud.members[R]
+    await robot.participant.handle(SessionActive(session_id="stale"))
+    assert not robot.participant.active
+    await robot.participant.handle(SessionClosed(session_id="stale", reason="user_requested"))
+    assert robot.participant.session is not None
+    await robot.participant.handle(SessionPeers(session_id="stale", peers={}))
+    assert all(h[0] != "end" for h in robot.hooks)
+
+
+async def test_a_second_offer_is_refused_and_the_running_session_survives(cloud: Cloud) -> None:
+    robot = cloud.members[R]
+    await robot.participant.handle(cloud.offer(R))
+    await robot.participant.handle(cloud.offer(R, session_id="other"))
+    failures = robot.sent_of(SessionFailed)
+    assert [f.session_id for f in failures] == ["other"]
+    assert robot.participant.session is not None
+    assert robot.participant.session.session_id == SESSION_ID
+
+
+async def test_an_offer_for_another_role_is_refused(cloud: Cloud) -> None:
+    robot = cloud.members[R]
+    await robot.participant.handle(cloud.offer(U))
+    assert [type(m) for m in robot.sent] == [SessionFailed]
+    assert robot.participant.session is None
+    assert cloud.network.node_count == 0
+
+
+async def test_an_offer_naming_an_unknown_role_is_refused(cloud: Cloud) -> None:
+    robot = cloud.members[R]
+    offer = cloud.offer(R)
+    broken = SessionOffer(**{**offer.__dict__, "peers": {"observer": PeerDescriptor("key")}})
+    await robot.participant.handle(broken)
+    assert [type(m) for m in robot.sent] == [SessionFailed]
+    assert robot.participant.session is None
+
+
+class _BrokenNode(PubSubNode):
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
+        raise OSError("address already in use")
+
+    async def connect(
+        self, *, peer_id: str, endpoint: str, public_key: str, topics: Collection[str]
+    ) -> None:
+        raise AssertionError("unreachable")
+
+    async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
+        raise AssertionError("unreachable")
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _BrokenTransport(Transport):
+    def __init__(self) -> None:
+        self.nodes: list[_BrokenNode] = []
+
+    def new_identity(self) -> NodeIdentity:
+        return NodeIdentity("public", "secret")
+
+    def create_node(self, identity: NodeIdentity) -> PubSubNode:
+        self.nodes.append(_BrokenNode())
+        return self.nodes[-1]
+
+
+async def test_a_node_that_cannot_start_is_reported_and_cleaned_up(cloud: Cloud) -> None:
+    transport = _BrokenTransport()
+    member = Member(R, transport)
+    await member.participant.handle(cloud.offer(R))
+    failures = member.sent_of(SessionFailed)
+    assert len(failures) == 1
+    assert "address already in use" in failures[0].reason
+    assert member.participant.session is None
+    assert transport.nodes[0].closed
+
+
+async def test_a_failing_configure_hook_is_reported(cloud: Cloud) -> None:
+    def configure(session: MeshSession, offer: SessionOffer) -> None:
+        raise RuntimeError("driver not found")
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    participant = MeshParticipant(
+        role=R,
+        label="test",
+        identity=cloud.transport.new_identity(),
+        transport=cloud.transport,
+        send=send,
+        configure=configure,
+    )
+    await participant.handle(cloud.offer(R))
+    assert [type(m) for m in sent] == [SessionFailed]
+    assert "driver not found" in sent[0].reason
+    assert cloud.network.node_count == 0
+
+
+async def test_a_dead_control_channel_during_the_offer_discards_the_session(cloud: Cloud) -> None:
+    robot = cloud.members[R]
+    robot.fail_send = True
+    with pytest.raises(ChannelClosed):
+        await robot.participant.handle(cloud.offer(R))
+    assert robot.participant.session is None
+    assert cloud.network.node_count == 0
+
+
+async def test_losing_a_peer_before_activation_withdraws_readiness(cloud: Cloud) -> None:
+    await cloud.run_to_mesh_ready()
+    robot, user = cloud.members[R], cloud.members[U]
+    await user.participant.close()  # the user says goodbye on the mesh
+    await eventually(lambda: robot.sent_of(SessionFailed) != [])
+    failure = robot.sent_of(SessionFailed)[0]
+    assert failure.session_id == SESSION_ID
+    assert "user" in failure.reason
+
+
+async def test_losing_a_peer_after_activation_is_left_to_the_entity(cloud: Cloud) -> None:
+    await cloud.run_to_mesh_ready()
+    await cloud.activate()
+    robot, user = cloud.members[R], cloud.members[U]
+    lost: list[Role] = []
+    assert robot.participant.session is not None
+    robot.participant.session.on_peer_lost(lost.append)
+    await user.participant.close()
+    await eventually(lambda: lost == [U])
+    await asyncio.sleep(0.05)
+    assert robot.sent_of(SessionFailed) == []
+    assert robot.participant.active
+
+
+async def test_messages_that_are_not_session_messages_are_left_to_the_caller(cloud: Cloud) -> None:
+    assert await cloud.members[R].participant.handle(Heartbeat(seq=1)) is False
+
+
+async def test_async_hooks_are_awaited(cloud: Cloud) -> None:
+    calls: list[str] = []
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def on_active(session: MeshSession) -> None:
+        await asyncio.sleep(0)
+        calls.append("active")
+
+    async def on_end(reason: str, detail: str) -> None:
+        await asyncio.sleep(0)
+        calls.append(f"end {reason}")
+
+    participant = MeshParticipant(
+        role=R,
+        label="test",
+        identity=cloud.transport.new_identity(),
+        transport=cloud.transport,
+        send=send,
+        on_active=on_active,
+        on_end=on_end,
+    )
+    await participant.handle(cloud.offer(R))
+    await participant.handle(SessionActive(session_id=SESSION_ID))
+    await participant.handle(SessionClosed(session_id=SESSION_ID, reason="server_shutdown"))
+    assert calls == ["active", "end server_shutdown"]
+
+
+async def test_handlers_registered_in_configure_receive_data(cloud: Cloud) -> None:
+    received: list[dict] = []
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    def configure(session: MeshSession, offer: SessionOffer) -> None:
+        session.on(Topic.SENSOR, lambda m: received.append(dict(m.payload)))
+
+    player = cloud.members[P]
+    player.participant = MeshParticipant(
+        role=P,
+        label="test",
+        identity=player.identity,
+        transport=cloud.transport,
+        send=player._send,
+        configure=configure,
+    )
+    await cloud.run_to_mesh_ready()
+    robot_session = cloud.members[R].participant.session
+    assert robot_session is not None
+    await robot_session.publish(Topic.SENSOR, {"state": 25.5})
+    await eventually(lambda: received == [{"state": 25.5}])
+
+
+async def test_everyone_who_ends_a_session_waits_for_the_same_teardown(cloud: Cloud) -> None:
+    gate = asyncio.Event()
+    robot = cloud.members[R] = Member(R, GatedCloseTransport(cloud.transport, gate))
+    await robot.participant.handle(cloud.offer(R))
+    assert cloud.network.node_count == 1
+
+    # The cloud closes the session and the control connection drops at the same moment.
+    closed = SessionClosed(session_id=SESSION_ID, reason="user_requested")
+    from_cloud = asyncio.create_task(robot.participant.handle(closed))
+    await asyncio.sleep(0)
+    local = asyncio.create_task(robot.participant.close("control_lost"))
+    await asyncio.sleep(0.02)
+    assert not from_cloud.done()
+    assert not local.done()
+
+    local.cancel()  # one of them gives up waiting, which interrupts nothing
+    await asyncio.gather(local, return_exceptions=True)
+    late = asyncio.create_task(robot.participant.close())
+    await asyncio.sleep(0.02)
+    assert not late.done()
+    assert cloud.network.node_count == 1
+
+    # A new session has to wait until the old one is gone.
+    await robot.participant.handle(cloud.offer(R, session_id="next"))
+    assert robot.sent_of(SessionFailed)[-1].session_id == "next"
+
+    gate.set()
+    await asyncio.gather(from_cloud, late)
+    assert cloud.network.node_count == 0
+    assert robot.participant.session is None
+    # The hook ran once, with the reason of whoever asked first.
+    assert [h for h in robot.hooks if h[0] == "end"] == [("end", "user_requested", "")]
+
+    await robot.participant.handle(cloud.offer(R, session_id="after"))
+    assert robot.sent_of(SessionReady)[-1].session_id == "after"
+    gate.set()
+
+
+async def test_an_offer_with_timings_that_cannot_work_is_refused(cloud: Cloud) -> None:
+    robot = cloud.members[R]
+    offer = cloud.offer(R)
+    for broken in ({"status_interval": 0.0}, {"peer_timeout": float("inf")}):
+        await robot.participant.handle(dataclasses.replace(offer, **broken))
+        assert "must be a positive number" in robot.sent_of(SessionFailed)[-1].reason
+    assert robot.participant.session is None
+    assert cloud.network.node_count == 0

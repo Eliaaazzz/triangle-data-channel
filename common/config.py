@@ -1,0 +1,197 @@
+"""Configuration helpers shared by every entry point.
+
+Precedence everywhere: command line flag, then environment variable, then default.
+Environment variables use the ``MESH_`` prefix. Secrets are read from the environment only,
+because command line arguments are visible in process listings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import math
+import os
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from common.errors import ConfigError
+
+ENV_PREFIX = "MESH_"
+
+DEFAULT_CLOUD_HOST = "127.0.0.1"
+DEFAULT_CLOUD_PORT = 8765
+DEFAULT_CLOUD_URL = f"ws://{DEFAULT_CLOUD_HOST}:{DEFAULT_CLOUD_PORT}"
+DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_LOG_LEVEL = "INFO"
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def env_str(name: str, default: str | None = None) -> str | None:
+    """Read ``MESH_<name>``. Empty values count as unset."""
+    value = os.environ.get(ENV_PREFIX + name)
+    return value if value else default
+
+
+def env_float(name: str, default: float) -> float:
+    raw = env_str(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{ENV_PREFIX}{name} must be a number, got {raw!r}") from exc
+
+
+def env_int(name: str, default: int) -> int:
+    raw = env_str(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{ENV_PREFIX}{name} must be an integer, got {raw!r}") from exc
+
+
+def env_bool(name: str, default: bool) -> bool:
+    raw = env_str(name)
+    if raw is None:
+        return default
+    lowered = raw.strip().lower()
+    if lowered in _TRUE:
+        return True
+    if lowered in _FALSE:
+        return False
+    raise ConfigError(f"{ENV_PREFIX}{name} must be a boolean, got {raw!r}")
+
+
+def require_positive(name: str, value: float) -> float:
+    """Reject zero, negative, infinite and NaN settings early, with the setting's name."""
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{name} must be a finite number greater than zero, got {value}")
+    return value
+
+
+_LOCAL_NAMES = {"localhost"}
+
+
+def is_loopback(host: str) -> bool:
+    """True if ``host`` can only be reached from this machine."""
+    if host.lower() in _LOCAL_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_cloud_url(url: str) -> tuple[str, str]:
+    """Return ``(scheme, host)`` of a control plane URL. Raise ``ConfigError`` if it is unusable."""
+    try:
+        parts = urlsplit(url)
+        host, _ = parts.hostname, parts.port  # reading the port validates it
+    except ValueError as exc:
+        raise ConfigError(f"invalid cloud URL {url!r}: {exc}") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in ("ws", "wss") or not host:
+        raise ConfigError(f"invalid cloud URL {url!r}: expected ws://host:port or wss://host:port")
+    return scheme, host
+
+
+def require_private_transport(url: str, allow_insecure: bool, what: str = "a token") -> None:
+    """Refuse to send a secret in clear text to another machine.
+
+    ``ws://`` to a loopback address stays on this machine. Anything else needs ``wss://``,
+    or the operator's explicit word that the network is trusted.
+    """
+    scheme, host = parse_cloud_url(url)
+    if scheme == "ws" and not is_loopback(host) and not allow_insecure:
+        raise ConfigError(
+            f"refusing to send {what} to {host} without TLS: "
+            "use a wss:// URL, or pass --allow-insecure on a trusted network"
+        )
+
+
+@dataclass(frozen=True)
+class ClientNetworkConfig:
+    """Network settings every control plane client needs (Robot, User, Player)."""
+
+    cloud_url: str = DEFAULT_CLOUD_URL
+    bind_host: str = DEFAULT_BIND_HOST
+    advertise_host: str | None = None
+    tls_ca: str | None = None
+    log_level: str = DEFAULT_LOG_LEVEL
+    # Allows a token to travel over ws:// to another machine. For trusted networks only.
+    allow_insecure: bool = False
+
+    def __post_init__(self) -> None:
+        parse_cloud_url(self.cloud_url)
+
+    def require_private_transport(self, secret: str | None) -> None:
+        """Raise ``ConfigError`` if ``secret`` would cross the network in clear text."""
+        if secret:
+            require_private_transport(self.cloud_url, self.allow_insecure)
+
+    @classmethod
+    def from_env(cls) -> ClientNetworkConfig:
+        return cls(
+            cloud_url=env_str("CLOUD_URL", DEFAULT_CLOUD_URL) or DEFAULT_CLOUD_URL,
+            bind_host=env_str("BIND_HOST", DEFAULT_BIND_HOST) or DEFAULT_BIND_HOST,
+            advertise_host=env_str("ADVERTISE_HOST"),
+            tls_ca=env_str("TLS_CA"),
+            log_level=env_str("LOG_LEVEL", DEFAULT_LOG_LEVEL) or DEFAULT_LOG_LEVEL,
+            allow_insecure=env_bool("ALLOW_INSECURE", False),
+        )
+
+
+def add_network_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the flags behind ``ClientNetworkConfig``. Defaults come from the environment."""
+    env = ClientNetworkConfig.from_env()
+    group = parser.add_argument_group("network")
+    group.add_argument(
+        "--cloud-url",
+        default=env.cloud_url,
+        help=f"cloud service WebSocket URL (env {ENV_PREFIX}CLOUD_URL, default %(default)s)",
+    )
+    group.add_argument(
+        "--bind-host",
+        default=env.bind_host,
+        help="interface this entity's pub/sub server binds "
+        f"(env {ENV_PREFIX}BIND_HOST, default %(default)s)",
+    )
+    group.add_argument(
+        "--advertise-host",
+        default=env.advertise_host,
+        help="address peers dial to reach this pub/sub server, required when binding a "
+        f"wildcard address (env {ENV_PREFIX}ADVERTISE_HOST, default: the bind host)",
+    )
+    group.add_argument(
+        "--tls-ca",
+        default=env.tls_ca,
+        help=f"CA bundle used to verify a wss:// cloud service (env {ENV_PREFIX}TLS_CA)",
+    )
+    group.add_argument(
+        "--allow-insecure",
+        action="store_true",
+        default=env.allow_insecure,
+        help="allow the token to travel over ws:// to another machine, for trusted networks "
+        f"(env {ENV_PREFIX}ALLOW_INSECURE)",
+    )
+    group.add_argument(
+        "--log-level",
+        default=env.log_level,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help=f"log verbosity (env {ENV_PREFIX}LOG_LEVEL, default %(default)s)",
+    )
+
+
+def network_config_from_args(args: argparse.Namespace) -> ClientNetworkConfig:
+    return ClientNetworkConfig(
+        cloud_url=args.cloud_url,
+        bind_host=args.bind_host,
+        advertise_host=args.advertise_host,
+        tls_ca=args.tls_ca,
+        log_level=args.log_level,
+        allow_insecure=args.allow_insecure,
+    )

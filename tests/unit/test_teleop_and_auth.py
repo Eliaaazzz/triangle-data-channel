@@ -1,0 +1,223 @@
+"""Command payload contract, robot status parsing, token derivation, env config."""
+
+from __future__ import annotations
+
+import pytest
+
+from common import config
+from common.auth import (
+    MIN_SECRET_CHARS,
+    derive_token,
+    new_one_time_token,
+    new_secret,
+    tokens_match,
+    verify_token,
+)
+from common.errors import ConfigError
+from common.teleop import (
+    REJECT_INVALID_COMMAND,
+    REJECT_INVALID_SPEED,
+    REJECT_STALE_EPOCH,
+    Command,
+    CommandError,
+    RobotStatus,
+    parse_command,
+    robot_status_fields,
+)
+from common.topics import Role
+
+
+def test_stop_serializes_exactly_as_in_the_brief() -> None:
+    assert Command("stop").to_payload() == {"command": "stop"}
+
+
+def test_motion_command_carries_speed_and_epoch_when_set() -> None:
+    assert Command("forward", speed=0.5, epoch=3).to_payload() == {
+        "command": "forward",
+        "speed": 0.5,
+        "epoch": 3,
+    }
+
+
+@pytest.mark.parametrize("name", ["forward", "backward", "left", "right", "stop"])
+def test_bare_commands_from_the_brief_are_valid(name: str) -> None:
+    command = parse_command({"command": name})
+    assert command == Command(name)
+    assert command.is_motion is (name != "stop")
+
+
+def test_parse_round_trip() -> None:
+    command = Command("left", speed=1.0, epoch=7)
+    assert parse_command(command.to_payload()) == command
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({}, REJECT_INVALID_COMMAND),
+        ({"command": "fly"}, REJECT_INVALID_COMMAND),
+        ({"command": 3}, REJECT_INVALID_COMMAND),
+        ({"command": "forward", "speed": 0}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "speed": -0.1}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "speed": 1.01}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "speed": "fast"}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "speed": True}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "speed": 10**400}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "speed": float("nan")}, REJECT_INVALID_SPEED),
+        ({"command": "forward", "epoch": -1}, REJECT_STALE_EPOCH),
+        ({"command": "forward", "epoch": "1"}, REJECT_STALE_EPOCH),
+        ({"command": "forward", "epoch": True}, REJECT_STALE_EPOCH),
+    ],
+)
+def test_invalid_commands_are_rejected_with_a_reason(payload: dict, reason: str) -> None:
+    with pytest.raises(CommandError) as info:
+        parse_command(payload)
+    assert info.value.reason == reason
+
+
+def test_robot_status_round_trip() -> None:
+    fields = robot_status_fields(
+        moving=True, armed=True, epoch=2, command="forward", left=0.5, right=0.5
+    )
+    status = RobotStatus.from_payload({"entity": "robot", **fields, "hears": ["user"]})
+    assert status == RobotStatus(
+        state="moving", armed=True, epoch=2, command="forward", left=0.5, right=0.5
+    )
+    assert status is not None
+    assert status.moving
+
+
+def test_robot_status_reads_event_fields() -> None:
+    status = RobotStatus.from_payload(
+        {
+            "entity": "robot",
+            "state": "idle",
+            "armed": True,
+            "epoch": 4,
+            "event": "safety_stop",
+            "reason": "lease_expired",
+            "command_seq": 9,
+        }
+    )
+    assert status is not None
+    assert (status.event, status.reason, status.command_seq) == ("safety_stop", "lease_expired", 9)
+    assert not status.moving
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"entity": "player", "state": "online"},
+        {"entity": "robot"},
+        {"entity": "robot", "state": "idle", "armed": "yes", "epoch": 1},
+        {"entity": "robot", "state": "idle", "armed": True, "epoch": True},
+    ],
+)
+def test_robot_status_ignores_other_payloads(payload: dict) -> None:
+    assert RobotStatus.from_payload(payload) is None
+
+
+def test_tokens_are_per_identity() -> None:
+    secret = "s3cret"
+    robot_token = derive_token(secret, Role.ROBOT, "jetbot-01")
+    assert verify_token(secret, Role.ROBOT, "jetbot-01", robot_token)
+    assert not verify_token(secret, Role.ROBOT, "jetbot-02", robot_token)
+    assert not verify_token(secret, Role.USER, "jetbot-01", robot_token)
+    assert not verify_token("other", Role.ROBOT, "jetbot-01", robot_token)
+    assert not verify_token(secret, Role.ROBOT, "jetbot-01", None)
+    assert not verify_token(secret, Role.ROBOT, "jetbot-01", "")
+    assert not verify_token(secret, Role.ROBOT, "jetbot-01", "café")
+
+
+def test_one_time_tokens_are_unique_and_compared_safely() -> None:
+    first, second = new_one_time_token(), new_one_time_token()
+    assert first != second
+    assert len(first) >= 32
+    assert tokens_match(first, first)
+    assert not tokens_match(first, second)
+    assert not tokens_match(None, first)
+    assert not tokens_match(first, None)
+
+
+def test_env_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MESH_SOME_FLOAT", "2.5")
+    monkeypatch.setenv("MESH_SOME_INT", "7")
+    monkeypatch.setenv("MESH_SOME_BOOL", "Yes")
+    monkeypatch.setenv("MESH_EMPTY", "")
+    assert config.env_float("SOME_FLOAT", 1.0) == 2.5
+    assert config.env_int("SOME_INT", 1) == 7
+    assert config.env_bool("SOME_BOOL", False) is True
+    assert config.env_str("EMPTY", "fallback") == "fallback"
+    assert config.env_float("MISSING", 1.5) == 1.5
+    assert config.env_bool("MISSING", True) is True
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "reader"),
+    [
+        ("BAD_FLOAT", "abc", lambda: config.env_float("BAD_FLOAT", 1.0)),
+        ("BAD_INT", "1.5", lambda: config.env_int("BAD_INT", 1)),
+        ("BAD_BOOL", "maybe", lambda: config.env_bool("BAD_BOOL", False)),
+    ],
+)
+def test_env_helpers_reject_malformed_values(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str, reader
+) -> None:
+    monkeypatch.setenv(f"MESH_{name}", value)
+    with pytest.raises(ConfigError, match=name):
+        reader()
+
+
+def test_require_positive() -> None:
+    assert config.require_positive("interval", 0.5) == 0.5
+    with pytest.raises(ConfigError):
+        config.require_positive("interval", 0)
+
+
+def test_network_arguments_default_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    monkeypatch.setenv("MESH_CLOUD_URL", "ws://cloud.example:9000")
+    monkeypatch.setenv("MESH_BIND_HOST", "0.0.0.0")
+    monkeypatch.setenv("MESH_ADVERTISE_HOST", "10.0.0.5")
+    parser = argparse.ArgumentParser()
+    config.add_network_arguments(parser)
+    parsed = config.network_config_from_args(parser.parse_args(["--log-level", "DEBUG"]))
+    assert parsed == config.ClientNetworkConfig(
+        cloud_url="ws://cloud.example:9000",
+        bind_host="0.0.0.0",
+        advertise_host="10.0.0.5",
+        tls_ca=None,
+        log_level="DEBUG",
+    )
+
+
+@pytest.mark.parametrize(
+    "extras",
+    [{"speed": "fast"}, {"speed": -1}, {"epoch": -5}, {"epoch": "old"}, {"speed": 10**400}],
+)
+def test_a_stop_is_never_refused_for_what_else_the_message_says(extras: dict) -> None:
+    assert parse_command({"command": "stop", **extras}) == Command("stop")
+
+
+def test_a_failed_stop_travels_in_the_status_as_a_fault() -> None:
+    fields = robot_status_fields(
+        moving=True, armed=True, epoch=3, command="stop", left=0.0, right=0.0, fault="stop_failed"
+    )
+    assert fields["fault"] == "stop_failed"
+    status = RobotStatus.from_payload({"entity": "robot", **fields})
+    assert status is not None
+    assert (status.moving, status.fault) == (True, "stop_failed")
+    healthy = robot_status_fields(
+        moving=False, armed=True, epoch=3, command="stop", left=0.0, right=0.0
+    )
+    assert "fault" not in healthy
+    parsed = RobotStatus.from_payload({"entity": "robot", **healthy})
+    assert parsed is not None
+    assert parsed.fault is None
+
+
+def test_a_generated_secret_is_long_enough_and_never_repeats() -> None:
+    first, second = new_secret(), new_secret()
+    assert first != second
+    assert len(first) >= MIN_SECRET_CHARS
