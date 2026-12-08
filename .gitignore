@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+.venv*/
+venv/
+*.egg-info/
+
+# Local working files (agent briefs, the assignment text, scratch output)
+.agents/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

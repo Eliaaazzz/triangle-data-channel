@@ -1,0 +1,53 @@
+[project]
+name = "triangle-data-channel"
+version = "0.1.0"
+description = "Robot, Cloud Player and User joined by a direct, encrypted pub/sub triangle."
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+timeout = 60
+addopts = "-ra"
+markers = [
+    "unit: pure logic or in memory transports, no sockets",
+    "integration: real sockets and subprocesses",
+]
+filterwarnings = [
+    # A coroutine that was never awaited, or an exception lost in a thread or a finalizer,
+    # is a bug. Fail the test that caused it.
+    "error::RuntimeWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+    "error::pytest.PytestUnhandledThreadExceptionWarning",
+    # Expected on Windows: pyzmq adds a selector thread to asyncio's default (Proactor) loop.
+    "ignore:Proactor event loop does not implement add_reader:RuntimeWarning",
+]
+
+[tool.coverage.run]
+source = ["common", "cloud_service", "robot", "user"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    'if __name__ == "__main__":',
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "C4", "PT"]
+ignore = [
+    "ASYNC109",  # explicit timeout parameters read clearly and work on Python 3.10
+    "ASYNC110",  # short polling loops in tests are intentional
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011"]

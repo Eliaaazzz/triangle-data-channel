@@ -1,0 +1,2 @@
+# One line ending everywhere, so the files are byte identical on Windows and Linux.
+* text=auto eol=lf
