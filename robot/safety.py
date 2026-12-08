@@ -1,0 +1,293 @@
+"""Motion leases, fencing epochs and the independent motor watchdog.
+
+``MotionGuard`` is the only code that touches the motor driver. Three rules live here:
+
+- Lease: a motion command keeps the motors running for ``lease_ttl`` seconds. The operator
+  renews it by repeating the command. When renewals stop, the motors stop.
+- Fencing epoch: every safety stop increments the epoch, and a motion command must carry the
+  current one. A command that was in flight when the robot stopped can never restart it.
+- Watchdog: lease expiry is enforced by a thread, so it still works when the event loop of
+  the robot process is blocked.
+
+A stop that the driver did not confirm is never reported as a stop. While it is pending the
+guard reports ``moving`` with a fault, rejects motion, answers ``stop`` with a rejection and
+retries the driver on every watchdog tick.
+
+Assumption: driver calls return promptly. A driver call that blocks forever blocks the
+guard, because the guard holds its lock while it talks to the motors.
+
+Reference: docs/DESIGN.md section 7.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from common import teleop
+from common.errors import ConfigError
+from common.teleop import Command
+from robot.config import DEFAULT_TICK, positive
+from robot.jetbot import FULL_SPEED, RobotDriver, motor_values
+
+_LOG = logging.getLogger("robot.safety")
+WATCHDOG_NAME = "robot-motion-watchdog"
+# close() waits this long for the watchdog thread, which ends within one tick when healthy.
+WATCHDOG_JOIN_TIMEOUT = 2.0
+
+
+@dataclass(frozen=True)
+class GuardState:
+    """A consistent snapshot of the guard, taken under its lock."""
+
+    armed: bool
+    epoch: int
+    # True while a lease runs, and also while a stop is pending: see ``stop_failed``.
+    moving: bool
+    command: str
+    speed: float
+    left: float
+    right: float
+    lease_remaining: float | None
+    # The driver raised on the last stop. The motors may still be running.
+    stop_failed: bool = False
+
+
+@dataclass(frozen=True)
+class SafetyStop:
+    reason: str
+    epoch: int
+    was_moving: bool
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    command: str
+    speed: float
+    epoch: int
+    renewed: bool
+
+
+class CommandRejected(teleop.CommandError):
+    """The guard refused a validated command."""
+
+
+class MotionGuard:
+    """Thread safe gate between received commands and the motors. See the module docstring."""
+
+    def __init__(
+        self,
+        driver: RobotDriver,
+        *,
+        lease_ttl: float,
+        default_speed: float,
+        clock: Callable[[], float] = time.monotonic,
+        tick: float = DEFAULT_TICK,
+        on_safety_stop: Callable[[SafetyStop], None] | None = None,
+    ) -> None:
+        self._ttl = positive("lease_ttl", lease_ttl)
+        self._tick = positive("watchdog_tick", tick)
+        if not 0 < default_speed <= FULL_SPEED:
+            raise ConfigError("default_speed must be in (0, 1]")
+        self._default_speed = default_speed
+        self._driver = driver
+        self._clock = clock
+        self._callback = on_safety_stop
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._armed = False
+        self._epoch = 0
+        self._pending_stop = False
+        self._deadline: float | None = None
+        self._command = teleop.STOP
+        self._speed = 0.0
+
+    def start(self) -> None:
+        """Start the watchdog thread. Idempotent."""
+        with self._lock:
+            if self._thread is None and not self._done.is_set():
+                self._thread = threading.Thread(target=self._watch, name=WATCHDOG_NAME, daemon=True)
+                self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._done.wait(self._tick):
+            self.check()
+
+    def close(self) -> None:
+        """Stop the motors and the watchdog thread. Idempotent."""
+        with self._lock:
+            if not self._done.is_set() or self._pending_stop:
+                self._done.set()
+                self._armed = False
+                self._stop_locked()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(WATCHDOG_JOIN_TIMEOUT)
+            if thread.is_alive():
+                _LOG.error(
+                    "the watchdog thread did not end within %g s: "
+                    "a driver call or a callback is blocking",
+                    WATCHDOG_JOIN_TIMEOUT,
+                )
+
+    def arm(self, lease_ttl: float | None = None) -> None:
+        """Accept motion commands from now on, with ``lease_ttl`` as the lease length."""
+        with self._lock:
+            if self._done.is_set():
+                raise RuntimeError("motion guard is closed")
+            if lease_ttl is not None:
+                self._ttl = positive("lease_ttl", lease_ttl)
+            self._armed = True
+
+    def disarm(self, reason: str) -> None:
+        """Stop, fence the epoch, and refuse motion until ``arm`` is called again."""
+        with self._lock:
+            self._armed = False
+            event = self._safety_stop_locked(reason)
+        self._notify(event)
+
+    def safety_stop(self, reason: str) -> SafetyStop:
+        """Stop and fence the epoch. The guard stays armed for commands of the new epoch."""
+        with self._lock:
+            event = self._safety_stop_locked(reason)
+        self._notify(event)
+        return event
+
+    def _stop_locked(self) -> bool:
+        """Ask the driver to stop. Return False if it failed: the stop then stays pending."""
+        self._deadline = None
+        self._command = teleop.STOP
+        self._speed = 0.0
+        try:
+            self._driver.stop()
+        except Exception:
+            if not self._pending_stop:
+                # The watchdog retries on every tick. One traceback is enough.
+                _LOG.critical("driver stop failed, retrying on every watchdog tick", exc_info=True)
+            self._pending_stop = True
+            return False
+        if self._pending_stop:
+            _LOG.warning("driver stop succeeded after earlier failures")
+        self._pending_stop = False
+        return True
+
+    def _safety_stop_locked(self, reason: str) -> SafetyStop:
+        moving = self._deadline is not None
+        self._stop_locked()
+        self._epoch += 1
+        # Stopping a moving robot deserves attention. Fencing an idle one is routine.
+        _LOG.log(
+            logging.WARNING if moving else logging.INFO,
+            "safety stop reason=%s epoch=%d was_moving=%s",
+            reason,
+            self._epoch,
+            moving,
+        )
+        return SafetyStop(reason, self._epoch, moving)
+
+    def _notify(self, event: SafetyStop) -> None:
+        if self._callback is not None:
+            try:
+                self._callback(event)
+            except Exception:
+                _LOG.exception("safety stop callback failed")
+
+    def _expired(self) -> bool:
+        return self._deadline is not None and self._clock() >= self._deadline
+
+    def check(self) -> None:
+        """One watchdog tick: end an expired lease and retry a stop that is pending."""
+        with self._lock:
+            if not self._expired():
+                if self._pending_stop:
+                    self._stop_locked()
+                return
+            event = self._safety_stop_locked(teleop.STOP_LEASE_EXPIRED)
+        self._notify(event)
+
+    def _validate_motion(self, command: Command) -> None:
+        if not self._armed:
+            raise CommandRejected(teleop.REJECT_NOT_ARMED, "motion guard is disarmed")
+        if command.epoch is None:
+            raise CommandRejected(teleop.REJECT_MISSING_EPOCH, "motion requires an epoch")
+        if command.epoch != self._epoch:
+            raise CommandRejected(teleop.REJECT_STALE_EPOCH, f"current epoch is {self._epoch}")
+        if self._pending_stop:
+            raise CommandRejected(teleop.REJECT_DRIVER_ERROR, "driver stop is pending")
+
+    def execute(self, command: Command) -> CommandResult:
+        """Run one validated command on the motors, or raise ``CommandRejected``."""
+        event = None
+        try:
+            with self._lock:
+                if command.name == teleop.STOP:
+                    if not self._stop_locked():
+                        # Never tell the operator that a failed stop succeeded.
+                        raise CommandRejected(
+                            teleop.REJECT_DRIVER_ERROR, "the motor driver did not confirm the stop"
+                        )
+                    result = CommandResult(teleop.STOP, 0.0, self._epoch, False)
+                else:
+                    # A late renewal can arrive between the deadline and the next watchdog tick.
+                    if self._expired():
+                        event = self._safety_stop_locked(teleop.STOP_LEASE_EXPIRED)
+                    self._validate_motion(command)
+                    try:
+                        result = self._move_locked(command)
+                    except Exception as exc:
+                        event = self._safety_stop_locked(teleop.STOP_DRIVER_ERROR)
+                        raise CommandRejected(teleop.REJECT_DRIVER_ERROR, str(exc)) from exc
+                # Renewals arrive several times per lease. One line per new motion is enough.
+                _LOG.log(logging.DEBUG if result.renewed else logging.INFO, "accepted %s", result)
+                return result
+        except CommandRejected as exc:
+            _LOG.warning("rejected %s: %s", command.name, exc)
+            raise
+        finally:
+            if event is not None:
+                self._notify(event)
+
+    def _move_locked(self, command: Command) -> CommandResult:
+        speed = self._default_speed if command.speed is None else command.speed
+        renewed = self._command == command.name and self._speed == speed
+        deadline = self._clock() + self._ttl
+        if not renewed:
+            self._drive(command.name, speed)
+        self._deadline = deadline
+        self._command, self._speed = command.name, speed
+        return CommandResult(command.name, speed, self._epoch, renewed)
+
+    def _drive(self, name: str, speed: float) -> None:
+        """Call the JetBot style method that matches the command."""
+        driver = self._driver
+        moves: dict[str, Callable[[float], None]] = {
+            teleop.FORWARD: driver.forward,
+            teleop.BACKWARD: driver.backward,
+            teleop.LEFT: driver.left,
+            teleop.RIGHT: driver.right,
+        }
+        moves[name](speed)
+
+    def snapshot(self) -> GuardState:
+        """The state the robot reports in its status messages."""
+        with self._lock:
+            remaining = None
+            left = right = 0.0
+            if self._deadline is not None:
+                remaining = max(0.0, self._deadline - self._clock())
+                left, right = motor_values(self._command, self._speed)
+            return GuardState(
+                armed=self._armed,
+                epoch=self._epoch,
+                moving=remaining is not None or self._pending_stop,
+                command=self._command,
+                speed=self._speed,
+                left=left,
+                right=right,
+                lease_remaining=remaining,
+                stop_failed=self._pending_stop,
+            )
