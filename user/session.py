@@ -1,0 +1,439 @@
+"""``UserSession``: one operator session with one robot over the pub/sub mesh.
+
+Owns motion lease renewal (docs/DESIGN.md section 7.1), fencing epoch checks
+(section 7.2), blind operator handling (section 7.4), and the six link report.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from common.config import require_positive
+from common.errors import MeshError
+from common.logging_utils import entity_logger
+from common.mesh import MeshMessage, MeshSession
+from common.participant import LOCAL_CLOSE
+from common.tasks import TaskSet, wait_for
+from common.teleop import (
+    EVENT_COMMAND_EXECUTED,
+    EVENT_COMMAND_REJECTED,
+    EVENT_SAFETY_STOP,
+    MOTION_COMMANDS,
+    REJECT_INVALID_COMMAND,
+    STATE_IDLE,
+    STOP,
+    Command,
+    CommandError,
+    RobotStatus,
+    parse_command,
+)
+from common.topics import Role, Topic
+from user.config import (
+    DEFAULT_ARM_WAIT_TIMEOUT,
+    DEFAULT_STOP_CONFIRM_TIMEOUT,
+    DEFAULT_STOP_RETRY_INTERVAL,
+)
+
+MAX_NOTE_CHARS = 1000
+RENEWAL_DIVISOR = 3.0
+
+EVENT_MOTION_CANCELLED = "motion_cancelled"
+EVENT_PEER_LOST = "peer_lost"
+EVENT_PEER_RECOVERED = "peer_recovered"
+EVENT_CLOSED = "closed"
+
+CANCEL_EPOCH_CHANGED = "epoch_changed"
+CANCEL_COMMAND_REJECTED = "command_rejected"
+CANCEL_ROBOT_LOST = "robot_lost"
+CANCEL_SESSION_CLOSED = "session_closed"
+
+_ROBOT_EVENTS = frozenset({EVENT_COMMAND_EXECUTED, EVENT_COMMAND_REJECTED, EVENT_SAFETY_STOP})
+
+
+class SessionNotReady(MeshError):
+    """Raised when a motion command cannot be accepted in the current session state."""
+
+
+@dataclass(frozen=True)
+class SessionEvent:
+    """An event emitted by ``UserSession`` to registered listeners."""
+
+    kind: str
+    detail: str = ""
+    reason: str | None = None
+    epoch: int | None = None
+    command_seq: int | None = None
+
+
+SessionListener = Callable[[SessionEvent], None]
+DataHandler = Callable[[MeshMessage], None]
+_DATA_TOPICS = frozenset({Topic.SENSOR, Topic.PROCESSED})
+
+
+class UserSession:
+    """Operator view of one active mesh session with a robot."""
+
+    def __init__(
+        self,
+        mesh: MeshSession,
+        *,
+        command_ttl: float,
+        arm_wait_timeout: float = DEFAULT_ARM_WAIT_TIMEOUT,
+        stop_retry_interval: float = DEFAULT_STOP_RETRY_INTERVAL,
+        stop_confirm_timeout: float = DEFAULT_STOP_CONFIRM_TIMEOUT,
+        clock: Callable[[], float] = time.monotonic,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.robot_id = mesh.robot_id
+        self.session_id = mesh.session_id
+        # Renewals are paced by this value, so a broken one must fail the session setup.
+        self.command_ttl = require_positive("command_ttl", command_ttl)
+        self._mesh = mesh
+        self._arm_wait_timeout = arm_wait_timeout
+        self._stop_retry_interval = stop_retry_interval
+        self._stop_confirm_timeout = stop_confirm_timeout
+        self._clock = clock
+        self._logger = logger or entity_logger(Role.USER.value, mesh.robot_id)
+
+        self._active = False
+        self._closed = False
+        self._close_reason: str | None = None
+        self._closed_event = asyncio.Event()
+        self._robot: RobotStatus | None = None
+        self._status_count = 0
+        self._status_waiters: set[asyncio.Event] = set()
+
+        self._intent: Command | None = None
+        self._intent_id = 0
+        self._intent_seqs: set[int] = set()
+        self._renewal_task: asyncio.Task[Any] | None = None
+        self._tasks = TaskSet(self._logger)
+        self._listeners: list[SessionListener] = []
+
+        mesh.on(Topic.STATUS, self._on_status)
+        mesh.on_peer_lost(self._on_peer_lost)
+        mesh.on_peer_recovered(self._on_peer_recovered)
+
+    # ------------------------------------------------------------------ state properties
+
+    @property
+    def active(self) -> bool:
+        """True once ``session_active`` arrived and the session has not closed."""
+        return self._active and not self._closed
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def close_reason(self) -> str | None:
+        return self._close_reason
+
+    @property
+    def robot(self) -> RobotStatus | None:
+        return self._robot
+
+    @property
+    def intent(self) -> Command | None:
+        return self._intent
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def mark_active(self) -> None:
+        """Mark the session active when the cloud sends ``session_active``."""
+        if not self._closed:
+            self._active = True
+
+    async def close(self, reason: str = LOCAL_CLOSE, detail: str = "") -> None:
+        """Close the session, cancel any motion intent, and release tasks. Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        self._active = False
+        self._close_reason = reason
+        self._cancel_intent(CANCEL_SESSION_CLOSED)
+        self._closed_event.set()
+        self._notify_status_waiters()
+        self._emit(SessionEvent(kind=EVENT_CLOSED, detail=detail, reason=reason))
+        await self._tasks.close()
+
+    async def wait_closed(self) -> str:
+        """Wait until the session closes and return the close reason."""
+        await self._closed_event.wait()
+        return self._close_reason or ""
+
+    def add_listener(self, listener: SessionListener) -> None:
+        """Register a callback invoked synchronously for each ``SessionEvent``."""
+        self._listeners.append(listener)
+
+    def on_data(self, topic: Topic, handler: DataHandler) -> None:
+        """Hand every ``sensor`` or ``processed`` message to ``handler``.
+
+        The mesh logs each received message either way. This is the hook for programs that
+        use the client as a library and want the values themselves.
+        """
+        if topic not in _DATA_TOPICS:
+            raise ValueError(f"{topic.value} is not a data topic the user receives")
+        self._mesh.on(topic, handler)
+
+    # ------------------------------------------------------------------ commands and notes
+
+    async def drive(self, name: str, speed: float | None = None) -> None:
+        """Validate, arm check, publish a motion command, and start lease renewal.
+
+        The latest request wins. A ``stop()`` or another ``drive()`` that arrives while this
+        call still waits for the robot to arm ends it with ``SessionNotReady``, and nothing
+        is published.
+        """
+        validated = _validate_motion_command(name, speed)
+        self._require_ready_for_drive()
+        requested_at = self._intent_id
+        await self._wait_until_armed()
+        if self._intent_id != requested_at:
+            raise SessionNotReady("a later stop or drive request replaced this one")
+        self._require_ready_for_drive()
+        assert self._robot is not None
+
+        command = Command(name=validated.name, speed=validated.speed, epoch=self._robot.epoch)
+        payload = command.to_payload()
+        self._clear_intent()
+        intent_id = self._intent_id
+        self._intent = command
+
+        try:
+            seq = await self._mesh.publish(Topic.COMMAND, payload)
+        except BaseException:
+            # Nothing went out, so there is no motion to renew or to report.
+            if self._intent_id == intent_id:
+                self._clear_intent()
+            raise
+        if self._intent_id != intent_id or self._closed:
+            return
+        self._intent_seqs.add(seq)
+        self._renewal_task = self._tasks.spawn(
+            self._renew_loop(intent_id, payload),
+            name=f"renew-{self.session_id}",
+        )
+
+    async def stop(self) -> bool:
+        """Cancel the motion intent and repeat ``stop`` until the robot reports idle.
+
+        Return True once the robot confirmed. Return False if the session closed, or if no
+        confirmation arrived within ``stop_confirm_timeout``: the robot may still be moving
+        then, for at most the rest of its motion lease.
+        """
+        # Clear intent before any await so renewals stop immediately.
+        self._clear_intent()
+        if self._closed:
+            return False
+        payload = Command(STOP).to_payload()
+        deadline = self._clock() + self._stop_confirm_timeout
+        baseline = self._status_count
+        while not self._closed:
+            try:
+                await self._mesh.publish(Topic.COMMAND, payload)
+            except MeshError as exc:
+                self._logger.debug("stop publish failed: %s", exc)
+                return False
+            if await self._wait_for_idle_or_retry(baseline, deadline):
+                return True
+            if self._clock() >= deadline:
+                return False
+        return False
+
+    async def say(self, text: str) -> None:
+        """Publish a text note on the status topic for the Player to receive."""
+        if not isinstance(text, str):
+            raise ValueError("note text must be a string")
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("note text must be non empty")
+        if len(cleaned) > MAX_NOTE_CHARS:
+            raise ValueError(f"note text exceeds {MAX_NOTE_CHARS} characters")
+        if self._closed:
+            raise SessionNotReady("session is closed")
+        await self._mesh.publish_status(note=cleaned)
+
+    def links(self) -> dict[str, bool]:
+        """Visibility of the six directed mesh links as seen from peer heartbeats."""
+        return {
+            "robot->user": self._mesh.peer_alive(Role.ROBOT),
+            "user->robot": Role.USER.value in self._mesh.peer_hears(Role.ROBOT),
+            "player->user": self._mesh.peer_alive(Role.PLAYER),
+            "user->player": Role.USER.value in self._mesh.peer_hears(Role.PLAYER),
+            "robot->player": Role.ROBOT.value in self._mesh.peer_hears(Role.PLAYER),
+            "player->robot": Role.PLAYER.value in self._mesh.peer_hears(Role.ROBOT),
+        }
+
+    # ------------------------------------------------------------------ mesh handlers
+
+    def _on_status(self, message: MeshMessage) -> None:
+        if message.sender is not Role.ROBOT:
+            return
+        status = RobotStatus.from_payload(message.payload)
+        if status is None:
+            return
+        self._robot = status
+        self._status_count += 1
+        self._notify_status_waiters()
+        if status.event in _ROBOT_EVENTS:
+            self._emit(
+                SessionEvent(
+                    kind=status.event,
+                    detail=status.command or "",
+                    reason=status.reason,
+                    epoch=status.epoch,
+                    command_seq=status.command_seq,
+                )
+            )
+        self._check_intent_against_status(status)
+
+    def _check_intent_against_status(self, status: RobotStatus) -> None:
+        intent = self._intent
+        if intent is None:
+            return
+        if intent.epoch != status.epoch:
+            self._cancel_intent(CANCEL_EPOCH_CHANGED, epoch=status.epoch)
+            return
+        if (
+            status.event == EVENT_COMMAND_REJECTED
+            and status.command_seq is not None
+            and status.command_seq in self._intent_seqs
+        ):
+            self._cancel_intent(
+                CANCEL_COMMAND_REJECTED,
+                detail=status.reason or "",
+                epoch=status.epoch,
+                command_seq=status.command_seq,
+            )
+
+    def _on_peer_lost(self, role: Role) -> None:
+        self._emit(SessionEvent(kind=EVENT_PEER_LOST, detail=role.value))
+        if role is Role.ROBOT:
+            self._notify_status_waiters()
+            self._cancel_intent(CANCEL_ROBOT_LOST)
+
+    def _on_peer_recovered(self, role: Role) -> None:
+        self._emit(SessionEvent(kind=EVENT_PEER_RECOVERED, detail=role.value))
+
+    # ------------------------------------------------------------------ helpers
+
+    def _require_ready_for_drive(self) -> None:
+        if self._closed:
+            raise SessionNotReady("session is closed")
+        if not self._active:
+            raise SessionNotReady("session is not active")
+        if not self._mesh.peer_alive(Role.ROBOT):
+            raise SessionNotReady("robot peer is lost")
+
+    async def _wait_until_armed(self) -> None:
+        deadline = self._clock() + self._arm_wait_timeout
+        while self._robot is None or not self._robot.armed:
+            self._require_ready_for_drive()
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise SessionNotReady("robot did not report armed in time")
+            await self._wait_status_change(remaining)
+
+    async def _wait_for_idle_or_retry(self, baseline: int, deadline: float) -> bool:
+        next_retry = min(self._clock() + self._stop_retry_interval, deadline)
+        while True:
+            if self._closed:
+                return False
+            if self._idle_confirmed(baseline):
+                return True
+            remaining = next_retry - self._clock()
+            if remaining <= 0:
+                return False
+            await self._wait_status_change(remaining)
+
+    def _idle_confirmed(self, baseline: int) -> bool:
+        return (
+            self._status_count > baseline
+            and self._robot is not None
+            and self._robot.state == STATE_IDLE
+        )
+
+    async def _wait_status_change(self, timeout: float) -> bool:
+        waiter = asyncio.Event()
+        self._status_waiters.add(waiter)
+        try:
+            await wait_for(waiter.wait(), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._status_waiters.discard(waiter)
+
+    def _notify_status_waiters(self) -> None:
+        for waiter in list(self._status_waiters):
+            waiter.set()
+
+    async def _renew_loop(self, intent_id: int, payload: dict[str, Any]) -> None:
+        interval = self.command_ttl / RENEWAL_DIVISOR
+        while True:
+            await asyncio.sleep(interval)
+            if self._closed or self._intent_id != intent_id or self._intent is None:
+                return
+            if not self._mesh.peer_alive(Role.ROBOT):
+                return
+            try:
+                seq = await self._mesh.publish(Topic.COMMAND, payload)
+            except MeshError as exc:
+                self._logger.debug("motion renewal stopped: %s", exc)
+                return
+            if self._intent_id == intent_id:
+                self._intent_seqs.add(seq)
+
+    def _clear_intent(self) -> None:
+        self._intent_id += 1
+        self._intent = None
+        self._intent_seqs.clear()
+        task, self._renewal_task = self._renewal_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_intent(
+        self,
+        reason: str,
+        *,
+        detail: str = "",
+        epoch: int | None = None,
+        command_seq: int | None = None,
+    ) -> None:
+        if self._intent is None:
+            return
+        self._clear_intent()
+        self._emit(
+            SessionEvent(
+                kind=EVENT_MOTION_CANCELLED,
+                detail=detail,
+                reason=reason,
+                epoch=epoch,
+                command_seq=command_seq,
+            )
+        )
+
+    def _emit(self, event: SessionEvent) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener(event)
+            except Exception:
+                self._logger.exception("session listener failed for %s", event.kind)
+
+
+def _validate_motion_command(name: str, speed: float | None) -> Command:
+    if not isinstance(name, str) or name not in MOTION_COMMANDS:
+        raise CommandError(
+            REJECT_INVALID_COMMAND,
+            f"motion command must be one of {MOTION_COMMANDS}, got {name!r}",
+        )
+    payload: dict[str, Any] = {"command": name}
+    if speed is not None:
+        payload["speed"] = speed
+    return parse_command(payload)

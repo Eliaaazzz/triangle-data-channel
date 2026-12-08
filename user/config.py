@@ -1,0 +1,139 @@
+"""Configuration for the User client and CLI.
+
+Precedence: command line flag, then ``MESH_*`` environment variable, then default.
+Authentication tokens come from ``MESH_TOKEN`` only.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+
+from common.config import (
+    ENV_PREFIX,
+    ClientNetworkConfig,
+    add_network_arguments,
+    env_bool,
+    env_float,
+    env_str,
+    network_config_from_args,
+    require_positive,
+)
+from common.errors import ConfigError, ProtocolError
+from common.topics import validate_id
+
+DEFAULT_USER_ID = "operator"
+DEFAULT_REQUEST_TIMEOUT = 5.0
+# Must exceed the cloud service setup timeouts, which sum to 20 s.
+DEFAULT_CONNECT_TIMEOUT = 30.0
+DEFAULT_ARM_WAIT_TIMEOUT = 2.0
+DEFAULT_STOP_RETRY_INTERVAL = 0.2
+DEFAULT_STOP_CONFIRM_TIMEOUT = 3.0
+DEFAULT_QUIET_HEARTBEATS = False
+
+
+_TIMINGS = {
+    "request_timeout": DEFAULT_REQUEST_TIMEOUT,
+    "connect_timeout": DEFAULT_CONNECT_TIMEOUT,
+    "arm_wait_timeout": DEFAULT_ARM_WAIT_TIMEOUT,
+    "stop_retry_interval": DEFAULT_STOP_RETRY_INTERVAL,
+    "stop_confirm_timeout": DEFAULT_STOP_CONFIRM_TIMEOUT,
+}
+
+
+def _validate_positive_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} must be a number, got {value!r}")
+    return require_positive(name, float(value))
+
+
+def _timings_from_env() -> dict[str, float]:
+    """The timing settings, each from ``MESH_<NAME>`` or its default."""
+    return {name: env_float(name.upper(), default) for name, default in _TIMINGS.items()}
+
+
+@dataclass(frozen=True)
+class UserConfig:
+    """Validated settings for ``UserClient`` and the operator CLI."""
+
+    user_id: str = DEFAULT_USER_ID
+    network: ClientNetworkConfig = field(default_factory=ClientNetworkConfig)
+    token: str | None = field(default=None, repr=False)
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
+    arm_wait_timeout: float = DEFAULT_ARM_WAIT_TIMEOUT
+    stop_retry_interval: float = DEFAULT_STOP_RETRY_INTERVAL
+    stop_confirm_timeout: float = DEFAULT_STOP_CONFIRM_TIMEOUT
+    quiet_heartbeats: bool = DEFAULT_QUIET_HEARTBEATS
+
+    def __post_init__(self) -> None:
+        try:
+            validate_id(self.user_id, "user id")
+        except ProtocolError as exc:
+            raise ConfigError(str(exc)) from exc
+        for name in _TIMINGS:
+            _validate_positive_finite(name, getattr(self, name))
+        self.network.require_private_transport(self.token)
+
+    @classmethod
+    def from_env(cls) -> UserConfig:
+        """Build configuration from ``MESH_*`` environment variables and defaults."""
+        return cls(
+            user_id=env_str("USER_ID", DEFAULT_USER_ID) or DEFAULT_USER_ID,
+            network=ClientNetworkConfig.from_env(),
+            token=env_str("TOKEN"),
+            quiet_heartbeats=env_bool("QUIET_HEARTBEATS", DEFAULT_QUIET_HEARTBEATS),
+            **_timings_from_env(),
+        )
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> UserConfig:
+        """Build configuration from parsed CLI arguments and environment variables."""
+        quiet_env = env_bool("QUIET_HEARTBEATS", DEFAULT_QUIET_HEARTBEATS)
+        quiet_flag = bool(getattr(args, "quiet", False))
+        return cls(
+            user_id=args.user_id,
+            network=network_config_from_args(args),
+            token=env_str("TOKEN"),
+            quiet_heartbeats=quiet_flag or quiet_env,
+            **_timings_from_env(),
+        )
+
+
+def add_user_arguments(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    """Add user identity and network flags to ``parser``.
+
+    ``suppress_defaults`` keeps subparsers from overwriting values parsed on the root parser.
+    """
+    user_default: object = (
+        argparse.SUPPRESS if suppress_defaults else env_str("USER_ID", DEFAULT_USER_ID)
+    )
+    group = parser.add_argument_group("user")
+    group.add_argument(
+        "--user-id",
+        default=user_default,
+        help=f"operator identifier (env {ENV_PREFIX}USER_ID, default {DEFAULT_USER_ID})",
+    )
+    if suppress_defaults:
+        _add_suppressed_network_arguments(parser)
+    else:
+        add_network_arguments(parser)
+
+
+def _add_suppressed_network_arguments(parser: argparse.ArgumentParser) -> None:
+    """The network flags again, so they also work after the subcommand name."""
+    group = parser.add_argument_group("network", "Same flags as before the subcommand.")
+    for flag in ("--cloud-url", "--bind-host", "--advertise-host", "--tls-ca"):
+        group.add_argument(flag, default=argparse.SUPPRESS, help="see the top level help")
+    group.add_argument(
+        "--allow-insecure",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="see the top level help",
+    )
+    group.add_argument(
+        "--log-level",
+        default=argparse.SUPPRESS,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="see the top level help",
+    )

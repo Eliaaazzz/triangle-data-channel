@@ -1,0 +1,485 @@
+"""Unit tests for ``user.session.UserSession`` safety rules and events."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+import pytest
+
+from common.errors import ChannelClosed, ConfigError
+from common.protocol import ConnectRobot, Hello, Welcome
+from common.teleop import (
+    EVENT_COMMAND_EXECUTED,
+    EVENT_COMMAND_REJECTED,
+    EVENT_SAFETY_STOP,
+    CommandError,
+    robot_status_fields,
+)
+from common.topics import Role, Topic
+from tests.harness import CloudEnd, HarnessSession, MemberHarness
+from tests.helpers import ROBOT_ID, eventually
+from user.client import UserClient
+from user.config import UserConfig
+from user.session import (
+    CANCEL_COMMAND_REJECTED,
+    CANCEL_EPOCH_CHANGED,
+    CANCEL_ROBOT_LOST,
+    EVENT_MOTION_CANCELLED,
+    EVENT_PEER_LOST,
+    EVENT_PEER_RECOVERED,
+    MAX_NOTE_CHARS,
+    SessionEvent,
+    SessionNotReady,
+    UserSession,
+)
+
+
+@dataclass
+class _RobotState:
+    moving: bool = False
+    armed: bool = True
+    epoch: int = 1
+    command: str = "stop"
+    left: float = 0.0
+    right: float = 0.0
+
+    def fields(self) -> dict[str, object]:
+        return robot_status_fields(
+            moving=self.moving,
+            armed=self.armed,
+            epoch=self.epoch,
+            command=self.command,
+            left=self.left,
+            right=self.right,
+        )
+
+
+async def _open_active_session(
+    *,
+    command_ttl: float = 0.15,
+    arm_wait_timeout: float = 0.15,
+    stop_retry_interval: float = 0.03,
+    stop_confirm_timeout: float = 0.15,
+    armed: bool = True,
+    epoch: int = 1,
+) -> tuple[MemberHarness, UserClient, CloudEnd, HarnessSession, UserSession, _RobotState]:
+    harness = MemberHarness(Role.USER, command_ttl=command_ttl)
+    config = UserConfig(
+        user_id="alice",
+        request_timeout=0.5,
+        connect_timeout=1.0,
+        arm_wait_timeout=arm_wait_timeout,
+        stop_retry_interval=stop_retry_interval,
+        stop_confirm_timeout=stop_confirm_timeout,
+    )
+    client = UserClient(config, transport=harness.transport, connect=harness.connect)
+    start_task = asyncio.create_task(client.start())
+    cloud = await harness.accept()
+    hello = await cloud.expect(Hello)
+    await cloud.send(Welcome(user_id=hello.user_id))
+    await start_task
+
+    connect_task = asyncio.create_task(client.connect_robot(ROBOT_ID))
+    req = await cloud.expect(ConnectRobot)
+    harness_session = await harness.open_session(
+        cloud, public_key=hello.public_key, req_id=req.req_id
+    )
+    user_session = await connect_task
+
+    state = _RobotState(armed=armed, epoch=epoch)
+    harness_session.robot.set_status_provider(state.fields)
+    await harness_session.robot.publish_status()
+    await eventually(lambda: user_session.robot is not None)
+    return harness, client, cloud, harness_session, user_session, state
+
+
+async def test_drive_sends_initial_command_and_renews_at_one_third_ttl() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.15, epoch=3)
+    try:
+        await session.drive("forward")
+        await eventually(
+            lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) >= 3,
+            what="initial command plus two renewals",
+        )
+        received = hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)
+        assert received[0] == {"command": "forward", "epoch": 3}
+        assert all(p == {"command": "forward", "epoch": 3} for p in received[:3])
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_drive_with_speed_and_validation_errors() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.3, epoch=2)
+    try:
+        with pytest.raises(CommandError):
+            await session.drive("spin")
+        with pytest.raises(CommandError):
+            await session.drive("stop")
+        with pytest.raises(CommandError):
+            await session.drive("forward", speed=0.0)
+        with pytest.raises(CommandError):
+            await session.drive("forward", speed=1.1)
+        with pytest.raises(CommandError):
+            await session.drive("forward", speed=-0.2)
+        with pytest.raises(CommandError):
+            await session.drive("forward", speed=float("nan"))
+        assert hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) == []
+
+        await session.drive("left", speed=0.5)
+        await eventually(lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) >= 1)
+        assert hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)[0] == {
+            "command": "left",
+            "speed": 0.5,
+            "epoch": 2,
+        }
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_drive_fails_if_robot_never_reports_armed() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        arm_wait_timeout=0.08, armed=False
+    )
+    try:
+        with pytest.raises(SessionNotReady):
+            await session.drive("forward")
+        assert hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) == []
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_changing_direction_replaces_intent_renewals() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.12, epoch=4)
+    try:
+        events: list[SessionEvent] = []
+        session.add_listener(events.append)
+
+        await session.drive("forward")
+        await eventually(lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) >= 1)
+
+        await session.drive("right", speed=0.6)
+        count_after_switch = len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND))
+        await eventually(
+            lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) >= count_after_switch + 2
+        )
+        later = hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)[count_after_switch:]
+        assert all(p == {"command": "right", "speed": 0.6, "epoch": 4} for p in later)
+        assert not any(e.kind == EVENT_MOTION_CANCELLED for e in events)
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_stop_clears_intent_and_confirms_idle() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=0.12, stop_retry_interval=0.03, stop_confirm_timeout=0.3
+    )
+    try:
+        await session.drive("forward")
+        state.moving = True
+        await hs.robot.publish_status()
+        await eventually(lambda: session.robot is not None and session.robot.moving)
+
+        stop_task = asyncio.create_task(session.stop())
+        await eventually(
+            lambda: any(
+                p == {"command": "stop"} for p in hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)
+            )
+        )
+        assert session.intent is None
+
+        state.moving = False
+        await hs.robot.publish_status()
+        assert await stop_task is True
+
+        # Ensure no motion renewals arrive after stop.
+        snapshot = len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND))
+        await asyncio.sleep(0.1)
+        assert len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) == snapshot
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_stop_retries_while_moving_and_times_out_returning_false() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=0.11
+    )
+    try:
+        state.moving = True
+        await hs.robot.publish_status()
+        confirmed = await session.stop()
+        assert confirmed is False
+        stops = [
+            p for p in hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) if p == {"command": "stop"}
+        ]
+        assert len(stops) >= 2
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_epoch_change_cancels_intent_and_next_drive_uses_new_epoch() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=0.15, epoch=1
+    )
+    try:
+        events: list[SessionEvent] = []
+        session.add_listener(events.append)
+
+        await session.drive("forward")
+        await eventually(lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) >= 1)
+
+        state.epoch = 2
+        await hs.robot.publish_status(event=EVENT_SAFETY_STOP, reason="lease_expired")
+        await eventually(lambda: session.intent is None)
+        assert any(e.kind == EVENT_SAFETY_STOP and e.reason == "lease_expired" for e in events)
+        assert any(
+            e.kind == EVENT_MOTION_CANCELLED and e.reason == CANCEL_EPOCH_CHANGED for e in events
+        )
+
+        before = len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND))
+        await session.drive("backward")
+        await eventually(lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) > before)
+        assert hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)[-1] == {
+            "command": "backward",
+            "epoch": 2,
+        }
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_command_rejected_for_intent_seq_cancels_but_unrelated_seq_does_not() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.3, epoch=1)
+    try:
+        events: list[SessionEvent] = []
+        session.add_listener(events.append)
+
+        await session.drive("forward")
+        await eventually(
+            lambda: any(m.topic is Topic.COMMAND for m in hs.inbox[Role.ROBOT].messages)
+        )
+        cmd_msgs = [m for m in hs.inbox[Role.ROBOT].messages if m.topic is Topic.COMMAND]
+        sent_seq = cmd_msgs[0].seq
+
+        # Unrelated command_seq should be forwarded and keep the intent alive.
+        await hs.robot.publish_status(
+            event=EVENT_COMMAND_REJECTED,
+            reason="invalid_command",
+            command_seq=sent_seq + 99,
+        )
+        await eventually(
+            lambda: any(
+                e.kind == EVENT_COMMAND_REJECTED and e.command_seq == sent_seq + 99 for e in events
+            )
+        )
+        assert session.intent is not None
+
+        # Matching command_seq cancels the intent.
+        await hs.robot.publish_status(
+            event=EVENT_COMMAND_REJECTED,
+            reason="driver_error",
+            command_seq=sent_seq,
+        )
+        await eventually(lambda: session.intent is None)
+        assert any(
+            e.kind == EVENT_MOTION_CANCELLED and e.reason == CANCEL_COMMAND_REJECTED for e in events
+        )
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_robot_lost_cancels_intent_blocks_drive_and_allows_stop() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        command_ttl=0.3, stop_retry_interval=0.02, stop_confirm_timeout=0.06
+    )
+    try:
+        events: list[SessionEvent] = []
+        session.add_listener(events.append)
+
+        await session.drive("forward")
+        await hs.robot.close()
+        await eventually(lambda: any(e.kind == EVENT_PEER_LOST for e in events))
+        assert session.intent is None
+        assert any(e.kind == EVENT_PEER_LOST and e.detail == "robot" for e in events)
+        assert any(
+            e.kind == EVENT_MOTION_CANCELLED and e.reason == CANCEL_ROBOT_LOST for e in events
+        )
+
+        with pytest.raises(SessionNotReady):
+            await session.drive("forward")
+
+        # stop() must not raise when the robot peer is lost.
+        assert await session.stop() is False
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_peer_recovered_and_listener_errors_are_isolated() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.3)
+    try:
+        events: list[SessionEvent] = []
+
+        def _failing_listener(_: SessionEvent) -> None:
+            raise RuntimeError("listener bug")
+
+        session.add_listener(_failing_listener)
+        session.add_listener(events.append)
+
+        await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=7)
+        await eventually(
+            lambda: any(e.kind == EVENT_COMMAND_EXECUTED and e.command_seq == 7 for e in events)
+        )
+
+        # Simulate robot going offline then coming back by sending offline then online status.
+        await hs.robot.publish_status(state="offline")
+        await eventually(lambda: any(e.kind == EVENT_PEER_LOST for e in events))
+        await hs.robot.publish_status()
+        await eventually(lambda: any(e.kind == EVENT_PEER_RECOVERED for e in events))
+        assert any(e.kind == EVENT_PEER_RECOVERED and e.detail == "robot" for e in events)
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_say_publishes_note_to_player_and_validates_length() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session()
+    try:
+        with pytest.raises(ValueError, match="non empty"):
+            await session.say("")
+        with pytest.raises(ValueError, match="non empty"):
+            await session.say("   ")
+        with pytest.raises(ValueError, match="exceeds"):
+            await session.say("x" * (MAX_NOTE_CHARS + 1))
+
+        await session.say("hello")
+        await eventually(
+            lambda: any(e.get("note") == "hello" for e in hs.inbox[Role.PLAYER].events(Role.USER)),
+            what="player received user note",
+        )
+
+        await harness.close_session(cloud, hs)
+        await session.wait_closed()
+        with pytest.raises(SessionNotReady):
+            await session.say("after close")
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_drive_waits_for_arm_and_rejects_inactive_or_closed_session() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        arm_wait_timeout=0.3, armed=False
+    )
+    try:
+
+        async def _arm_soon() -> None:
+            await asyncio.sleep(0.03)
+            state.armed = True
+            await hs.robot.publish_status()
+
+        arm_task = asyncio.create_task(_arm_soon())
+        await session.drive("forward")
+        await arm_task
+        assert session.intent is not None
+
+        # stop() returns False promptly when session closes mid-wait.
+        state.moving = True
+        await hs.robot.publish_status()
+        stop_task = asyncio.create_task(session.stop())
+        await asyncio.sleep(0.02)
+        await harness.close_session(cloud, hs, reason="robot_disconnected")
+        assert await stop_task is False
+        assert await session.stop() is False
+
+        with pytest.raises(SessionNotReady):
+            await session.drive("forward")
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_drive_refused_before_session_active() -> None:
+    harness = MemberHarness(Role.USER)
+    client = UserClient(
+        UserConfig(user_id="alice", request_timeout=0.5, connect_timeout=1.0),
+        transport=harness.transport,
+        connect=harness.connect,
+    )
+    try:
+        start_task = asyncio.create_task(client.start())
+        cloud = await harness.accept()
+        hello = await cloud.expect(Hello)
+        await cloud.send(Welcome(user_id=hello.user_id))
+        await start_task
+
+        connect_task = asyncio.create_task(client.connect_robot(ROBOT_ID))
+        req = await cloud.expect(ConnectRobot)
+        hs = await harness.open_session(
+            cloud, public_key=hello.public_key, activate=False, req_id=req.req_id
+        )
+        assert client.session is not None
+        assert not client.session.active
+        with pytest.raises(SessionNotReady):
+            await client.session.drive("forward")
+
+        await harness.close_session(cloud, hs, reason="setup_failed")
+        await cloud.close()
+        with pytest.raises(ChannelClosed):
+            await connect_task
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_stop_that_overtakes_a_waiting_drive_wins() -> None:
+    harness, client, _cloud, hs, session, state = await _open_active_session(
+        arm_wait_timeout=2.0, armed=False
+    )
+    try:
+        driving = asyncio.create_task(session.drive("forward"))
+        await asyncio.sleep(0.02)  # drive() now waits for the robot to report armed
+        stopping = asyncio.create_task(session.stop())  # the operator changed their mind
+        await asyncio.sleep(0.02)
+        state.armed = True
+        await hs.robot.publish_status()
+        with pytest.raises(SessionNotReady, match="replaced this one"):
+            await driving
+        await stopping
+        assert session.intent is None
+        await asyncio.sleep(0.05)
+        commands = [p.get("command") for p in hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)]
+        assert "stop" in commands
+        assert "forward" not in commands  # the robot never hears the request that lost
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_lease_length_that_cannot_work_is_refused() -> None:
+    harness, client, _cloud, hs, _session, _state = await _open_active_session()
+    try:
+        for ttl in (0.0, -1.0, float("nan"), float("inf")):
+            # The constructor refuses before it touches the mesh, so any mesh will do here.
+            with pytest.raises(ConfigError):
+                UserSession(hs.player, command_ttl=ttl)
+    finally:
+        await client.close()
+        await harness.close()
