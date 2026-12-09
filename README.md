@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. Windows needs a third, `tornado`, which gives pyzmq its asyncio support there. `requirements.txt` handles it.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 985 tests with 96% coverage, branches included. The whole suite takes about 70 s, and most failure cases run without a socket.
+- 987 tests with 96% coverage, branches included. The whole suite takes about 70 s, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
@@ -240,7 +240,7 @@ Resource rules:
 - **Browsers**: the server refuses every WebSocket handshake that carries an `Origin` header, so a web page in an operator's browser cannot open the control channel.
 - **Player authentication**: a random one time token per session, passed through the Player's environment and removed from it once read. Of the Cloud Service's own `MESH_*` variables only the three Player settings pass. The launcher adds the Player's own configuration and its token, so the server secret never reaches a Player.
 - **Authorization**: the topic matrix is checked on receive, together with the unforgeable sender of each link. A user can only end its own session. Messages are checked against the sender's role.
-- **Input validation**: ids must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, which keeps them safe inside topic names. Advertised endpoints must be `tcp://<host>:<port>` with a concrete host, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback or link local endpoint is accepted only when all three members of the session connect from the Cloud Service's own host. The names that common hosts files map to loopback (`localhost`, `localhost.localdomain`, `ip6-localhost` and the rest) count as loopback, and so does every name below `.localhost`. Other host names are not resolved. A number in a control message must be finite, and the 64 KiB limit counts the bytes of a message. Text from a peer is printed on one line with its control characters escaped, in every log and on the operator's terminal.
+- **Input validation**: ids must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, which keeps them safe inside topic names. Advertised endpoints must be `tcp://<host>:<port>` with a concrete host, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback or link local endpoint is accepted only when all three members of the session connect from the Cloud Service's own host. The names that common hosts files map to loopback (`localhost`, `localhost.localdomain`, `ip6-localhost` and the rest) count as loopback, and so does every name below `.localhost`. Other host names are not resolved. A number in a control message must be finite, the 64 KiB limit counts the bytes of a message, and JSON may nest at most 32 levels deep. Text from a peer is printed on one line with its control characters escaped, in every log and on the operator's terminal.
 - **Secrets**: the secret and the tokens are read from the environment only, never from the command line. They are never logged and are excluded from every `repr`.
 
 Running with authentication and TLS:

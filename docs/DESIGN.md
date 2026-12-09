@@ -238,7 +238,7 @@ Rules:
 - An advertised endpoint must match `tcp://<host>:<port>` with a concrete host and a port from 1 to 65535. The Cloud Service rejects anything else, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback or link local address is accepted only when every member of the session has its control connection over loopback. Otherwise such an address would point a peer on another host at a port on its own host.
 - The Cloud Service never blocks a connection's reader on session setup. Setup runs as its own task.
 - `disconnect_robot` ends an active session that belongs to the calling connection. An unknown session and another user's session get the same answer, `SESSION_NOT_FOUND`. During setup the answer is `BAD_REQUEST`: a user cancels a setup by closing its connection.
-- A control message is at most 64 KiB. Client and server both enforce it.
+- A control message is at most 64 KiB and nests at most 32 levels deep. Client and server both enforce it. The JSON parser's own depth limit follows the C stack: on Linux and macOS, Python 3.14 parses 20 000 levels, and on Windows it stops much earlier. The explicit limit gives every platform the same rule.
 - Eight malformed messages in a row close the connection.
 - A connection beyond `max_connections` is refused with `CAPACITY_EXCEEDED` and WebSocket close code 1013.
 - A WebSocket handshake that carries an `Origin` header is refused with HTTP status 403 (section 10).

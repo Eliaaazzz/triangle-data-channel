@@ -436,3 +436,16 @@ def test_deeply_nested_json_is_a_protocol_error() -> None:
     )
     with pytest.raises(ProtocolError, match="nested too deeply"):
         protocol.decode("[" * depth + "]" * depth)
+
+
+def test_nesting_beyond_the_limit_is_refused_on_every_platform() -> None:
+    """The parser's own limit follows the C stack: Linux parses 20 000 levels, Windows not."""
+    nested = "[" * (protocol.MAX_JSON_DEPTH + 1) + "]" * (protocol.MAX_JSON_DEPTH + 1)
+    with pytest.raises(ProtocolError, match="nested too deeply"):
+        protocol.decode('{"type": "heartbeat", "seq": 1, "extra": ' + nested + "}")
+
+
+def test_nesting_up_to_the_limit_is_parsed() -> None:
+    nested = "[" * (protocol.MAX_JSON_DEPTH - 1) + "]" * (protocol.MAX_JSON_DEPTH - 1)
+    message = protocol.decode('{"type": "heartbeat", "seq": 1, "extra": ' + nested + "}")
+    assert message == protocol.Heartbeat(seq=1)  # an unknown field is ignored

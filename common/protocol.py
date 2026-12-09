@@ -24,6 +24,9 @@ from common.text import remote_text
 
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 64 * 1024
+# The deepest JSON nesting a message may have. The parser's own limit follows the C stack,
+# so it differs between platforms. No message of this protocol nests deeper than 4.
+MAX_JSON_DEPTH = 32
 # How many characters of a name or value that a peer chose an error message quotes. The text of
 # a ``ProtocolError`` goes into a log and back to the sender.
 MAX_SHOWN_CHARS = 40
@@ -273,6 +276,8 @@ def decode(raw: str | bytes) -> Message:
         raise ProtocolError(f"invalid JSON: {exc}") from exc
     except RecursionError as exc:  # thousands of nested brackets fit into one message
         raise ProtocolError("invalid JSON: nested too deeply") from exc
+    if _depth(data) > MAX_JSON_DEPTH:
+        raise ProtocolError("invalid JSON: nested too deeply")
     if not isinstance(data, dict):
         raise ProtocolError("message must be a JSON object")
     type_name = data.get("type")
@@ -282,6 +287,19 @@ def decode(raw: str | bytes) -> Message:
     if cls is None:
         raise ProtocolError(f"unknown message type {_shown(type_name)}")
     return _build(cls, data, type_name)
+
+
+def _depth(data: object) -> int:
+    """How deeply ``data`` nests, found without recursion."""
+    deepest, stack = 0, [(data, 1)]
+    while stack:
+        value, level = stack.pop()
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list):
+            deepest = max(deepest, level)
+            stack.extend((item, level + 1) for item in value)
+    return deepest
 
 
 def _shown(value: object) -> str:
