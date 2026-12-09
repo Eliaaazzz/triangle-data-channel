@@ -96,17 +96,30 @@ def require_positive(name: str, value: float) -> float:
     return value
 
 
+# This list stays short and apart from the one in ``common.protocol.validate_tcp_endpoint``.
+# That rule asks whether a name may be loopback and says yes for every name a hosts file maps
+# to it. This rule asks whether a host is certainly local and says yes only then. Each one
+# errs towards refusing: a no here demands TLS (``require_private_transport``), rejects
+# ``--dev`` and keeps a member's loopback endpoint out of a session.
 _LOCAL_NAMES = {"localhost"}
 
 
 def is_loopback(host: str) -> bool:
-    """True if ``host`` can only be reached from this machine."""
+    """True if ``host`` can only be reached from this machine.
+
+    An IPv4 mapped IPv6 address (``::ffff:127.0.0.1``) is judged by the IPv4 address inside it:
+    a listener on a dual stack socket reports its IPv4 clients that way, and Python 3.11 does
+    not call such an address loopback.
+    """
     if host.lower() in _LOCAL_NAMES:
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
 
 
 def parse_cloud_url(url: str) -> tuple[str, str]:

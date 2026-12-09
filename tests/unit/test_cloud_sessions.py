@@ -713,14 +713,16 @@ async def test_a_remote_member_cannot_point_its_peers_at_their_own_loopback(
     await user.send(ConnectRobot(req_id="connect-1", robot_id=ROBOT_ID))
     player, spec = await scripted_player(cloud)
     await player.expect(SessionOffer)
-    # The Player runs next to the cloud service: loopback is its honest address.
-    await player.send(SessionReady(session_id=spec.session_id, endpoint="tcp://127.0.0.1:5003"))
+    # With a robot on another machine, the Player needs a routable address as well. A
+    # loopback one would be refused (test_cloud_endpoints.py).
+    await player.send(SessionReady(session_id=spec.session_id, endpoint=PLAYER_ENDPOINT))
     await robot.expect(SessionOffer)
     await robot.send(SessionReady(session_id=spec.session_id, endpoint="tcp://127.0.0.1:22"))
     await user.expect(SessionOffer)
     await closed_with(user, CloseReason.SETUP_FAILED)
     error = await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
-    assert "robot advertised an invalid endpoint" in error.message
+    assert "the robot advertised tcp://127.0.0.1:22" in error.message
+    assert "reachable only on the robot's own host" in error.message
     await nothing_left_behind(cloud)
 
 

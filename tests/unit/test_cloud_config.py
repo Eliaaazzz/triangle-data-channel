@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import ipaddress
 import logging
 import os
 import threading
+import types
 
 import pytest
 
+from benchmarks.latency import open_files_message
 from cloud_service import __main__ as cloud_main
 from cloud_service import tokens
 from cloud_service.config import CloudConfig, build_parser
@@ -18,6 +21,7 @@ from cloud_service.player import PLAYER_SETTINGS_ENV
 from cloud_service.player.__main__ import EXIT_FORCED, watch_lifeline
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV, derive_token
 from common.config import environment_help, is_loopback
+from common.control import WebSocketChannel
 from common.errors import ConfigError
 from common.topics import Role
 
@@ -134,6 +138,33 @@ def test_a_limit_on_open_files_below_the_capacity_is_reported_at_start(
     assert not caplog.records
 
 
+def test_the_file_limit_warning_says_the_hard_limit_has_to_rise(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # open_file_shortfall has raised the soft limit as far as it goes before this is written.
+    config = CloudConfig(dev=True)
+    needed = config.open_files_needed
+    monkeypatch.setattr(cloud_main, "open_file_shortfall", lambda wanted: 200)
+    with caplog.at_level(logging.WARNING, logger="cloud"):
+        cloud_main.ensure_open_files(config)
+    [record] = caplog.records  # one log line
+    text = record.getMessage()
+    assert "\n" not in text
+    assert f"may open 200 files, and {config.max_connections} connections" in text
+    assert "hard limit" in text
+    assert f"ulimit -Hn {needed}" in text
+    assert "ulimit -n" not in text  # that raises the soft limit again, which is at its top
+    assert "kern.maxfilesperproc" in text  # the cap on macOS, where no hard limit is set
+    assert "or lower --max-connections" in text
+    # The advice is the one the benchmark gives for the same situation.
+    advice = (
+        f"On Linux the hard limit has to rise (as root: ulimit -Hn {needed}), "
+        "on macOS the kernel setting kern.maxfilesperproc"
+    )
+    assert advice in text
+    assert advice in open_files_message([8], needed, 200)
+
+
 def test_a_public_listen_address_needs_tls_or_an_explicit_override() -> None:
     for host in ("0.0.0.0", "", "192.168.1.20", "robot-cloud.example"):
         with pytest.raises(ConfigError, match="without TLS"):
@@ -144,6 +175,51 @@ def test_a_public_listen_address_needs_tls_or_an_explicit_override() -> None:
     for host in ("127.0.0.1", "localhost", "LOCALHOST", "::1"):
         assert is_loopback(host)
         assert not CloudConfig(dev=True, host=host).tls_enabled
+
+
+MAPPED_LOOPBACK = ["::ffff:127.0.0.1", "::ffff:127.8.8.8", "::ffff:7f00:1", "::FFFF:127.0.0.1"]
+MAPPED_ELSEWHERE = ["::ffff:10.0.0.1", "::ffff:8.8.8.8", "::ffff:169.254.1.1", "::ffff:0.0.0.0"]
+
+
+@pytest.mark.parametrize("host", MAPPED_LOOPBACK)
+def test_an_ipv4_mapped_loopback_address_is_loopback(host: str) -> None:
+    assert is_loopback(host)
+
+
+@pytest.mark.parametrize("host", MAPPED_ELSEWHERE)
+def test_an_ipv4_mapped_address_elsewhere_is_no_loopback(host: str) -> None:
+    assert not is_loopback(host)
+
+
+def test_a_mapped_address_is_judged_by_its_ipv4_part_whatever_the_python_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python 3.11 answers False for ::ffff:127.0.0.1, 3.10 and 3.13 answer True. This is the
+    # 3.11 answer: only ::1 itself counts for an IPv6 address.
+    monkeypatch.setattr(ipaddress.IPv6Address, "is_loopback", property(lambda a: int(a) == 1))
+    assert is_loopback("::1")
+    for host in MAPPED_LOOPBACK:
+        assert is_loopback(host)
+    for host in MAPPED_ELSEWHERE:
+        assert not is_loopback(host)
+
+
+@pytest.mark.parametrize(
+    ("peer", "local"),
+    [
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("::ffff:127.0.0.1", True),  # a dual stack listener shows an IPv4 client like this
+        ("10.0.0.7", False),
+        ("::ffff:10.0.0.7", False),
+    ],
+)
+def test_a_websocket_peer_is_local_by_its_address_even_when_it_is_ipv4_mapped(
+    monkeypatch: pytest.MonkeyPatch, peer: str, local: bool
+) -> None:
+    monkeypatch.setattr(ipaddress.IPv6Address, "is_loopback", property(lambda a: int(a) == 1))
+    channel = WebSocketChannel(types.SimpleNamespace(remote_address=(peer, 5000, 0, 0)))
+    assert channel.remote_is_local is local
 
 
 @pytest.mark.parametrize(

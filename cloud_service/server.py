@@ -219,8 +219,17 @@ class CloudServer:
             stale = registration.replaced_connection
             if isinstance(stale, Connection):
                 _logger.info("%s replaces its stale connection %s", connection.label, stale.label)
-                # Closing a dead peer can take a while. It must not delay this registration.
-                self._tasks.spawn(stale.close(CLOSE_NORMAL, "replaced"), name="close-stale")
+                self._close_stale(stale)
+
+    def _close_stale(self, stale: Connection) -> None:
+        if self._closing:
+            # ``close`` closes every connection in ``_connections``, and the handler of one that
+            # left the set closes it itself. The task set may be closed by now, so nothing is
+            # spawned. Closing it here as well would only wait on the same dead peer twice.
+            _logger.debug("%s: the server is stopping, its shutdown closes it", stale.label)
+            return
+        # Closing a dead peer can take a while. It must not delay this registration.
+        self._tasks.spawn(stale.close(CLOSE_NORMAL, "replaced"), name="close-stale")
 
     async def _admit_user(self, connection: Connection, message: Hello) -> None:
         _check_version(message.v)
@@ -275,30 +284,38 @@ class CloudServer:
     async def _dispatch(self, connection: Connection, message: Message) -> None:
         req_id = getattr(message, "req_id", None)
         try:
-            if isinstance(message, _MEMBER_MESSAGES):
-                self.sessions.on_member_message(connection, message)
-            elif connection.kind is Role.ROBOT and isinstance(message, Heartbeat):
-                await self._on_heartbeat(connection, message)
-            elif connection.kind is Role.USER and isinstance(message, ListRobots):
-                await connection.send(RobotList(req_id=message.req_id, robots=self.registry.list()))
-            elif connection.kind is Role.USER and isinstance(message, ConnectRobot):
-                self.sessions.start(
-                    connection, message.req_id, validate_id(message.robot_id, "robot id")
-                )
-            elif connection.kind is Role.USER and isinstance(message, DisconnectRobot):
-                await self.sessions.disconnect(connection, message.session_id)
-                await connection.send(
-                    Disconnected(req_id=message.req_id, session_id=message.session_id)
-                )
-            else:
-                kind = connection.kind.value if connection.kind else "peer"
-                raise CloudError(ErrorCode.BAD_REQUEST, f"unexpected {message.TYPE} from a {kind}")
+            await self._route(connection, message)
         except ProtocolError as exc:
             await connection.send(
                 Error(code=ErrorCode.BAD_REQUEST.value, message=str(exc), req_id=req_id)
             )
         except CloudError as exc:
             await connection.send(Error(code=exc.code, message=exc.message, req_id=req_id))
+
+    async def _route(self, connection: Connection, message: Message) -> None:
+        """Hand ``message`` to its handler. A message its sender may not send is a bad request."""
+        if isinstance(message, _MEMBER_MESSAGES):
+            self.sessions.on_member_message(connection, message)
+            return
+        if connection.kind is Role.ROBOT and isinstance(message, Heartbeat):
+            await self._on_heartbeat(connection, message)
+            return
+        if connection.kind is Role.USER and isinstance(message, ListRobots):
+            await connection.send(RobotList(req_id=message.req_id, robots=self.registry.list()))
+            return
+        if connection.kind is Role.USER and isinstance(message, ConnectRobot):
+            self.sessions.start(
+                connection, message.req_id, validate_id(message.robot_id, "robot id")
+            )
+            return
+        if connection.kind is Role.USER and isinstance(message, DisconnectRobot):
+            await self.sessions.disconnect(connection, message.session_id)
+            await connection.send(
+                Disconnected(req_id=message.req_id, session_id=message.session_id)
+            )
+            return
+        kind = connection.kind.value if connection.kind else "peer"
+        raise CloudError(ErrorCode.BAD_REQUEST, f"unexpected {message.TYPE} from a {kind}")
 
     async def _on_heartbeat(self, connection: Connection, message: Heartbeat) -> None:
         if self.registry.heartbeat(connection.identity, connection):

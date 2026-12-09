@@ -129,11 +129,23 @@ async def _finish_all(*steps: Awaitable[None]) -> None:
     ``asyncio.gather`` raises at the first error and leaves the other steps running, so one
     could still send a message after the setup answered the user with its failure. A
     cancellation of the caller reaches every step, and ``gather`` returns once they all ended.
+    Every further error is dropped with one debug log line.
     """
     results = await asyncio.gather(*steps, return_exceptions=True)
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    failures = [result for result in results if isinstance(result, BaseException)]
+    for dropped in failures[1:]:
+        _logger.debug("a parallel step failed as well, dropping its error: %r", dropped)
+    if failures:
+        raise failures[0]
+
+
+def _is_local_only(endpoint: str) -> bool:
+    """True for a loopback or link local endpoint. Only the host that advertised it can dial it."""
+    try:
+        validate_tcp_endpoint(endpoint, allow_loopback=False)
+    except ProtocolError:
+        return True
+    return False
 
 
 class SessionManager:
@@ -269,22 +281,45 @@ class SessionManager:
                 )
 
     def _on_session_ready(self, session: Session, member: Member, message: SessionReady) -> None:
-        if session.state is not SessionState.SETUP or member.ready.is_set():
+        """Take the endpoint of a member that was offered the session. Warn otherwise."""
+        if session.state is not SessionState.SETUP:
+            reason = "the session is not in setup"
+        elif member.ready.is_set():
+            reason = "it has already reported its endpoint"
+        elif not member.offered:
+            reason = "it was not sent an offer yet"
+        else:
+            self._accept_endpoint(session, member, message.endpoint)
             return
-        if not member.offered:
-            self._ignore(session, member, message.TYPE, "it was not sent an offer yet")
-            return
+        self._ignore(session, member, message.TYPE, reason)
+
+    def _accept_endpoint(self, session: Session, member: Member, advertised: str) -> None:
+        """Record the endpoint of ``member``, or fail the setup if its peers cannot use it."""
+        role = member.role.value
         try:
-            # A member on another machine has no business pointing its peers at loopback.
-            member.endpoint = validate_tcp_endpoint(
-                message.endpoint, allow_loopback=member.connection.channel.remote_is_local
-            )
+            endpoint = validate_tcp_endpoint(advertised)
         except ProtocolError as exc:
             session.fail(
-                ErrorCode.PEER_SETUP_FAILED,
-                f"the {member.role.value} advertised an invalid endpoint: {exc}",
+                ErrorCode.PEER_SETUP_FAILED, f"the {role} advertised an invalid endpoint: {exc}"
             )
             return
+        # A loopback or link local endpoint makes every peer dial its own host, so it needs a
+        # session whose members all connect from this host. A member is offered the session
+        # only after robot, user and Player are all members (``_bring_up``), so this is the
+        # whole triangle.
+        remote = [
+            m.role.value
+            for m in session.members.values()
+            if not m.connection.channel.remote_is_local
+        ]
+        if remote and _is_local_only(endpoint):
+            session.fail(
+                ErrorCode.PEER_SETUP_FAILED,
+                f"the {role} advertised {endpoint}, which is reachable only on the {role}'s own "
+                f"host. Members on another machine: {', '.join(remote)}",
+            )
+            return
+        member.endpoint = endpoint
         member.ready.set()
 
     def _on_mesh_ready(self, session: Session, member: Member) -> None:

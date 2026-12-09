@@ -41,16 +41,21 @@ async def _run(config: CloudConfig) -> None:
 def ensure_open_files(config: CloudConfig) -> None:
     """Raise the limit on open files to what the configured capacity needs.
 
-    A limit that stays too low is a warning: the service still works below its capacity.
+    A limit that stays too low is a warning: the service still works below its capacity. The
+    soft limit is at its top by then, so the advice is about the hard limit. It matches the one
+    in ``benchmarks.latency.open_files_message``.
     """
     limit = open_file_shortfall(config.open_files_needed)
     if limit is not None:
         _logger.warning(
             "this process may open %d files, and %d connections with %d sessions need "
-            "about %d: raise the limit with ulimit -n, or lower --max-connections",
+            "about %d. The service has raised its own limit as far as the operating system "
+            "lets it. On Linux the hard limit has to rise (as root: ulimit -Hn %d), on macOS "
+            "the kernel setting kern.maxfilesperproc, or lower --max-connections",
             limit,
             config.max_connections,
             config.max_sessions,
+            config.open_files_needed,
             config.open_files_needed,
         )
 
