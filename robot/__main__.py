@@ -8,6 +8,7 @@ import logging
 import signal
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from common.control import websocket_connector
 from common.errors import ConfigError
@@ -16,21 +17,36 @@ from common.pubsub.zmq_node import ZmqTransport
 from common.signals import interrupt_on_break
 from robot.agent import RegistrationRejected, RobotAgent
 from robot.config import RobotConfig
+from robot.safety import MotionGuard
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
 EXIT_REJECTED = 3
+# The driver never confirmed the last stop: the motors may still be running.
+EXIT_STOP_FAILED = 4
 EXIT_INTERRUPT = 130
 _LOG = logging.getLogger("robot")
 
 
-async def _run(config: RobotConfig) -> None:
+@dataclass
+class _Outcome:
+    """What ``main`` reads once the event loop has ended, however it ended."""
+
+    guard: MotionGuard | None = None
+
+    @property
+    def motors_stopped(self) -> bool:
+        return self.guard is None or not self.guard.snapshot().stop_failed
+
+
+async def _run(config: RobotConfig, outcome: _Outcome) -> None:
     network = config.network
     agent = RobotAgent(
         config,
         transport=ZmqTransport.for_hosts(network.bind_host, network.advertise_host),
         connect=websocket_connector(network.cloud_url, tls_ca=network.tls_ca),
     )
+    outcome.guard = agent.guard
     # A service manager stops a robot with SIGTERM. The motors must stop on that path too.
     # Windows has no SIGTERM delivery to asyncio. Ctrl+C works on every platform.
     with contextlib.suppress(NotImplementedError):
@@ -54,8 +70,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_OK if exc.code == EXIT_OK else EXIT_CONFIG
     setup_logging(config.network.log_level)
     interrupt_on_break()
+    outcome = _Outcome()
+    code = _serve(config, outcome)
+    # A robot that could not stop its motors says so with its exit code, whatever ended it.
+    return code if outcome.motors_stopped else EXIT_STOP_FAILED
+
+
+def _serve(config: RobotConfig, outcome: _Outcome) -> int:
     try:
-        asyncio.run(_run(config))
+        asyncio.run(_run(config, outcome))
     except ConfigError as exc:
         _LOG.error("%s", exc)
         return EXIT_CONFIG

@@ -228,6 +228,63 @@ def test_a_stuck_driver_logs_one_traceback_and_its_recovery(
     assert "driver stop succeeded after earlier failures" in caplog.text
 
 
+class Faulty(FakeJetBot):
+    """A driver whose ``stop`` fails a number of times before it works."""
+
+    def __init__(self, failures: float) -> None:
+        super().__init__()
+        self.failures = failures
+        self.attempts = 0
+
+    def stop(self) -> None:
+        self.attempts += 1
+        if self.attempts <= self.failures:
+            raise OSError("bus fault")
+        super().stop()
+
+
+def moving_guard(driver: FakeJetBot) -> MotionGuard:
+    guard = MotionGuard(driver, lease_ttl=5.0, default_speed=SPEED, tick=TICK)
+    guard.start()
+    guard.arm()
+    guard.execute(t.Command(t.FORWARD, epoch=0))
+    return guard
+
+
+def test_a_stop_that_fails_at_shutdown_is_repeated_until_the_driver_confirms(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    driver = Faulty(failures=3)
+    guard = moving_guard(driver)
+    with caplog.at_level(logging.INFO, logger="robot.safety"):
+        assert guard.close() is True
+    assert driver.attempts == 4  # the watchdog has ended, and the stop was still repeated
+    assert (driver.left_motor.value, driver.right_motor.value) == (0.0, 0.0)
+    assert not guard.snapshot().stop_failed
+    assert "driver stop succeeded after earlier failures" in caplog.text
+    assert all(thread.name != WATCHDOG_NAME for thread in threading.enumerate())
+
+
+def test_a_stop_the_driver_never_confirms_makes_close_say_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("robot.safety.CLOSE_STOP_TIMEOUT", 0.05)
+    driver = Faulty(failures=float("inf"))
+    guard = moving_guard(driver)
+    started = time.monotonic()
+    assert guard.close() is False
+    assert time.monotonic() - started < 2.0
+    assert driver.attempts >= 3  # repeated on every tick until the time was up
+    assert guard.snapshot().stop_failed
+    assert "the motors may still be running" in caplog.text
+    # One traceback for the first failure and one line for giving up. No line per attempt.
+    assert sum(record.levelno == logging.CRITICAL for record in caplog.records) == 2
+
+    driver.failures = 0  # the driver answers again
+    assert guard.close() is True
+    assert not guard.snapshot().stop_failed
+
+
 def test_close_does_not_wait_forever_for_a_stuck_watchdog(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

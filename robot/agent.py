@@ -52,14 +52,47 @@ class RegistrationRejected(CloudError):
     """The server refused registration permanently."""
 
 
-def retry_delay(backoff: float, grace_left: float) -> float:
-    """Seconds to wait before the next attempt while an older registration may still expire.
+class DuplicateGrace:
+    """What a robot does while the cloud service says that its id is taken.
 
-    The last attempt of the grace period happens when the period ends, so a robot whose id
-    stays taken gives up on time. Once the period is over the backoff alone decides, and a
-    cloud service that went away meanwhile is redialed at the usual pace.
+    An older registration of the same robot may be about to expire, so the robot keeps
+    trying for ``period`` seconds after the first refusal. The attempt that decides is made
+    when the period ends: the wait before it is cut short to land there, and its refusal is
+    final whatever the clock reads by then. An attempt that got no answer at all waits the
+    plain backoff, so a cloud service that went away is redialed at the usual pace.
     """
-    return grace_left if 0 < grace_left < backoff else backoff
+
+    def __init__(self, period: float, clock: Callable[[], float]) -> None:
+        self._period = period
+        self._clock = clock
+        self._ends: float | None = None  # set by the first refusal
+        self._refused = False  # the last attempt was refused
+        self._deciding = False  # the next refusal is final
+
+    def refused(self) -> bool:
+        """Note a refusal. Return True if it is final."""
+        now = self._clock()
+        if self._ends is None:
+            self._ends = now + self._period
+        self._refused = True
+        return self._deciding or now >= self._ends
+
+    def delay(self, backoff: float) -> float:
+        """Seconds to wait before the next attempt, where the backoff alone says ``backoff``."""
+        refused, self._refused = self._refused, False
+        if not refused or self._ends is None:
+            return backoff
+        left = max(self._ends - self._clock(), 0.0)
+        if left > backoff:
+            return backoff
+        self._deciding = True
+        return left
+
+    def registered(self) -> None:
+        """The id is ours. Forget the refusals."""
+        self._ends = None
+        self._refused = False
+        self._deciding = False
 
 
 class RobotAgent:
@@ -111,7 +144,7 @@ class RobotAgent:
         self._notices: set[asyncio.Task[int]] = set()
         self._ttl = INITIAL_LEASE_TTL
         self._attempt = 0
-        self._first_duplicate: float | None = None
+        self._duplicate = DuplicateGrace(config.duplicate_grace, clock)
         self._last_ack = 0.0
         self._seq = 0
 
@@ -189,10 +222,7 @@ class RobotAgent:
     def _next_delay(self) -> float:
         delay = self._config.backoff.delay(self._attempt, self._rng)
         self._attempt += 1
-        if self._first_duplicate is None:
-            return delay
-        grace_ends = self._first_duplicate + self._config.duplicate_grace
-        return retry_delay(delay, grace_ends - self._clock())
+        return self._duplicate.delay(delay)
 
     async def _interruptible(self, operation: Awaitable[_T]) -> _T:
         self._input = asyncio.ensure_future(operation)
@@ -238,7 +268,7 @@ class RobotAgent:
             if reply is None or self._closing:
                 return
             registered_at = self._clock()
-            self._first_duplicate = None
+            self._duplicate.registered()
             self._participant = MeshParticipant(
                 role=Role.ROBOT,
                 label=self._config.robot_id,
@@ -287,13 +317,12 @@ class RobotAgent:
             return reply
         if isinstance(reply, Error):
             _LOG.warning("registration refused: %s %s", reply.code, reply.message)
-            if reply.code == ErrorCode.DUPLICATE_ROBOT_ID:
-                now = self._clock()
-                if self._first_duplicate is None:
-                    self._first_duplicate = now
-                if now - self._first_duplicate >= self._config.duplicate_grace:
-                    raise RegistrationRejected(reply.code, reply.message)
-            elif reply.code in _FATAL:
+            final = (
+                self._duplicate.refused()
+                if reply.code == ErrorCode.DUPLICATE_ROBOT_ID
+                else reply.code in _FATAL
+            )
+            if final:
                 raise RegistrationRejected(reply.code, reply.message)
         else:
             _LOG.warning("unexpected registration reply %s", reply.TYPE)
@@ -339,7 +368,9 @@ class RobotAgent:
             elif isinstance(msg, Error):
                 _LOG.warning("cloud error %s: %s", msg.code, msg.message)
             else:
-                await participant.handle(msg)
+                # A handler can wait on a send the cloud service never reads. close() must be
+                # able to end that wait too. The session it leaves is ended by _connection.
+                await self._interruptible(participant.handle(msg))
 
     def _configure(self, session: MeshSession, offer: SessionOffer) -> None:
         ttl = positive("command_ttl", offer.command_ttl)

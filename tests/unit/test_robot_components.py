@@ -263,11 +263,32 @@ def test_main_returns_config_error_without_connecting(
 def test_main_closes_agent_on_exit(
     monkeypatch: pytest.MonkeyPatch, failure: BaseException | None, code: int
 ) -> None:
-    agent = Mock(run=AsyncMock(side_effect=failure), close=AsyncMock())
+    guard = Mock(snapshot=Mock(return_value=Mock(stop_failed=False)))
+    agent = Mock(run=AsyncMock(side_effect=failure), close=AsyncMock(), guard=guard)
     monkeypatch.setattr(cli, "RobotAgent", Mock(return_value=agent))
     monkeypatch.setattr(cli, "setup_logging", Mock())
     assert cli.main(["--robot-id", ROBOT_ID]) == code
     agent.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", [None, KeyboardInterrupt()])
+def test_main_says_with_its_exit_code_that_the_motors_did_not_stop(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException | None
+) -> None:
+    guard = Mock(snapshot=Mock(return_value=Mock(stop_failed=True)))
+    agent = Mock(run=AsyncMock(side_effect=failure), close=AsyncMock(), guard=guard)
+    monkeypatch.setattr(cli, "RobotAgent", Mock(return_value=agent))
+    monkeypatch.setattr(cli, "setup_logging", Mock())
+    assert cli.main(["--robot-id", ROBOT_ID]) == cli.EXIT_STOP_FAILED == 4
+
+
+@pytest.mark.parametrize(("arguments", "code"), [(["--help"], 0), (["--no-such-flag"], 2)])
+def test_main_returns_what_the_argument_parser_decided(
+    arguments: list[str], code: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(arguments) == code
+    printed = capsys.readouterr()
+    assert "usage:" in (printed.out + printed.err)
 
 
 def test_the_help_names_the_setting_that_has_no_flag() -> None:

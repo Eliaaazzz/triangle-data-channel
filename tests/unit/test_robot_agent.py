@@ -28,14 +28,15 @@ from common.protocol import (
     SessionClosed,
     SessionFailed,
     SessionOffer,
+    SessionReady,
 )
 from common.topics import Role, Topic
-from robot.agent import RegistrationRejected, RobotAgent, retry_delay
+from robot.agent import DuplicateGrace, RegistrationRejected, RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
 from robot.safety import WATCHDOG_NAME
 from tests.harness import CloudEnd, HarnessSession, MemberHarness
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import FAST, ROBOT_ID, eventually
 
 INTERVAL = 0.02
 TTL = 0.6
@@ -67,6 +68,27 @@ class GatedCloseChannel(ControlChannel):
         await self._inner.close(code, reason)
 
 
+class BlockedSendChannel(ControlChannel):
+    """A channel on which one kind of message never gets out: the peer has stopped reading."""
+
+    def __init__(self, inner: ControlChannel, kind: type[Message], stalled: asyncio.Event) -> None:
+        self._inner = inner
+        self._kind = kind
+        self._stalled = stalled
+
+    async def send(self, message: Message) -> None:
+        if isinstance(message, self._kind):
+            self._stalled.set()
+            await asyncio.Event().wait()
+        await self._inner.send(message)
+
+    async def receive(self) -> Message:
+        return await self._inner.receive()
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        await self._inner.close(code, reason)
+
+
 def recording_backoff(attempts: list[int]) -> BackoffPolicy:
     """The test backoff, which also notes the attempt number of every delay it computes."""
 
@@ -85,9 +107,12 @@ class Rig:
         refuse: bool = False,
         backoff: BackoffPolicy | None = None,
         close_gate: asyncio.Event | None = None,
+        stall: type[Message] | None = None,
         **settings: Any,
     ) -> None:
         self.harness = MemberHarness(Role.ROBOT, command_ttl=TTL)
+        self.stalled = asyncio.Event()  # set once a message of the kind ``stall`` is held back
+        self._stall = stall
         self.harness.refuse_connections = refuse
         self.driver = FakeJetBot()
         self.now = 0.0
@@ -120,6 +145,8 @@ class Rig:
             error, self.connect_error = self.connect_error, None
             raise error
         channel = await self.harness.connect()
+        if self._stall is not None:
+            return BlockedSendChannel(channel, self._stall, self.stalled)
         if self._close_gate is None:
             return channel
         return GatedCloseChannel(channel, self._close_gate)
@@ -231,34 +258,120 @@ async def test_duplicate_becomes_fatal_after_grace_period() -> None:
         assert rig.harness.connect_attempts == 2
 
 
-@pytest.mark.parametrize(
-    ("backoff", "grace_left", "expected"),
-    [
-        (0.5, 4.5, 0.5),  # early in the grace period the backoff decides
-        (4.0, 1.5, 1.5),  # the last attempt happens when the period ends
-        (4.0, 0.0, 4.0),  # the period is over: never a retry without a pause
-        (4.0, -2.0, 4.0),
-    ],
-)
-def test_the_wait_before_a_retry_never_passes_the_end_of_the_grace_period(
-    backoff: float, grace_left: float, expected: float
-) -> None:
-    assert retry_delay(backoff, grace_left) == expected
+class Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
-async def test_a_duplicate_is_retried_when_the_grace_period_ends_whatever_the_backoff() -> None:
+def test_early_in_the_grace_period_the_backoff_decides_the_wait() -> None:
+    clock = Clock()
+    grace = DuplicateGrace(5.0, clock)
+    assert grace.refused() is False
+    assert grace.delay(0.5) == 0.5
+    clock.now += 0.5
+    assert grace.refused() is False
+
+
+def test_the_attempt_that_decides_lands_on_the_end_of_the_grace_period() -> None:
+    clock = Clock()
+    grace = DuplicateGrace(5.0, clock)
+    grace.refused()
+    clock.now += 3.5
+    assert grace.refused() is False
+    assert grace.delay(4.0) == 1.5  # the backoff alone would pass the end by 2.5 s
+    # A timer may fire a few milliseconds early. The refusal of this attempt is final anyway.
+    clock.now += 1.49
+    assert grace.refused() is True
+
+
+def test_a_period_that_ended_while_the_connection_was_closed_is_decided_at_once() -> None:
+    clock = Clock()
+    grace = DuplicateGrace(5.0, clock)
+    grace.refused()
+    clock.now += 4.99
+    assert grace.refused() is False  # refused just before the end
+    clock.now += 0.05  # closing the connection took the robot past it
+    assert grace.delay(4.0) == 0.0
+    assert grace.refused() is True
+
+
+def test_an_attempt_that_got_no_answer_waits_the_plain_backoff() -> None:
+    clock = Clock()
+    grace = DuplicateGrace(5.0, clock)
+    grace.refused()
+    assert grace.delay(0.5) == 0.5
+    clock.now += 60.0  # the cloud service went away, and every attempt since failed
+    assert grace.delay(4.0) == 4.0  # never a redial without a pause
+    assert grace.delay(8.0) == 8.0
+    assert grace.refused() is True  # the id is still taken long after the period
+
+
+def test_a_registration_starts_the_grace_period_afresh() -> None:
+    clock = Clock()
+    grace = DuplicateGrace(5.0, clock)
+    grace.refused()
+    clock.now += 4.0
+    grace.registered()
+    clock.now += 60.0
+    assert grace.refused() is False
+    assert grace.delay(0.5) == 0.5
+
+
+async def test_a_duplicate_is_decided_when_the_grace_period_ends_whatever_the_backoff() -> None:
     slow = BackoffPolicy(initial=30.0, maximum=30.0, jitter=0)
     async with running(backoff=slow) as rig:
         await rig.request()
         await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "busy"))
-        # The backoff alone would wait 30 s. The grace period of 0.3 s ends first.
+        # The backoff alone would wait 30 s. The grace period of 0.3 s ends first. The clock
+        # of this test stands still: the attempt was planned as the last one, so it is.
         await asyncio.wait_for(rig.request(), WAIT)
-        rig.now += GRACE
         await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "still busy"))
         with pytest.raises(RegistrationRejected) as error:
             await asyncio.wait_for(rig.run, WAIT)
         assert error.value.code == ErrorCode.DUPLICATE_ROBOT_ID
         assert rig.harness.connect_attempts == 2
+
+
+async def test_a_robot_that_registered_gets_a_new_grace_period_for_a_later_refusal() -> None:
+    async with running() as rig:
+        await rig.request()
+        await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "busy"))
+        await rig.register()
+        rig.now += GRACE * 10
+        await rig.cloud.channel.close()  # the cloud service drops the robot
+        await rig.request()
+        await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "busy again"))
+        await rig.register()  # the refusal was the first of a new period
+        assert rig.agent.registered
+
+
+async def test_close_does_not_wait_for_an_answer_the_cloud_service_never_reads() -> None:
+    # The robot answers an offer, and the send of session_ready stays blocked. A shutdown
+    # ends the robot all the same, and the pub/sub server it had started is released.
+    async with running(stall=SessionReady) as rig:
+        await rig.register()
+        keys = [rig.harness.transport.new_identity().public_key for _ in range(2)]
+        peers = dict(zip((Role.USER.value, Role.PLAYER.value), keys, strict=True))
+        await rig.cloud.send(
+            SessionOffer(
+                session_id="session-stalled",
+                robot_id=ROBOT_ID,
+                role=Role.ROBOT.value,
+                peers={role: PeerDescriptor(key, None) for role, key in peers.items()},
+                status_interval=FAST.status_interval,
+                handshake_interval=FAST.handshake_interval,
+                peer_timeout=FAST.peer_timeout,
+                command_ttl=TTL,
+            )
+        )
+        await asyncio.wait_for(rig.stalled.wait(), WAIT)
+        assert rig.harness.network.node_count == 1
+        await asyncio.wait_for(rig.agent.close(), WAIT)
+        assert rig.run.done()
+        assert rig.harness.network.node_count == 0
 
 
 async def test_refused_connection_retries_until_accepted() -> None:

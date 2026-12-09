@@ -11,7 +11,8 @@
 
 A stop that the driver did not confirm is never reported as a stop. While it is pending the
 guard reports ``moving`` with a fault, rejects motion, answers ``stop`` with a rejection and
-retries the driver on every watchdog tick.
+retries the driver on every watchdog tick. ``close`` goes on retrying after the watchdog has
+ended, and returns False if the driver never confirmed.
 
 Assumption: driver calls return promptly. A driver call that blocks forever blocks the
 guard, because the guard holds its lock while it talks to the motors.
@@ -37,6 +38,9 @@ _LOG = logging.getLogger("robot.safety")
 WATCHDOG_NAME = "robot-motion-watchdog"
 # close() waits this long for the watchdog thread, which ends within one tick when healthy.
 WATCHDOG_JOIN_TIMEOUT = 2.0
+# close() repeats a stop the driver did not confirm for this long. It stays well below the
+# time a service manager gives a process to end (Docker: 10 s by default).
+CLOSE_STOP_TIMEOUT = 2.0
 
 
 @dataclass(frozen=True)
@@ -117,8 +121,12 @@ class MotionGuard:
         while not self._done.wait(self._tick):
             self.check()
 
-    def close(self) -> None:
-        """Stop the motors and the watchdog thread. Idempotent."""
+    def close(self) -> bool:
+        """Stop the motors and the watchdog thread. Idempotent.
+
+        Return False if the driver never confirmed the stop: the motors may still be running,
+        and the caller is the last one who can say so.
+        """
         with self._lock:
             if not self._done.is_set() or self._pending_stop:
                 self._done.set()
@@ -133,6 +141,23 @@ class MotionGuard:
                     "a driver call or a callback is blocking",
                     WATCHDOG_JOIN_TIMEOUT,
                 )
+        return self._insist_on_stop()
+
+    def _insist_on_stop(self) -> bool:
+        """Repeat a pending stop on every tick, as the watchdog did while it ran."""
+        give_up = time.monotonic() + CLOSE_STOP_TIMEOUT
+        while True:
+            with self._lock:
+                if not self._pending_stop or self._stop_locked():
+                    return True
+            if time.monotonic() >= give_up:
+                _LOG.critical(
+                    "the driver did not confirm the stop within %g s of the shutdown: "
+                    "the motors may still be running",
+                    CLOSE_STOP_TIMEOUT,
+                )
+                return False
+            time.sleep(self._tick)
 
     def arm(self, lease_ttl: float | None = None) -> None:
         """Accept motion commands from now on, with ``lease_ttl`` as the lease length."""
