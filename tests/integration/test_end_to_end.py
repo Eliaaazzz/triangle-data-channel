@@ -382,3 +382,30 @@ async def test_a_web_page_cannot_open_the_control_channel() -> None:
         assert cloud.server.connection_count == 0
         robot = await site.robot()  # a program without the header is served as before
         assert robot.registered
+
+
+async def test_a_client_that_never_answers_the_close_does_not_hold_up_the_shutdown() -> None:
+    """The service closes each connection with a short close timeout (``DEFAULT_CLOSE_TIMEOUT``).
+
+    A service manager gives the whole process about 10 s, the default of the library.
+    """
+    config = replace(CONFIG, auth_timeout=30.0)
+    clients: list[asyncio.StreamWriter] = []
+    try:
+        async with serve(config) as running:
+            reader, writer = await asyncio.open_connection(HOST, running.port)
+            clients.append(writer)
+            writer.write(
+                f"GET / HTTP/1.1\r\nHost: {HOST}:{running.port}\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n".encode()
+            )
+            await writer.drain()
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), WAIT)
+            # From here on the client neither reads nor answers the closing handshake.
+            started = asyncio.get_running_loop().time()
+        ended = asyncio.get_running_loop().time()
+    finally:
+        for writer in clients:
+            writer.close()
+    assert ended - started < 3.0

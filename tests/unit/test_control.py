@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import logging
+import time
 
 import pytest
 
-from common.control import ControlClient, MemoryChannel
+from common.control import (
+    ControlChannel,
+    ControlClient,
+    MemoryChannel,
+    connect_websocket,
+)
 from common.errors import ChannelClosed, CloudError, ProtocolError
 from common.protocol import (
     ConnectRobot,
@@ -20,6 +29,9 @@ from common.protocol import (
     SessionClosed,
 )
 from tests.helpers import eventually
+
+# The bound of a wait that the test expects to finish. A slow CI machine needs the margin.
+WAIT = 5.0
 
 
 async def test_messages_cross_the_pair_through_the_codec() -> None:
@@ -221,3 +233,128 @@ async def test_memory_channel_delivers_what_was_sent_before_a_remote_close() -> 
     await client.close()  # closing after the peer did is harmless
     with pytest.raises(ChannelClosed):
         await server.receive()  # the side that closed reads nothing more
+
+
+class BrokenCloseChannel(ControlChannel):
+    """A channel whose ``close`` raises ``error``, or never returns if ``error`` is None.
+
+    The channel it wraps stays open, so the reader of a client keeps waiting on it.
+    """
+
+    def __init__(self, inner: ControlChannel, error: Exception | None) -> None:
+        self._inner = inner
+        self._error = error
+        self.closing = asyncio.Event()  # set once ``close`` was called
+
+    async def send(self, message: Message) -> None:
+        await self._inner.send(message)
+
+    async def receive(self) -> Message:
+        return await self._inner.receive()
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closing.set()
+        if self._error is not None:
+            raise self._error
+        await asyncio.Event().wait()
+
+
+class BrokenCloseCloud:
+    """A started client with one request in flight, over a channel that cannot close."""
+
+    def __init__(self, error: Exception | None) -> None:
+        inner, self.server = MemoryChannel.pair()
+        self.channel = BrokenCloseChannel(inner, error)
+        self.client = ControlClient(self.channel)
+        self.client.start()
+        self.request = asyncio.create_task(self.client.request(ListRobots, timeout=2 * WAIT))
+
+    async def on_the_wire(self) -> None:
+        """Return once the request was sent, so the client holds it as pending."""
+        await asyncio.wait_for(self.server.receive(), WAIT)
+
+    async def left_undone_by_close(self) -> list[str]:
+        """What a finished ``close`` still leaves behind. Empty when it released everything."""
+        await asyncio.wait({self.request}, timeout=WAIT)
+        left = []
+        if [t for t in asyncio.all_tasks() if t.get_name() == "control-reader"]:
+            left.append("the control-reader task is alive")
+        if not self.client.is_closed:
+            left.append("the closed flag is not set")
+        if not self.request.done():
+            left.append("a pending request is not failed")
+            self.request.cancel()
+        elif not isinstance(self.request.exception(), ChannelClosed):
+            left.append(f"a pending request ended with {self.request.exception()!r}")
+        return left
+
+
+async def test_an_error_of_the_channel_close_is_logged_and_does_not_leave_close(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cloud = BrokenCloseCloud(OSError("socket close failed"))
+    await cloud.on_the_wire()
+    with caplog.at_level(logging.DEBUG, logger="mesh.control"):
+        await asyncio.wait_for(cloud.client.close(), WAIT)
+    assert "socket close failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [(OSError("socket close failed"), None), (None, asyncio.CancelledError)],
+    ids=["the channel close raises", "the close is cancelled"],
+)
+async def test_close_releases_the_reader_and_the_requests_on_every_path(
+    error: Exception | None, outcome: type[BaseException] | None
+) -> None:
+    cloud = BrokenCloseCloud(error)
+    await cloud.on_the_wire()
+    closing = asyncio.create_task(cloud.client.close())
+    if error is None:
+        await asyncio.wait_for(cloud.channel.closing.wait(), WAIT)
+        closing.cancel()  # the caller gives up while the channel is still closing
+    (result,) = await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), WAIT)
+    assert await cloud.left_undone_by_close() == []
+    if outcome is None:
+        assert result is None
+    else:
+        assert isinstance(result, outcome)  # the cancellation reaches the caller after the release
+
+
+# What closing one control connection may take at most. The library's default is 10 s.
+CLOSE_BUDGET = 3.0
+_WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+async def test_closing_a_websocket_whose_peer_stopped_reading_takes_a_bounded_time() -> None:
+    release = asyncio.Event()
+
+    async def frozen_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Answers the opening handshake, then never reads and never answers again."""
+        request = await reader.readuntil(b"\r\n\r\n")
+        key = next(
+            line.split(b":", 1)[1].strip()
+            for line in request.split(b"\r\n")
+            if line.lower().startswith(b"sec-websocket-key")
+        )
+        accept = base64.b64encode(hashlib.sha1(key + _WEBSOCKET_GUID).digest())
+        writer.write(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+        )
+        await writer.drain()
+        await release.wait()
+        writer.close()
+
+    server = await asyncio.start_server(frozen_peer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        channel = await connect_websocket(f"ws://127.0.0.1:{port}")
+        started = time.monotonic()
+        await channel.close()
+        # A shutting down robot spends this before its motors are confirmed stopped, and a
+        # service manager gives the whole process about 10 s.
+        assert time.monotonic() - started < CLOSE_BUDGET
+    finally:
+        release.set()
+        server.close()

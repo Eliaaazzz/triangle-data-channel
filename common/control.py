@@ -33,6 +33,9 @@ from common.tasks import wait_for
 DEFAULT_OPEN_TIMEOUT = 5.0
 DEFAULT_PING_INTERVAL = 5.0
 DEFAULT_PING_TIMEOUT = 5.0
+# How long closing waits for the peer's half of the closing handshake. A peer that stopped
+# reading would otherwise hold a shutting down robot for the library's default of 10 s.
+DEFAULT_CLOSE_TIMEOUT = 1.0
 
 
 class ControlChannel(ABC):
@@ -125,6 +128,7 @@ async def connect_websocket(
     open_timeout: float = DEFAULT_OPEN_TIMEOUT,
     ping_interval: float = DEFAULT_PING_INTERVAL,
     ping_timeout: float = DEFAULT_PING_TIMEOUT,
+    close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
 ) -> WebSocketChannel:
     """Open the control channel to the cloud service. Raise ``ControlConnectError`` on failure.
 
@@ -140,6 +144,7 @@ async def connect_websocket(
             open_timeout=open_timeout,
             ping_interval=ping_interval,
             ping_timeout=ping_timeout,
+            close_timeout=close_timeout,
             max_size=MAX_MESSAGE_BYTES,
         )
     except (OSError, asyncio.TimeoutError, WebSocketException) as exc:
@@ -298,13 +303,28 @@ class ControlClient:
         return reply
 
     async def close(self) -> None:
-        await self._channel.close()
+        """Close the channel, end the reader and fail the pending requests.
+
+        An error of the channel's own close is logged and does not leave this method. The
+        reader, the requests and the closed flag are released whatever the channel does, and a
+        cancellation reaches the caller after that release.
+        """
+        try:
+            await self._channel.close()
+        except Exception as exc:
+            self._logger.debug("error while closing the control channel: %r", exc)
+        finally:
+            await self._release()
+
+    async def _release(self) -> None:
         reader, self._reader = self._reader, None
-        if reader is not None and reader is not asyncio.current_task():
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
-        self._fail_pending(ChannelClosed("control channel closed"))
-        self._closed.set()
+        try:
+            if reader is not None and reader is not asyncio.current_task():
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+        finally:
+            self._fail_pending(ChannelClosed("control channel closed"))
+            self._closed.set()
 
     async def _read(self) -> None:
         try:

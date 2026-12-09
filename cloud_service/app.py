@@ -22,7 +22,7 @@ from websockets.asyncio.server import serve as websocket_serve
 from cloud_service.config import CloudConfig
 from cloud_service.server import CloudServer
 from cloud_service.supervisor import PlayerLauncher, PlayerProcessOptions, SubprocessPlayerLauncher
-from common.control import WebSocketChannel
+from common.control import DEFAULT_CLOSE_TIMEOUT, WebSocketChannel
 from common.protocol import MAX_MESSAGE_BYTES
 
 _logger = logging.getLogger("cloud")
@@ -107,6 +107,10 @@ async def serve(
         origins=[None],
         max_size=MAX_MESSAGE_BYTES,
         open_timeout=config.auth_timeout,
+        # A peer that never answers the closing handshake would hold the shutdown for the
+        # default 10 s and use up the grace a service manager gives the process. The clients
+        # wait the same 1 s.
+        close_timeout=DEFAULT_CLOSE_TIMEOUT,
         # Ping and pong detect half open connections that send no close frame.
         ping_interval=config.ping_interval,
         ping_timeout=config.ping_timeout,
