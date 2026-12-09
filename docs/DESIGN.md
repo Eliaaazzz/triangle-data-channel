@@ -368,7 +368,7 @@ Control plane errors returned to the caller:
 - Robot already in a session: `ROBOT_BUSY`. One operator at a time is a safety rule.
 - User connection that already has a session: `USER_BUSY`.
 - Second live registration of the same `robot_id` from a different process: `DUPLICATE_ROBOT_ID`. The same process reconnecting (same `instance_id`) replaces its stale connection, and the session of the stale connection is closed.
-- A robot that is refused as a duplicate retries for `duplicate_grace` (5 s). That covers a restarted robot whose old connection the Cloud Service has not timed out yet. If the id is still taken after that, the robot exits with code 3.
+- A robot that is refused as a duplicate retries for `duplicate_grace` (5 s), and its last attempt happens when that time ends. That covers a restarted robot whose old connection the Cloud Service has not timed out yet. If the id is still taken after that, the robot exits with code 3.
 - Player process fails to start, exits early, or does not report its pub/sub server within `player_start_timeout`: `PLAYER_SPAWN_FAILED`.
 - A member cannot start its node: `PEER_SETUP_FAILED`.
 - Mesh does not converge: `SESSION_SETUP_TIMEOUT`.
@@ -402,6 +402,7 @@ Invariants in the Cloud Service:
 - Each `PubSubNode` owns one ZeroMQ context. Close order: publish `state: offline`, cancel receive tasks, close sockets (the PUB socket lingers up to 100 ms so the goodbye is flushed), stop the authenticator thread, destroy the context.
 - Nodes bind ephemeral ports chosen by the OS, so sessions never collide on ports.
 - Sessions, and therefore Player processes, are capped by `max_sessions`. A Player that is still exiting counts against the cap. Connections are capped by `max_connections`.
+- Open files: a pub/sub node holds about twenty, and libzmq aborts the process when it cannot open one. macOS starts a process with a limit of 256. The Cloud Service raises its limit at start to what `max_connections` and `max_sessions` need and warns if it cannot. The benchmark, which keeps two nodes per session in one process, does the same and refuses to run when the limit stays too low (`common/limits.py`).
 
 ### 9.1 Shutdown rules
 
@@ -422,7 +423,7 @@ Shutdown of the Cloud Service: it stops accepting sessions, closes every session
 - The Player ignores SIGINT and, on Windows, Ctrl+Break. Ctrl+C in the Cloud Service terminal reaches every process of the terminal, and the Player must leave through the orderly path that the Cloud Service drives.
 - Player exit codes: 0 clean, 2 bad configuration, 3 control connection lost, 4 rejected by the Cloud Service, 70 forced exit.
 - The Player inherits the Cloud Service's stdout and stderr, so there is no log pipe to drain and no way for logging to block the Player.
-- The Player's environment is built from an allowlist (section 10).
+- Of the Cloud Service's `MESH_*` variables only the Player's own settings reach a Player (section 10).
 
 ### 9.3 Windows
 
@@ -439,13 +440,13 @@ Threats covered:
 - **A session member publishing outside its role**: the receive side topic check combined with per link attribution.
 - **Unauthenticated control clients**: every robot and user has its own token, derived as `HMAC-SHA256(secret, "role:id")`. The Cloud Service stores one secret and no token table. A robot's token cannot register another robot's id. Tokens are read from the environment, never from the command line. The secret must have at least 32 characters, and `python -m cloud_service.tokens secret` prints a new random one. The server refuses to start without a secret unless `--dev` is given.
 - **A development server that is reachable by accident**: `--dev` turns authentication off. The server accepts it only on a loopback listener and never together with a secret, so one stray flag cannot remove the authentication of a production configuration.
-- **A token sent in clear text**: a robot or a user refuses to send its token over `ws://` to another machine unless `--allow-insecure` is given. The same rule covers the URL a Player dials back to.
+- **A token sent in clear text**: a robot or a user refuses to send its token over `ws://` to another machine unless `--allow-insecure` is given. The same rule covers the URL a Player dials back to: the Cloud Service checks it before it starts a Player, and the Player checks it again at its own start.
 - **A web page that opens the control channel** (cross site WebSocket hijacking): the server refuses every WebSocket handshake that carries an `Origin` header. Browsers always send one. The three programs never do.
-- **Player impersonation**: each Player gets a random one time token through its environment, bound to its session. The token is accepted once, and only while that session is in setup. The Player removes it from its environment after reading it. The Player's environment is built from an allowlist: of all `MESH_*` variables only the Player's own three settings pass. The server secret, client tokens and `MESH_DEV` never reach it.
+- **Player impersonation**: each Player gets a random one time token through its environment, bound to its session. The token is accepted once, and only while that session is in setup. The Player removes it from its environment after reading it. Of all `MESH_*` variables of the Cloud Service only the Player's own three settings pass. The server secret, client tokens and `MESH_DEV` never reach it. Variables of other programs pass through unchanged: keeping those from a Player takes a separate account or a container.
 - **Control plane MITM**: the server accepts `--tls-cert` and `--tls-key`, clients accept `wss://` URLs and `--tls-ca`. The server refuses to bind a non loopback address without TLS unless `--allow-insecure` is given.
 - **Topic injection**: `robot_id` and `user_id` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`.
 - **Dial target injection**: advertised endpoints are validated (section 5). Loopback addresses are accepted only from members on the Cloud Service's own host.
-- **Forged log lines and terminal escape sequences**: text that came from a peer (an id, a note, an error message, a failure reason) is cut to one line of bounded length with its control characters escaped, before it reaches a log or the operator's terminal.
+- **Forged log lines and terminal escape sequences**: text that came from a peer (an id, a note, an error message, a failure reason) is written on one line with its control characters escaped, in every log and on the operator's terminal. A failure reason that the Cloud Service relays to other members is cut to 300 characters first. Everything else is bounded by the 64 KiB limit of a message.
 - **Secrets in logs**: the secret and every token are excluded from `repr`, so a logged configuration object or message cannot reveal them.
 - **Acting on another user's session**: `disconnect_robot` is honored only from the connection that owns the session.
 
@@ -515,7 +516,7 @@ Tests, in three layers:
 
 The test configuration turns three kinds of warning into failures: a coroutine that was never awaited, an exception lost in a thread, and an exception lost in a finalizer.
 
-Platforms: the suite runs on Windows and Linux, on Python 3.10 to 3.14. Running every version matters here. Two shutdown bugs appeared only on 3.10 and 3.11 (section 9.1), and one dependency gap appeared only on Windows (section 9.3).
+Platforms: the suite runs on Windows and Linux, on Python 3.10 to 3.14. Running every version matters here. Two shutdown bugs appeared only on 3.10 and 3.11 (section 9.1), and one dependency gap appeared only on Windows (section 9.3). macOS is covered by CI only. Its limit of 256 open files per process was applied to a Linux run to see what it does: libzmq aborted the benchmark's scale scenario, which led to the rule on open files in section 9.
 
 Benchmarks (`python -m benchmarks.latency`). Each scenario reports the median, the maximum, the percentiles its sample count supports (p95 from 20 samples, p99 from 100), and the messages sent, delivered and lost. "Sent" is counted where messages are produced. Both ends of every sample are read from one monotonic clock. The first messages of each scenario are sent and thrown away.
 

@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. Windows needs a third, `tornado`, which gives pyzmq its asyncio support there. `requirements.txt` handles it.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 738 tests with 95% branch coverage. The whole suite takes under a minute, and most failure cases run without a socket.
+- 758 tests with 95% branch coverage. The whole suite takes under a minute, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
@@ -16,38 +16,38 @@ python demo.py
 
 `demo.py` starts the cloud service, one robot and a scripted operator as three separate programs and relays their output with a prefix. The Player is the fourth process: the cloud service spawns it when the operator connects. The run takes about ten seconds and exits with code 0.
 
-The lines below are from one run, shortened. They follow the Demonstration section of the assignment.
+The lines below are from one run, in the order of the assignment's Demonstration section. Timestamps and log levels are cut and most lines are left out. Nothing else is changed.
 
 ```text
- cloud | [cloud] robot jetbot-01 registered (127.0.0.1:51072)
- cloud | [cloud.sessions] session e601ad92c732b145: setup started, robot=jetbot-01 user=operator
- cloud | [cloud.supervisor] session e601ad92c732b145: started player pid 56388 for robot jetbot-01
-player | [player:e601ad92c732b145] session e601ad92c732b145: pub/sub server listening on tcp://127.0.0.1:51158
-  user | [user:operator] session e601ad92c732b145: pub/sub server listening on tcp://127.0.0.1:51191
- robot | [robot:jetbot-01] session e601ad92c732b145: pub/sub server listening on tcp://127.0.0.1:51192
-player | [player:e601ad92c732b145] mesh ready: links to and from robot, user verified
- cloud | [cloud.sessions] session e601ad92c732b145: active after 0.388 s
+ cloud | [cloud] robot jetbot-01 registered (127.0.0.1:51484)
+ cloud | [cloud.sessions] session a55d51ff2ae0bcba: setup started, robot=jetbot-01 user=operator
+ cloud | [cloud.supervisor] session a55d51ff2ae0bcba: started player pid 51044 for robot jetbot-01
+player | [player:a55d51ff2ae0bcba] session a55d51ff2ae0bcba: pub/sub server listening on tcp://127.0.0.1:51512
+ robot | [robot:jetbot-01] session a55d51ff2ae0bcba: pub/sub server listening on tcp://127.0.0.1:51545
+  user | [user:operator] session a55d51ff2ae0bcba: pub/sub server listening on tcp://127.0.0.1:51549
+player | [player:a55d51ff2ae0bcba] mesh ready: links to and from robot, user verified
+ cloud | [cloud.sessions] session a55d51ff2ae0bcba: active after 0.401 s
 
 # Robot publishes sensor data every second. Player and User both receive it.
-player | RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
-  user | RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
+player | [player:a55d51ff2ae0bcba] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
+  user | [user:operator] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
 
 # Player processes each sample and republishes it. User receives the result.
-  user | RECV robot/jetbot-01/processed from=player seq=1 {"state": 25.5, "status": "normal"}
+  user | [user:operator] RECV robot/jetbot-01/processed from=player seq=1 {"state": 25.5, "status": "normal"}
 
 # User publishes data. Player receives it.
-player | RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", ...}
+player | [player:a55d51ff2ae0bcba] RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", "hears": ["player", "robot"]}
 
 # User publishes commands. Robot receives them and calls the JetBot style API.
- robot | RECV robot/jetbot-01/command from=user seq=1 {"command": "forward", "epoch": 0}
+ robot | [robot:jetbot-01] RECV robot/jetbot-01/command from=user seq=1 {"command": "forward", "epoch": 0}
  robot | [jetbot] forward(speed=0.50) -> motors left=+0.50 right=+0.50
- robot | RECV robot/jetbot-01/command from=user seq=6 {"command": "stop"}
+ robot | [robot:jetbot-01] RECV robot/jetbot-01/command from=user seq=6 {"command": "stop"}
  robot | [jetbot] stop() -> motors left=+0.00 right=+0.00
   user | Stopped (confirmed idle).
 
 # The session ends and the Player process leaves.
- cloud | [cloud.sessions] session e601ad92c732b145: closed (user_requested)
- cloud | [cloud.supervisor] session e601ad92c732b145: player pid 56388 exited with code 0
+ cloud | [cloud.sessions] session a55d51ff2ae0bcba: closed (user_requested)
+ cloud | [cloud.supervisor] session a55d51ff2ae0bcba: player pid 51044 exited with code 0
 ```
 
 - `python demo.py --all` also prints the periodic status heartbeats of all three entities.
@@ -69,19 +69,21 @@ python -m user list
 python -m user connect jetbot-01
 ```
 
+The Player has no terminal of its own. The Cloud Service spawns it, so its lines appear in terminal 1 under the logger name `player:<session id>`. Every entity also prints the status heartbeat that each peer sends once a second. `--quiet` on the robot and on `connect` hides them, and `MESH_QUIET_HEARTBEATS=1` in the environment does the same for any of the three programs.
+
 Operator commands inside `connect`:
 
 - `forward`, `backward`, `left`, `right`, each with an optional speed in (0, 1].
-- `stop` stops the robot and waits until the robot reports that it is idle. If no confirmation arrives within 3 s, it prints `STOP NOT CONFIRMED` and the time the motion lease can still run.
+- `stop` stops the robot and waits until the robot reports that it is idle. If no confirmation arrives within 3 s, it prints `STOP NOT CONFIRMED` and the time the motion lease can still run. Extra words are ignored, so `stop now` stops.
 - `say <text>` publishes a note on the status topic. The Player and the Robot print it.
 - `status` shows the robot state, the operator's current intent and the six directed links.
-- `sleep <seconds>`, `help`, `quit`.
+- `sleep <seconds>`, `help`, `quit` or `exit`.
 
 Failure cases to try while a session is running:
 
 - Close the operator terminal while the robot drives. The robot logs a safety stop at once.
 - Kill the cloud service. The Player exits by itself, the robot stops and keeps reconnecting, and the operator CLI exits with code 3.
-- Start a second robot with the same id. It is refused with `DUPLICATE_ROBOT_ID`.
+- Start a second robot with the same id. It is refused with `DUPLICATE_ROBOT_ID`, keeps trying for 5 s in case the first registration is a stale one, and then exits with code 3.
 - `python -m user connect no-such-robot` prints `ROBOT_NOT_FOUND` and exits with code 1.
 - Connect a second operator to the same robot. It is refused with `ROBOT_BUSY`.
 
@@ -177,7 +179,7 @@ Each entry states the decision, the reason, and what it costs.
 
 **One SUB socket per peer.** The socket a frame arrives on identifies its sender, and CURVE makes that identification unforgeable. The Robot accepts `command` only from the link to the User's key. A compromised Player cannot inject motion commands.
 
-**The Player is a subprocess that dials back.** A crash or a stuck loop in one Player cannot touch another session or the control plane, and the OS reclaims everything when it exits. The Player speaks the same control protocol as the Robot and the User, so there is one handshake implementation for all three, and "start a subprocess" can become "start a container" behind the same `PlayerLauncher` interface. The cost is one interpreter start per connect: a session takes about 0.4 s to set up, and about 0.28 s of that is the Player's start. The benchmark reports both. A warm pool behind the same interface removes it.
+**The Player is a subprocess that dials back.** A crash or a stuck loop in one Player cannot touch another session or the control plane, and the OS reclaims everything when it exits. The Player speaks the same control protocol as the Robot and the User, so there is one handshake implementation for all three, and "start a subprocess" can become "start a container" behind the same `PlayerLauncher` interface. The cost is one interpreter start per connect: a session takes about 0.4 s to set up, and about 0.26 s of that is the Player's interpreter start with its imports. Both numbers are under [Benchmarks](#benchmarks). A warm pool behind the same interface removes it.
 
 **The Player is spawned on the user's request.** The assignment's overview spawns the cloud component when the robot turns on, and its functional requirements spawn it when a user connects. I followed the functional requirements: one session, one Player, one lifetime. No process idles for a robot nobody operates.
 
@@ -227,7 +229,7 @@ Resource rules:
 - Every component that holds resources has an idempotent `close()`. Background loops belong to a `TaskSet` that cancels and awaits them. A cleanup that has begun runs to its end even when its caller is cancelled, so a Ctrl+C in the middle of a session setup still releases every socket, thread and Player process.
 - Every setup step has a timeout. A robot is reserved before the first `await` of setup, so two simultaneous connects cannot both win, and teardown releases the reservation before it notifies anyone.
 - Each pub/sub node owns its ZeroMQ context and binds an ephemeral port, so sessions never collide on ports and a closed session returns its sockets and threads. A test opens and closes sessions in a loop and compares thread counts.
-- Sessions, and so Player processes, are capped by `--max-sessions`. Connections are capped by `--max-connections`. Queues are capped at 100 messages per link and messages at 64 KiB.
+- Sessions, and so Player processes, are capped by `--max-sessions`. Connections are capped by `--max-connections`. Queues are capped at 100 messages per link and messages at 64 KiB. At start the Cloud Service raises its limit on open files to what the two caps need, and warns if the operating system refuses. macOS gives a process 256.
 - The Player's lifeline is its stdin, a pipe that carries no data. Closing it is the graceful stop signal, and it works the same on Windows and Linux. `terminate` and `kill` follow after timeouts.
 
 ## Security
@@ -236,9 +238,9 @@ Resource rules:
 - **Control plane authentication**: each robot and user has its own token. The server refuses to start without a secret of at least 32 characters unless `--dev` is given. `--dev` is accepted only on a loopback address and never together with a secret.
 - **Control plane transport**: TLS with `--tls-cert` and `--tls-key`. The server refuses to listen on a non loopback address without TLS unless `--allow-insecure` is given. Under the same rule a robot or a user refuses to send its token over `ws://` to another machine.
 - **Browsers**: the server refuses every WebSocket handshake that carries an `Origin` header, so a web page in an operator's browser cannot open the control channel.
-- **Player authentication**: a random one time token per session, passed through the Player's environment and removed from it once read. The Player's environment is built from an allowlist, so the server secret never reaches it.
+- **Player authentication**: a random one time token per session, passed through the Player's environment and removed from it once read. Of the Cloud Service's own `MESH_*` variables only the three Player settings are passed on, so the server secret never reaches a Player.
 - **Authorization**: the topic matrix is checked on receive, together with the unforgeable sender of each link. A user can only end its own session. Messages are checked against the sender's role.
-- **Input validation**: ids must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, which keeps them safe inside topic names. Advertised endpoints must be `tcp://<host>:<port>` with a concrete host, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback endpoint is accepted only from a member on the Cloud Service's own host. Text from a peer is cut to one line with its control characters escaped before it is logged or printed.
+- **Input validation**: ids must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, which keeps them safe inside topic names. Advertised endpoints must be `tcp://<host>:<port>` with a concrete host, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback endpoint is accepted only from a member on the Cloud Service's own host. Text from a peer is printed on one line with its control characters escaped, in every log and on the operator's terminal.
 - **Secrets**: the secret and the tokens are read from the environment only, never from the command line, never logged, and excluded from every `repr`.
 
 Running with authentication and TLS:
@@ -263,7 +265,9 @@ python -m user --user-id alice --cloud-url wss://cloud.example:8765 \
     --bind-host 0.0.0.0 --advertise-host laptop.example connect jetbot-01
 ```
 
-`--tls-ca ca.pem` makes a client trust a private certificate authority.
+With a private certificate authority, pass `--tls-ca ca.pem` to all three programs. The robot and the user verify the Cloud Service with it, and the Cloud Service hands it to its Players, which dial back over the same `wss://` URL.
+
+The commands are written for a POSIX shell. In PowerShell, `export NAME="value"` is `$env:NAME = "value"`, and each command goes on one line.
 
 Stated limits: the three members of a session can read all of that session's traffic, the Cloud Service is the trust anchor, and any authenticated user may connect to any idle robot. Denial of service, token expiry and per robot authorization are out of scope.
 
@@ -300,13 +304,14 @@ Data plane, three nodes in one process, 2000 messages at 200 Hz per scenario:
 
 Whole system, with real Player processes:
 
-- **Session setup, `connect_robot` to `session_active`, one at a time**: p50 401, max 429 over 10 sessions. About 280 ms of it is the Player's interpreter start with its imports.
+- **Session setup, `connect_robot` to `session_active`, one at a time**: p50 401, max 429 over 10 sessions.
 - **Setup when several users connect at the same moment**: 4 sessions are all active after 0.53 s, 8 sessions after 0.82 s.
 - **Sensor to processed through a Player in its own process, 20 Hz per robot**: p50 0.91 and p99 1.69 with 1 session, p50 0.95 and p99 1.80 with 4 sessions, p50 1.42 and p99 3.07 with 8 sessions. No loss in any run.
 
 Measured by hand on the three running programs, outside the benchmark program:
 
-- **Stop after the operator's process is killed**: the robot's motors stop about 5 ms later (three runs: 5, 5 and 4 ms).
+- **Stop after the operator's process is killed**: the robot logs its safety stop about 5 ms after the kill call (three runs: 5, 5 and 4 ms).
+- **Interpreter start**: 29 ms for a bare interpreter and 257 ms with the Player's imports, the median of 15 starts of `python -c "import cloud_service.player.__main__"`. This is most of the session setup time.
 - **Memory per process** (working set): Cloud Service 29 MB, Player 36 MB, Robot 37 MB, User 37 MB.
 
 How to read the numbers:
@@ -317,6 +322,8 @@ How to read the numbers:
 - Everything runs on loopback. A real network adds its own latency on top of these numbers.
 
 `--help` lists the knobs. `--json results.json` writes the raw results.
+
+The last scenario keeps two pub/sub nodes per session in the benchmark process: 368 open files with 8 sessions on Linux. The program raises its own limit on open files first, and it exits with a message when the operating system refuses. Without that step libzmq aborts the process on macOS, where a process starts with a limit of 256.
 
 ## Testing
 
@@ -336,15 +343,15 @@ Three layers:
 
 Warnings that hide bugs are errors in this test suite: a coroutine that was never awaited, or an exception lost in a thread or a finalizer, fails the test that caused it.
 
-CI runs `ruff` and the full suite on Linux and Windows: [.github/workflows/ci.yml](.github/workflows/ci.yml).
+CI runs `ruff` and the full suite on Linux, Windows and macOS: [.github/workflows/ci.yml](.github/workflows/ci.yml). I developed on Windows and Linux. macOS is covered by CI only.
 
 ## Configuration
 
-Every flag has an environment variable with the prefix `MESH_`. A flag wins over the environment, the environment wins over the default. `--help` on each program lists everything.
+Settings come from flags and from environment variables with the prefix `MESH_`: `--cloud-url` is `MESH_CLOUD_URL`. A flag wins over the environment, the environment wins over the default. `--help` on each program lists its flags with their variables and defaults, and then the settings that exist only as variables. Two names differ from the rule: `--quiet` is `MESH_QUIET_HEARTBEATS`, and `--script` and `--json` describe one run and have no variable.
 
-- `python -m cloud_service`: `--host`, `--port` (8765), `--dev`, `--allow-insecure`, `--tls-cert`, `--tls-key`, `--max-sessions` (16), `--max-connections` (256), the timing flags (`--heartbeat-interval`, `--heartbeat-timeout`, `--session-setup-timeout`, `--player-start-timeout`, `--command-ttl`, `--peer-timeout` and others), and the Player placement flags (`--player-bind-host`, `--player-advertise-host`, `--player-cloud-url`).
-- `python -m robot`: `--robot-id` (required), `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, `--sensor-interval`, `--sensor-value`, `--sensor-noise`, `--default-speed`, `--max-command-ttl`, `--quiet`.
-- `python -m user`: `--user-id`, `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, then `list [--json]` or `connect <robot_id> [--script "..."] [--quiet]`.
+- `python -m cloud_service`: `--host`, `--port` (8765), `--log-level`, `--dev`, `--allow-insecure`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--max-sessions` (16), `--max-connections` (256), the timing flags (`--heartbeat-interval`, `--heartbeat-timeout`, `--offline-retention`, `--auth-timeout`, `--session-setup-timeout`, `--player-start-timeout`, `--player-stop-timeout`, `--status-interval`, `--handshake-interval`, `--peer-timeout`, `--command-ttl`), and the Player placement flags (`--player-bind-host`, `--player-advertise-host`, `--player-cloud-url`). Variables only, passed on to every Player: `MESH_PLAYER_WARNING_THRESHOLD` (30), `MESH_PLAYER_CRITICAL_THRESHOLD` (40) and `MESH_QUIET_HEARTBEATS`.
+- `python -m robot`: `--robot-id` (required), `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, `--log-level`, `--sensor-interval`, `--sensor-value`, `--sensor-noise`, `--default-speed`, `--max-command-ttl`, `--duplicate-grace`, `--quiet`.
+- `python -m user`: `--user-id`, `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, `--log-level`, then `list [--json]` or `connect <robot_id> [--script "..."] [--quiet]`. Variables only: `MESH_REQUEST_TIMEOUT`, `MESH_CONNECT_TIMEOUT`, `MESH_ARM_WAIT_TIMEOUT`, `MESH_STOP_RETRY_INTERVAL` and `MESH_STOP_CONFIRM_TIMEOUT`.
 - Secrets come from the environment only: `MESH_AUTH_SECRET` for the server, `MESH_TOKEN` for a robot or a user. `python -m cloud_service.tokens secret` prints a new secret, and `python -m cloud_service.tokens robot <id>` or `user <id>` prints a token.
 
 Exit codes: 0 success, 1 the cloud service refused the request, 2 bad configuration, 3 connection lost or registration rejected, 4 the operator left before the robot confirmed a stop, 130 interrupted.
@@ -356,12 +363,12 @@ The assignment leaves these open. Each one is also stated in the code where it a
 - "Pings the cloud server" means the `register` request and its answer. Heartbeats follow.
 - The Player is spawned when a user requests a connection and lives as long as the session.
 - "User publishes data, player receives data" uses the `status` topic, the only topic on which the matrix lets the Player hear the User. The CLI command `say` publishes a note there.
-- `state` in the sensor payload is one scalar reading. The Player classifies it against two thresholds into `normal`, `warning` or `critical`.
+- `state` in the sensor payload is one scalar reading. The Player classifies it against two thresholds: below 30 is `normal`, from 30 on `warning`, from 40 on `critical`. Both are settings of the Cloud Service.
 - A motion command carries an `epoch` next to `command`. `{"command": "stop"}` travels exactly as the assignment shows it.
 - "Print all data it receives" means one log line per received message. The Player's lines appear on the output of the Cloud Service that spawned it.
 - One operator per robot at a time.
 - All three hosts can reach each other's advertised addresses: one machine, a LAN or a VPN. Hosts are names or IPv4 addresses.
-- "The 5 points mentioned above" in the evaluation table is read as the five functional requirements and the five bonus topics. This README answers both lists.
+- The evaluation table of the assignment asks for a README "with all the 5 points mentioned above". I read that as the five functional requirements and the five bonus topics. Both lists are answered under [Requirement traceability](#requirement-traceability).
 
 ## Limits and next steps
 
