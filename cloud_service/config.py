@@ -186,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     defaults = CloudConfig(dev=True)
     parser = argparse.ArgumentParser(
         prog="python -m cloud_service",
-        description="Control plane: robot registry, session setup and Player supervision. "
+        description="Control plane: robot registry, session setup and Player supervision.\n"
         f"Every flag also reads the environment variable {ENV_PREFIX}<FLAG_NAME>.",
         epilog=environment_help(ENVIRONMENT_ONLY),
         formatter_class=argparse.RawDescriptionHelpFormatter,

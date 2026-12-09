@@ -17,7 +17,7 @@ from cloud_service.config import CloudConfig, build_parser
 from cloud_service.player import PLAYER_SETTINGS_ENV
 from cloud_service.player.__main__ import EXIT_FORCED, watch_lifeline
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV, derive_token
-from common.config import is_loopback
+from common.config import environment_help, is_loopback
 from common.errors import ConfigError
 from common.topics import Role
 
@@ -81,6 +81,36 @@ def test_the_open_files_a_server_needs_grow_with_its_capacity() -> None:
     assert CloudConfig(dev=True).open_files_needed > 256
 
 
+def test_the_help_fits_a_terminal_of_80_columns() -> None:
+    # The parser prints the description and the settings as written, so they wrap themselves.
+    for line in build_parser().format_help().splitlines():
+        if not line.startswith(("usage:", " ")) or line.startswith("  MESH_"):
+            assert len(line) <= 79, line
+    settings = {"MESH_A": "word " * 40, "MESH_LONGER_NAME": "short"}
+    lines = environment_help(settings).splitlines()
+    assert all(len(line) <= 79 for line in lines)
+    assert lines[1].startswith("  MESH_A            word")
+    assert lines[2].startswith(" " * 20 + "word")  # a wrapped line continues under the text
+    assert lines[-1] == "  MESH_LONGER_NAME  short"
+    assert environment_help({}) == ""
+
+
+def test_main_raises_the_limit_on_open_files_before_it_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+
+    async def serve(config: CloudConfig) -> None:
+        order.append("serve")
+
+    monkeypatch.setattr(cloud_main, "setup_logging", lambda level: None)
+    monkeypatch.setattr(cloud_main, "interrupt_on_break", lambda: None)
+    monkeypatch.setattr(cloud_main, "ensure_open_files", lambda config: order.append("limit"))
+    monkeypatch.setattr(cloud_main, "_run", serve)
+    assert cloud_main.main(["--dev"]) == 0
+    assert order == ["limit", "serve"]
+
+
 def test_a_limit_on_open_files_below_the_capacity_is_reported_at_start(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -93,14 +123,14 @@ def test_a_limit_on_open_files_below_the_capacity_is_reported_at_start(
 
     monkeypatch.setattr(cloud_main, "open_file_shortfall", short_by_a_lot)
     with caplog.at_level(logging.WARNING, logger="cloud"):
-        cloud_main.check_open_files(config)
+        cloud_main.ensure_open_files(config)
     assert asked == [config.open_files_needed]
     assert "may open 100 files" in caplog.text
 
     caplog.clear()
     monkeypatch.setattr(cloud_main, "open_file_shortfall", lambda needed: None)
     with caplog.at_level(logging.WARNING, logger="cloud"):
-        cloud_main.check_open_files(config)
+        cloud_main.ensure_open_files(config)
     assert not caplog.records
 
 

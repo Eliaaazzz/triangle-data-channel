@@ -38,8 +38,11 @@ async def _run(config: CloudConfig) -> None:
         await stop.wait()
 
 
-def check_open_files(config: CloudConfig) -> None:
-    """Raise the limit on open files to what the configured capacity needs."""
+def ensure_open_files(config: CloudConfig) -> None:
+    """Raise the limit on open files to what the configured capacity needs.
+
+    A limit that stays too low is a warning: the service still works below its capacity.
+    """
     limit = open_file_shortfall(config.open_files_needed)
     if limit is not None:
         _logger.warning(
@@ -61,7 +64,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG
     setup_logging(config.log_level)
     interrupt_on_break()
-    check_open_files(config)
+    ensure_open_files(config)
     try:
         # On Ctrl+C asyncio cancels _run, which leaves the ``async with`` block: sessions
         # end, Players stop and sockets close before the process exits.

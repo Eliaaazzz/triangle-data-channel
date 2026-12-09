@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from common.limits import raise_open_file_limit
+from common.limits import open_file_shortfall
 from common.pubsub.memory import MemoryNetwork
 
 _TESTS_ROOT = Path(__file__).parent
@@ -21,7 +21,15 @@ OPEN_FILES = 1024
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    raise_open_file_limit(OPEN_FILES)
+    open_file_shortfall(OPEN_FILES)
+
+
+def pytest_report_header() -> str | None:
+    """Name a limit that stays too low, so a failure for lack of files explains itself."""
+    limit = open_file_shortfall(OPEN_FILES)
+    if limit is None:
+        return None
+    return f"open files: the limit is {limit}, and the integration tests may need {OPEN_FILES}"
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

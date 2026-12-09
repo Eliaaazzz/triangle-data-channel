@@ -9,13 +9,16 @@ first socket.
 
 from __future__ import annotations
 
-from types import ModuleType
+import sys
 
-resource: ModuleType | None
-try:
+if sys.platform == "win32":
+    resource = None  # Windows has no such limit
+else:
     import resource
-except ImportError:  # Windows has no such limit
-    resource = None
+
+# The most the kernel of macOS accepts as a soft limit, whatever the hard limit says
+# (OPEN_MAX in its headers).
+MACOS_OPEN_MAX = 10240
 
 
 def raise_open_file_limit(needed: int) -> int | None:
@@ -24,6 +27,10 @@ def raise_open_file_limit(needed: int) -> int | None:
     Return the soft limit now in force, or None where there is none. The hard limit stays as
     it is, so the call needs no privilege. A limit that cannot be raised far enough is the
     caller's to report: compare the result with ``needed``.
+
+    macOS reports an unlimited hard limit and refuses any value above ``MACOS_OPEN_MAX``.
+    A refused request is therefore repeated once with that value, so a large need still
+    gets the most the platform gives.
     """
     if resource is None:
         return None
@@ -32,13 +39,15 @@ def raise_open_file_limit(needed: int) -> int | None:
     if soft == unlimited:
         return None
     target = needed if hard == unlimited else min(needed, hard)
-    if target <= soft:
-        return int(soft)
-    try:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-    except (ValueError, OSError):  # the kernel caps the limit below the hard limit
-        return int(soft)
-    return int(target)
+    for limit in dict.fromkeys((target, min(target, MACOS_OPEN_MAX))):
+        if limit <= soft:
+            break
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+        except (ValueError, OSError, OverflowError):
+            continue  # refused: the kernel caps the limit below the hard limit
+        return int(limit)
+    return int(soft)
 
 
 def open_file_shortfall(needed: int) -> int | None:

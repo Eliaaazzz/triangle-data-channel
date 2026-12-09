@@ -11,6 +11,7 @@ import argparse
 import ipaddress
 import math
 import os
+import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -24,6 +25,8 @@ DEFAULT_CLOUD_PORT = 8765
 DEFAULT_CLOUD_URL = f"ws://{DEFAULT_CLOUD_HOST}:{DEFAULT_CLOUD_PORT}"
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_LOG_LEVEL = "INFO"
+# The widest line of a help text: one column short of the classic terminal.
+HELP_WIDTH = 79
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -68,10 +71,21 @@ def env_bool(name: str, default: bool) -> bool:
 
 
 def environment_help(settings: Mapping[str, str]) -> str:
-    """Text for the end of a ``--help``: the settings that have no flag, by variable name."""
-    width = max(len(name) for name in settings)
+    """Text for the end of a ``--help``: the settings that have no flag, by variable name.
+
+    The parsers print this text as written, so it wraps its own lines.
+    """
+    if not settings:
+        return ""
+    width = max(map(len, settings))
     lines = ["settings without a flag (environment only):"]
-    lines += [f"  {name:<{width}}  {text}" for name, text in settings.items()]
+    for name, text in settings.items():
+        lines += textwrap.wrap(
+            text,
+            width=HELP_WIDTH,
+            initial_indent=f"  {name:<{width}}  ",
+            subsequent_indent=" " * (width + 4),
+        )
     return "\n".join(lines)
 
 
