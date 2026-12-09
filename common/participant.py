@@ -155,6 +155,8 @@ class MeshParticipant:
             await self._end_session(SETUP_FAILED, "control channel closed")
             raise
         except Exception as exc:
+            if self._ended_meanwhile(session, exc):
+                return
             self._logger.exception("session %s: could not start", offer.session_id)
             reason = f"{type(exc).__name__}: {exc}"
             await self._end_session(SETUP_FAILED, reason)
@@ -176,6 +178,8 @@ class MeshParticipant:
         except ChannelClosed:
             raise
         except Exception as exc:
+            if self._ended_meanwhile(session, exc):
+                return
             self._logger.exception("session %s: could not dial peers", message.session_id)
             reason = f"{type(exc).__name__}: {exc}"
             await self._end_session(SETUP_FAILED, reason)
@@ -207,6 +211,23 @@ class MeshParticipant:
             self._logger.debug("ignoring a message for session %s", session_id)
             return None
         return session
+
+    def _ended_meanwhile(self, session: MeshSession, error: Exception) -> bool:
+        """True if ``session`` is no longer the current one, so its failure needs no report.
+
+        A close that ran while a setup step was awaiting released the node, and the step
+        fails because of it. Whoever closed ended the session on purpose and expects nothing
+        more on the control channel.
+        """
+        if self._session is session:
+            return False
+        self._logger.debug(
+            "session %s: a setup step failed after the session ended: %s: %s",
+            session.session_id,
+            type(error).__name__,
+            error,
+        )
+        return True
 
     def _new_session(self, offer: SessionOffer, peers: dict[Role, PeerDescriptor]) -> MeshSession:
         """Build the mesh session an offer describes. ValueError if its values cannot work."""

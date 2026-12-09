@@ -7,7 +7,7 @@ import logging
 import random
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import Mock
@@ -43,6 +43,8 @@ TTL = 0.6
 # Longer than any jump of the shared fake clock, so only the lease expires in lease tests.
 HEARTBEAT_TIMEOUT = 5.0
 WAIT = 2.0
+# The bound of a close that the test expects to finish. A slow CI machine needs the margin.
+CLOSE_WAIT = 5.0
 GRACE = 0.3
 TOKEN = "mesh-test-token"
 
@@ -118,6 +120,9 @@ class Rig:
         self.now = 0.0
         self.wheels_at_connect: list[tuple[float, float]] = []
         self.connect_error: Exception | None = None  # raised once by the next connect
+        # Wraps every channel the agent gets. Set it before the first await of the test.
+        self.wrap_channel: Callable[[ControlChannel], ControlChannel] | None = None
+        self.close_wait = CLOSE_WAIT  # how long close() lets the agent take before it fails
         self._close_gate = close_gate
         config = RobotConfig(
             ROBOT_ID,
@@ -146,10 +151,12 @@ class Rig:
             raise error
         channel = await self.harness.connect()
         if self._stall is not None:
-            return BlockedSendChannel(channel, self._stall, self.stalled)
-        if self._close_gate is None:
-            return channel
-        return GatedCloseChannel(channel, self._close_gate)
+            channel = BlockedSendChannel(channel, self._stall, self.stalled)
+        elif self._close_gate is not None:
+            channel = GatedCloseChannel(channel, self._close_gate)
+        if self.wrap_channel is not None:
+            channel = self.wrap_channel(channel)
+        return channel
 
     async def request(self) -> Register:
         self.cloud = await self.harness.accept()
@@ -170,11 +177,25 @@ class Rig:
         return session
 
     async def close(self) -> None:
+        """Close the agent within ``close_wait`` seconds. A close that hangs fails the test."""
         try:
-            await self.agent.close()
+            try:
+                await asyncio.wait_for(self.agent.close(), self.close_wait)
+            except asyncio.TimeoutError:
+                await self._abandon_run()
+                raise AssertionError(
+                    f"RobotAgent.close() did not return within {self.close_wait:g} s"
+                ) from None
             await asyncio.gather(self.run, return_exceptions=True)
         finally:
             await self.harness.close()
+
+    async def _abandon_run(self) -> None:
+        """Cancel the task that runs the agent, so the failed test leaves nothing running."""
+        self.run.cancel()
+        await asyncio.wait({self.run}, timeout=self.close_wait)
+        if self.run.done():
+            await asyncio.gather(self.run, return_exceptions=True)  # retrieves its outcome
 
 
 @asynccontextmanager
@@ -369,7 +390,7 @@ async def test_close_does_not_wait_for_an_answer_the_cloud_service_never_reads()
         )
         await asyncio.wait_for(rig.stalled.wait(), WAIT)
         assert rig.harness.network.node_count == 1
-        await asyncio.wait_for(rig.agent.close(), WAIT)
+        await asyncio.wait_for(rig.agent.close(), CLOSE_WAIT)
         assert rig.run.done()
         assert rig.harness.network.node_count == 0
 

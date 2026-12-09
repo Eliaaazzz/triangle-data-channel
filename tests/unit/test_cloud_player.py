@@ -30,6 +30,7 @@ from cloud_service.player.runtime import (
 )
 from common.auth import PLAYER_TOKEN_ENV
 from common.config import ClientNetworkConfig
+from common.control import ControlChannel, MemoryChannel
 from common.errors import CloseReason, ConfigError, ControlConnectError, ErrorCode
 from common.participant import MeshParticipant
 from common.protocol import Error, PlayerHello
@@ -250,7 +251,7 @@ async def test_an_unreachable_cloud_is_reported_as_an_exit_code() -> None:
         await harness.close()
 
 
-async def test_a_stop_during_a_slow_connect_ends_the_run_without_a_hello() -> None:
+async def test_a_stop_during_a_slow_connect_abandons_the_attempt_and_ends_the_run() -> None:
     harness = MemberHarness(Role.PLAYER)
     connecting = asyncio.Event()
     abandoned = asyncio.Event()
@@ -294,6 +295,72 @@ async def test_a_stop_that_arrives_with_the_connection_sends_no_hello() -> None:
         await asyncio.wait_for(cloud.closed.wait(), WAIT)  # the Player let go of it
         assert cloud.pending() == []  # and never said hello
     finally:
+        await harness.close()
+
+
+async def test_a_cancellation_in_the_turn_the_connection_opens_still_closes_it() -> None:
+    harness = MemberHarness(Role.PLAYER)
+    connecting = asyncio.Event()
+    open_it = asyncio.Event()
+    opened: list[MemoryChannel] = []
+
+    async def connect() -> ControlChannel:
+        connecting.set()
+        await open_it.wait()
+        channel = await harness.connect()
+        assert isinstance(channel, MemoryChannel)
+        opened.append(channel)
+        return channel
+
+    runtime = PlayerRuntime(
+        PlayerConfig(session_id=SESSION_ID, token=TOKEN),
+        transport=harness.transport,
+        connect=connect,
+    )
+    run = asyncio.create_task(runtime.run())
+    try:
+        await asyncio.wait_for(connecting.wait(), WAIT)
+        open_it.set()  # the connection opens in the next turn
+        run.cancel()  # and the cancellation arrives in that same turn
+        await asyncio.wait_for(asyncio.gather(run, return_exceptions=True), WAIT)
+        assert run.cancelled()
+        assert len(opened) == 1
+        assert opened[0].closed  # nobody was handed the channel, so the runtime closed it
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await asyncio.gather(*(channel.close() for channel in opened))
+        await harness.close()
+
+
+async def test_a_cancellation_during_a_slow_connect_abandons_the_attempt() -> None:
+    harness = MemberHarness(Role.PLAYER)
+    connecting = asyncio.Event()
+    abandoned = asyncio.Event()
+
+    async def never_connects() -> ControlChannel:
+        connecting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            abandoned.set()
+        raise ControlConnectError("unreachable")
+
+    runtime = PlayerRuntime(
+        PlayerConfig(session_id=SESSION_ID, token=TOKEN),
+        transport=harness.transport,
+        connect=never_connects,
+    )
+    run = asyncio.create_task(runtime.run())
+    try:
+        await asyncio.wait_for(connecting.wait(), WAIT)
+        run.cancel()
+        await asyncio.wait_for(asyncio.gather(run, return_exceptions=True), WAIT)
+        assert run.cancelled()
+        assert abandoned.is_set()  # the connection attempt was cancelled with the run
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
         await harness.close()
 
 

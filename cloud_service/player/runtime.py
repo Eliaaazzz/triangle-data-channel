@@ -46,6 +46,12 @@ EXIT_CONTROL_LOST = 3
 EXIT_REJECTED = 4
 
 
+async def _close_if_opened(connecting: asyncio.Future[ControlChannel]) -> None:
+    """Close the channel that ``connecting`` opened. Nothing to do if it opened none."""
+    if connecting.done() and not connecting.cancelled() and connecting.exception() is None:
+        await connecting.result().close()
+
+
 @dataclass(frozen=True)
 class PlayerConfig:
     session_id: str
@@ -136,19 +142,25 @@ class PlayerRuntime:
             await channel.close()
 
     async def _connect_or_stop(self) -> ControlChannel | None:
-        """Open the control connection. Return None if a stop request comes first."""
+        """Open the control connection. Return None if a stop request comes first.
+
+        A channel that opened and is not handed to the caller is closed on every path, a
+        cancellation of the caller included.
+        """
         connecting = asyncio.ensure_future(self._connect())
         stopping = asyncio.ensure_future(self._stop.wait())
+        handed_over = False
         try:
             await asyncio.wait({connecting, stopping}, return_when=asyncio.FIRST_COMPLETED)
             if not stopping.done():
+                handed_over = True
                 return connecting.result()
         finally:
             stopping.cancel()
             connecting.cancel()  # does nothing once the connection is open
             await asyncio.gather(connecting, stopping, return_exceptions=True)
-        if connecting.done() and not connecting.cancelled() and connecting.exception() is None:
-            await connecting.result().close()  # it opened at the same moment: let go of it
+            if not handed_over:
+                await _close_if_opened(connecting)  # it opened at the same moment: let go of it
         return None
 
     async def _serve(self, channel: ControlChannel, participant: MeshParticipant) -> int:

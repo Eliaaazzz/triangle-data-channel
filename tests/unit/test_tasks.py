@@ -254,3 +254,60 @@ async def test_every_caller_sees_the_error_of_a_failed_teardown() -> None:
     for _ in range(2):
         with pytest.raises(OSError, match="device is gone"):
             await teardown()
+
+
+async def test_a_teardown_cancelled_before_its_first_step_runs_on_the_next_call() -> None:
+    """``asyncio.run`` cancels every task left at its end, a fresh cleanup task among them."""
+    runs: list[str] = []
+
+    async def cleanup() -> None:
+        runs.append("ran")
+
+    teardown = Teardown(cleanup, name="cleanup")
+    first = asyncio.create_task(teardown())
+    await asyncio.sleep(0)  # the caller has created the cleanup task, which has not run yet
+    cleanup_task = next(t for t in asyncio.all_tasks() if t.get_name() == "cleanup")
+    cleanup_task.cancel()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert runs == []
+
+    await asyncio.wait_for(teardown(), 1.0)
+    assert runs == ["ran"]
+
+
+async def test_callers_that_were_not_cancelled_restart_a_teardown_cancelled_early() -> None:
+    """A caller that arrives after the cancellation but before it lands waits for a new run."""
+    runs: list[str] = []
+
+    async def cleanup() -> None:
+        runs.append("ran")
+
+    teardown = Teardown(cleanup, name="cleanup")
+    first = asyncio.create_task(teardown())
+    await asyncio.sleep(0)
+    next(t for t in asyncio.all_tasks() if t.get_name() == "cleanup").cancel()
+    late = asyncio.create_task(teardown())
+    await asyncio.wait_for(asyncio.gather(first, late), 1.0)
+    assert runs == ["ran"]
+
+
+async def test_a_teardown_cancelled_after_it_started_is_not_run_again() -> None:
+    started = asyncio.Event()
+    runs: list[str] = []
+
+    async def cleanup() -> None:
+        runs.append("started")
+        started.set()
+        await asyncio.Event().wait()
+
+    teardown = Teardown(cleanup, name="cleanup")
+    first = asyncio.create_task(teardown())
+    await asyncio.wait_for(started.wait(), 1.0)
+    next(t for t in asyncio.all_tasks() if t.get_name() == "cleanup").cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(teardown(), 1.0)
+    assert runs == ["started"]

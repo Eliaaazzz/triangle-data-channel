@@ -31,7 +31,7 @@ from common.mesh import MeshMessage, MeshSession
 from common.participant import MeshParticipant
 from common.protocol import Error, Heartbeat, HeartbeatAck, Register, Registered, SessionOffer
 from common.pubsub.base import Transport
-from common.tasks import TaskSet, wait_for
+from common.tasks import TaskSet, Teardown, wait_for
 from common.topics import Role, Topic
 from robot.config import RobotConfig, positive
 from robot.jetbot import FakeJetBot, RobotDriver
@@ -136,6 +136,8 @@ class RobotAgent:
         )
         self._registered = asyncio.Event()
         self._finished = asyncio.Event()
+        self._finishing = Teardown(self._finish_once, name="robot-finish")
+        self._run_task: asyncio.Task[Any] | None = None
         self._closing = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._input: asyncio.Future[Any] | None = None
@@ -191,6 +193,7 @@ class RobotAgent:
         if self._loop is not None:
             raise RuntimeError("Robot agent is already running")
         self._loop = asyncio.get_running_loop()
+        self._run_task = asyncio.current_task()
         self._guard.start()
         try:
             while not self._closing:
@@ -238,10 +241,19 @@ class RobotAgent:
             self._registered.clear()
 
     async def _finish(self) -> None:
+        # In a task of its own: a cancelled caller must not drop the guard's close while the
+        # executor has not started it yet. That close repeats a stop the driver did not take.
+        await self._finishing()
+
+    async def _finish_once(self) -> None:
         try:
             await asyncio.to_thread(self._guard.close)
             if self._owns_driver and isinstance(self._driver, FakeJetBot):
-                self._driver.close()
+                try:
+                    self._driver.close()
+                except Exception:
+                    # The guard has had its say about the motors, and main() reports it.
+                    _LOG.exception("closing the motor driver failed")
         finally:
             self._loop = None
             self._finished.set()
@@ -255,6 +267,9 @@ class RobotAgent:
             elif self._input is not None:
                 self._input.cancel()
         await self._finished.wait()
+        run = self._run_task
+        if run is not None and run is not asyncio.current_task():
+            await asyncio.wait({run})  # the shutdown ran in a task of its own
 
     async def _connection(self, channel: ControlChannel) -> None:
         tasks = TaskSet(_LOG)
@@ -363,6 +378,10 @@ class RobotAgent:
             except ProtocolError as exc:
                 _LOG.warning("ignored malformed control message: %s", exc)
                 continue
+            if self._closing:
+                # close() cancels the receive, and a cancellation that arrives in the turn in
+                # which the message completed it does nothing. A shutdown starts no session.
+                return
             if isinstance(msg, HeartbeatAck):
                 self._last_ack = self._clock()
             elif isinstance(msg, Error):

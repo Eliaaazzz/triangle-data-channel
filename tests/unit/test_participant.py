@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from collections.abc import AsyncIterator, Collection
 
 import pytest
 
 from common.errors import ChannelClosed
 from common.mesh import MeshSession
-from common.participant import LOCAL_CLOSE, MeshParticipant
+from common.participant import LOCAL_CLOSE, SETUP_FAILED, MeshParticipant
 from common.protocol import (
     Heartbeat,
     MeshReady,
@@ -24,11 +25,15 @@ from common.protocol import (
     SessionReady,
 )
 from common.pubsub.base import MessageHandler, NodeIdentity, PubSubNode, Transport
-from common.pubsub.memory import MemoryNetwork
+from common.pubsub.memory import MemoryNetwork, MemoryPubSubNode, MemoryTransport
 from common.topics import Role, Topic
 from tests.helpers import ROBOT_ID, SESSION_ID, GatedCloseTransport, eventually
 
 R, U, P = Role.ROBOT, Role.USER, Role.PLAYER
+# The bound of a wait that the test expects to finish. A slow CI machine needs the margin.
+WAIT = 5.0
+# The participant logs under this name: the role and the label of ``Member``.
+LOGGER = "robot:test"
 
 
 class Member:
@@ -469,6 +474,29 @@ async def test_a_close_while_the_offer_is_still_answered_leaves_no_task_behind(
     assert cloud.network.node_count == 0
 
 
+async def test_a_close_while_the_offer_is_still_answered_dials_no_known_peer(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await cloud.members[R].participant.handle(cloud.offer(R))
+    dialled: list[Role] = []
+    dial = MeshSession.connect_peer
+
+    async def spy(session: MeshSession, role: Role, endpoint: str) -> None:
+        dialled.append(role)
+        await dial(session, role, endpoint)
+
+    monkeypatch.setattr(MeshSession, "connect_peer", spy)
+    member = cloud.members[P]
+    held = Held(member, SessionReady)
+    answering = asyncio.create_task(member.participant.handle(cloud.offer(P, known=[R])))
+    await asyncio.wait_for(held.entered.wait(), WAIT)
+    await member.participant.close()
+    held.release.set()
+    await asyncio.wait_for(answering, WAIT)
+    assert dialled == []
+    assert member.participant.session is None
+
+
 async def test_a_withdrawal_that_is_still_on_its_way_ends_with_the_session(cloud: Cloud) -> None:
     member = cloud.members[P]
     held = Held(member, SessionFailed)
@@ -495,3 +523,107 @@ async def test_an_activation_that_crosses_a_withdrawal_still_activates(cloud: Cl
     await member.participant.handle(SessionActive(session_id=SESSION_ID))
     assert member.participant.active
     assert ("active", SESSION_ID) in member.hooks
+
+
+class GatedFailureTransport(MemoryTransport):
+    """A transport whose nodes fail in one call, ``start`` or ``connect``.
+
+    The call waits for ``release`` and then raises, as a call does when the node was closed
+    under it. ``entered`` is set when a node reaches the call.
+    """
+
+    def __init__(self, network: MemoryNetwork, fails_in: str) -> None:
+        super().__init__(network)
+        self.fails_in = fails_in
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def create_node(self, identity: NodeIdentity) -> PubSubNode:
+        return _GatedFailureNode(identity, self._network, self)
+
+    async def fail(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+        raise RuntimeError("the node was closed under the call")
+
+
+class _GatedFailureNode(MemoryPubSubNode):
+    def __init__(
+        self, identity: NodeIdentity, network: MemoryNetwork, owner: GatedFailureTransport
+    ) -> None:
+        super().__init__(identity, network)
+        self._owner = owner
+
+    async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
+        if self._owner.fails_in == "start":
+            await self._owner.fail()
+        return await super().start(authorized_keys=authorized_keys, on_message=on_message)
+
+    async def connect(
+        self, *, peer_id: str, endpoint: str, public_key: str, topics: Collection[str]
+    ) -> None:
+        if self._owner.fails_in == "connect":
+            await self._owner.fail()
+        await super().connect(
+            peer_id=peer_id, endpoint=endpoint, public_key=public_key, topics=topics
+        )
+
+
+async def member_before_a_failing_step(
+    cloud: Cloud, transport: GatedFailureTransport
+) -> tuple[Member, Message]:
+    """A robot member, and the message whose handling fails in ``transport``.
+
+    A node that fails in ``start`` fails on the offer. A node that fails in ``connect``
+    takes the offer and fails on the peers that follow it.
+    """
+    member = Member(R, transport)
+    offer = cloud.offer(R)
+    if transport.fails_in == "start":
+        return member, offer
+    await member.participant.handle(offer)
+    user = PeerDescriptor(cloud.members[U].identity.public_key, "tcp://memory-node-99:1")
+    return member, SessionPeers(session_id=SESSION_ID, peers={U.value: user})
+
+
+@pytest.mark.parametrize("fails_in", ["start", "connect"])
+async def test_a_step_that_fails_after_close_ended_the_session_is_not_reported(
+    cloud: Cloud, caplog: pytest.LogCaptureFixture, fails_in: str
+) -> None:
+    transport = GatedFailureTransport(cloud.network, fails_in)
+    member, message = await member_before_a_failing_step(cloud, transport)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        handling = asyncio.create_task(member.participant.handle(message))
+        await asyncio.wait_for(transport.entered.wait(), WAIT)
+        await asyncio.wait_for(member.participant.close(), WAIT)
+        transport.release.set()
+        await asyncio.wait_for(handling, WAIT)
+    records = [r for r in caplog.records if r.name == LOGGER]
+    assert [r for r in records if r.levelno >= logging.WARNING] == []
+    debug = [r for r in records if r.levelno == logging.DEBUG]
+    assert len(debug) == 1
+    assert SESSION_ID in debug[0].getMessage()
+    assert member.sent_of(SessionFailed) == []
+    assert member.participant.session is None
+    assert [h for h in member.hooks if h[0] == "end"] == [("end", LOCAL_CLOSE, "")]
+    assert cloud.network.node_count == 0
+
+
+@pytest.mark.parametrize("fails_in", ["start", "connect"])
+async def test_a_step_that_fails_in_the_current_session_is_reported_and_logged(
+    cloud: Cloud, caplog: pytest.LogCaptureFixture, fails_in: str
+) -> None:
+    transport = GatedFailureTransport(cloud.network, fails_in)
+    transport.release.set()
+    member, message = await member_before_a_failing_step(cloud, transport)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        await asyncio.wait_for(member.participant.handle(message), WAIT)
+    failures = member.sent_of(SessionFailed)
+    assert [f.session_id for f in failures] == [SESSION_ID]
+    assert "RuntimeError" in failures[0].reason
+    errors = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None
+    assert member.participant.session is None
+    assert [h for h in member.hooks if h[0] == "end"] == [("end", SETUP_FAILED, failures[0].reason)]
+    assert cloud.network.node_count == 0

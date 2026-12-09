@@ -68,19 +68,37 @@ class Teardown:
     call. A caller that is cancelled stops waiting while the cleanup carries on in a task of
     its own, so a cancellation never leaves a socket half closed or a process half stopped.
     A later caller waits for the same run and returns when everything is released.
+
+    A run cancelled before its first step (``asyncio.run`` cancels every task left at its
+    end) released nothing, so a caller that was not cancelled itself starts a new one, and
+    so does the next call. A run cancelled after its first step is not repeated, because
+    half of it already happened: every caller then gets the ``CancelledError``.
     """
 
     def __init__(self, cleanup: Callable[[], Coroutine[Any, Any, None]], *, name: str) -> None:
         self._cleanup = cleanup
         self._name = name
         self._task: asyncio.Task[None] | None = None
+        self._begun: asyncio.Task[Any] | None = None  # the run that took its first step
+
+    async def _run(self) -> None:
+        self._begun = asyncio.current_task()
+        await self._cleanup()
+
+    def _never_ran(self, task: asyncio.Task[None]) -> bool:
+        return task.cancelled() and task is not self._begun
 
     async def __call__(self) -> None:
-        if self._task is None:
-            self._task = asyncio.create_task(self._cleanup(), name=self._name)
-        if self._task is asyncio.current_task():
-            return  # the cleanup asked for itself, and it is already running
-        await asyncio.shield(self._task)
+        while True:
+            task = self._task
+            if task is None or self._never_ran(task):
+                task = self._task = asyncio.create_task(self._run(), name=self._name)
+            if task is asyncio.current_task():
+                return  # the cleanup asked for itself, and it is already running
+            # asyncio.wait raises only when this caller is cancelled and leaves the task alone.
+            await asyncio.wait({task})
+            if not self._never_ran(task):
+                return task.result()  # the cleanup's own error, if it failed
 
 
 class TaskSet:
