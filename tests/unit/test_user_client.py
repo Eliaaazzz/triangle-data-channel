@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import pytest
 
 from common.errors import ChannelClosed, CloudError, ErrorCode, MeshError, ProtocolError
+from common.mesh import MeshMessage
 from common.protocol import (
     ConnectRobot,
     Disconnected,
@@ -23,7 +24,7 @@ from common.protocol import (
     SessionReady,
     Welcome,
 )
-from common.teleop import robot_status_fields
+from common.teleop import EVENT_COMMAND_EXECUTED, robot_status_fields
 from common.topics import Role, Topic
 from tests.harness import CloudEnd, HarnessSession, MemberHarness
 from tests.helpers import ROBOT_ID, eventually
@@ -400,15 +401,20 @@ async def test_control_channel_loss_closes_session_and_releases_node() -> None:
 
 
 async def _confirm_stop_on_command(harness_session: HarnessSession, holder: _RobotHolder) -> None:
-    """Set the fake robot to idle once a stop command arrives."""
-    await eventually(
-        lambda: any(
-            p.get("command") == "stop"
-            for p in harness_session.inbox[Role.ROBOT].payloads(Topic.COMMAND)
-        )
-    )
+    """Once a stop command arrives, stand still and report it as executed, like the real robot."""
+
+    def stops() -> list[MeshMessage]:
+        received = harness_session.inbox[Role.ROBOT].messages
+        return [
+            m for m in received if m.topic is Topic.COMMAND and m.payload == {"command": "stop"}
+        ]
+
+    await eventually(lambda: bool(stops()))
     holder.moving = False
-    await harness_session.robot.publish_status()
+    holder.command = "stop"
+    await harness_session.robot.publish_status(
+        event=EVENT_COMMAND_EXECUTED, command_seq=stops()[-1].seq
+    )
 
 
 async def test_disconnect_stops_motion_before_closing_the_session() -> None:

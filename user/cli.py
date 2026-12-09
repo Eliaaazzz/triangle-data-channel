@@ -21,6 +21,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TextIO
 
+from common.config import ENV_PREFIX, environment_help
 from common.control import Connector, websocket_connector
 from common.errors import (
     ChannelClosed,
@@ -44,7 +45,7 @@ from common.teleop import (
 from common.text import single_line
 from common.topics import validate_id
 from user.client import UserClient
-from user.config import UserConfig, add_user_arguments
+from user.config import ENVIRONMENT_ONLY, UserConfig, add_user_arguments
 from user.session import (
     EVENT_CLOSED,
     EVENT_MOTION_CANCELLED,
@@ -73,7 +74,7 @@ InputPending = Callable[[], Awaitable[object]]
 _HELP_LINES = (
     "Commands:",
     "  forward|backward|left|right [speed]  Drive robot (speed in (0, 1])",
-    "  stop                                 Stop robot and wait for idle",
+    "  stop                                 Stop robot and wait for idle. Extra words are ignored",
     "  say <text>                           Publish a status note",
     "  status                               Show robot state, intent, and links",
     "  sleep <seconds>                      Wait. In a terminal, new input ends the wait",
@@ -222,8 +223,8 @@ class CommandInterpreter:
 
     async def _run_stop(self, arg: str) -> None:
         if arg:
-            self._console.write("Usage: stop")
-            return
+            # A stop is never refused for the way it was typed: "stop now" stops.
+            self._console.write(f"Stopping. Ignored {arg!r}: stop takes no argument.")
         confirmed = await self._session.stop()
         if confirmed:
             self._console.write("Stopped (confirmed idle).")
@@ -369,7 +370,10 @@ class _StdinLineSource:
 def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for ``python -m user``."""
     parser = argparse.ArgumentParser(
-        prog="python -m user", description="Operator CLI for robot teleop."
+        prog="python -m user",
+        description="Operator CLI for robot teleop.",
+        epilog=environment_help(ENVIRONMENT_ONLY),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add_user_arguments(parser)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -390,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     connect_parser.add_argument(
         "--quiet",
         action="store_true",
-        help="Move periodic status heartbeats to DEBUG logs.",
+        help=f"Move periodic status heartbeats to DEBUG logs (env {ENV_PREFIX}QUIET_HEARTBEATS).",
     )
     return parser
 

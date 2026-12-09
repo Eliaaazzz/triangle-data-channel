@@ -27,9 +27,10 @@ import contextlib
 import itertools
 from typing import TypeVar
 
+from common import teleop
 from common.control import ControlChannel, MemoryChannel
 from common.errors import ChannelClosed, ControlConnectError, ProtocolError
-from common.mesh import MeshSession, MeshTimings
+from common.mesh import MeshMessage, MeshSession, MeshTimings
 from common.protocol import (
     Heartbeat,
     HeartbeatAck,
@@ -45,7 +46,7 @@ from common.protocol import (
 )
 from common.pubsub.base import NodeIdentity
 from common.pubsub.memory import MemoryNetwork
-from common.topics import Role
+from common.topics import Role, Topic
 from tests.helpers import FAST, ROBOT_ID, Inbox
 
 _T = TypeVar("_T", bound=Message)
@@ -136,6 +137,24 @@ class HarnessSession:
     @property
     def player(self) -> MeshSession:
         return self.peers[Role.PLAYER]
+
+    def answer_stops(self) -> None:
+        """Make the scripted robot answer every stop command the way the real robot does.
+
+        The real robot reports the command as executed, with the command's number and its
+        state. The state comes from the status provider the test has set, so a test decides
+        whether this robot stands still.
+        """
+        record = self.inbox[Role.ROBOT].messages.append
+
+        async def answer(message: MeshMessage) -> None:
+            record(message)
+            if message.payload.get("command") == teleop.STOP:
+                await self.robot.publish_status(
+                    event=teleop.EVENT_COMMAND_EXECUTED, command_seq=message.seq
+                )
+
+        self.robot.on(Topic.COMMAND, answer)
 
     async def close(self) -> None:
         await asyncio.gather(*(peer.close() for peer in self.peers.values()))

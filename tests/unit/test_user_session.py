@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import pytest
 
 from common.errors import ChannelClosed, ConfigError
+from common.mesh import MeshMessage
 from common.protocol import ConnectRobot, Hello, Welcome
 from common.teleop import (
     EVENT_COMMAND_EXECUTED,
@@ -92,6 +93,12 @@ async def _open_active_session(
     await harness_session.robot.publish_status()
     await eventually(lambda: user_session.robot is not None)
     return harness, client, cloud, harness_session, user_session, state
+
+
+def _stops(hs: HarnessSession) -> list[MeshMessage]:
+    """The stop commands the scripted robot has received."""
+    received = hs.inbox[Role.ROBOT].messages
+    return [m for m in received if m.topic is Topic.COMMAND and m.payload == {"command": "stop"}]
 
 
 async def test_drive_sends_initial_command_and_renews_at_one_third_ttl() -> None:
@@ -197,13 +204,67 @@ async def test_stop_clears_intent_and_confirms_idle() -> None:
         assert session.intent is None
 
         state.moving = False
-        await hs.robot.publish_status()
+        await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=_stops(hs)[-1].seq)
         assert await stop_task is True
 
         # Ensure no motion renewals arrive after stop.
         snapshot = len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND))
         await asyncio.sleep(0.1)
         assert len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) == snapshot
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_an_idle_status_from_before_the_motion_does_not_confirm_a_stop() -> None:
+    # The robot reported idle, then began to move. That report reaches the operator after
+    # the stop was sent, and the stop itself is lost. Nothing confirms the stop.
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=0.12
+    )
+    try:
+        await session.drive("forward")
+        stopping = asyncio.create_task(session.stop())
+        await eventually(lambda: bool(_stops(hs)))
+        assert state.moving is False  # what the status provider still says
+        await hs.robot.publish_status()
+        await hs.robot.publish_status(event=EVENT_SAFETY_STOP, reason="lease_expired")
+        assert await stopping is False
+        assert len(_stops(hs)) >= 2  # it kept asking
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
+
+
+async def test_a_stop_is_confirmed_only_by_the_report_of_one_of_its_own_commands() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=0.5
+    )
+    try:
+        hs.answer_stops()
+        assert await session.stop() is True
+        earlier = _stops(hs)[-1].seq
+
+        # The report of the earlier stop arrives once more. It says nothing about a new stop.
+        hs.robot.on(Topic.COMMAND, hs.inbox[Role.ROBOT].messages.append)
+        stopping = asyncio.create_task(session.stop())
+        await eventually(lambda: _stops(hs)[-1].seq > earlier)
+        await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=earlier)
+        await asyncio.sleep(0.05)
+        assert not stopping.done()
+
+        # A report that the robot executed the stop while it still moves confirms nothing.
+        latest = _stops(hs)[-1].seq
+        await hs.robot.publish_status(
+            event=EVENT_COMMAND_EXECUTED, command_seq=latest, state="moving"
+        )
+        await asyncio.sleep(0.05)
+        assert not stopping.done()
+
+        await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=latest)
+        assert await stopping is True
     finally:
         await harness.close_session(cloud, hs)
         await client.close()

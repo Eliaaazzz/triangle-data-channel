@@ -7,7 +7,7 @@ import io
 import json
 import os
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 import pytest
@@ -115,6 +115,7 @@ async def _make_session() -> tuple[
 
     state = _RobotState()
     hs.robot.set_status_provider(state.fields)
+    hs.answer_stops()
     await hs.robot.publish_status()
     await eventually(lambda: session.robot is not None and session.robot.armed)
     return harness, client, cloud, hs, session, state
@@ -312,11 +313,14 @@ async def test_invalid_sleep_arguments_print_errors(interpreter_env: _Interprete
     assert "Usage: sleep" in console.lines[-1]
 
 
-async def test_stop_with_extra_arguments_prints_usage(
-    interpreter_env: _InterpreterEnv,
-) -> None:
-    assert await interpreter_env.interp.execute("stop now") is True
-    assert "Usage: stop" in interpreter_env.console.lines[-1]
+async def test_a_stop_with_extra_words_still_stops(interpreter_env: _InterpreterEnv) -> None:
+    # In a hurry people type "stop now". A stop is never refused for the way it was typed.
+    interpreter_env.state.moving = False
+    assert await interpreter_env.interp.execute("STOP now") is True
+    assert "Ignored 'now'" in interpreter_env.console.lines[-2]
+    assert "confirmed idle" in interpreter_env.console.lines[-1]
+    received = interpreter_env.hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)
+    assert {"command": "stop"} in received
 
 
 async def test_stop_reports_when_the_robot_confirms_idle(
@@ -402,6 +406,7 @@ async def test_run_connect_script_executes_commands_cleanly() -> None:
     hs = await harness.open_session(cloud, public_key=hello.public_key, req_id=req.req_id)
     state = _RobotState()
     hs.robot.set_status_provider(state.fields)
+    hs.answer_stops()
     await hs.robot.publish_status()
 
     disc = await cloud.expect(DisconnectRobot)
@@ -625,7 +630,7 @@ async def test_leaving_while_the_robot_does_not_confirm_the_stop_is_an_error_exi
     await cloud.send(Welcome(user_id=hello.user_id))
     req = await cloud.expect(ConnectRobot)
     hs = await harness.open_session(cloud, public_key=hello.public_key, req_id=req.req_id)
-    state = _RobotState(moving=True)  # it drives, and it never reports idle
+    state = _RobotState(moving=True)  # it drives, and it never answers a stop
     hs.robot.set_status_provider(state.fields)
     await hs.robot.publish_status()
 
@@ -732,3 +737,11 @@ async def test_input_that_stays_undecodable_ends_like_end_of_file() -> None:
     newline = chr(10)
     lines: list[str | None] = ["forward" + newline, None, None, None, "never read" + newline]
     assert await asyncio.wait_for(_read_all(_FlakyStream(lines)), 2.0) == ["forward"]
+
+
+def test_the_help_names_every_setting_that_has_no_flag() -> None:
+    text = build_parser().format_help()
+    timings = [f.name for f in fields(UserConfig) if f.name.endswith(("_timeout", "_interval"))]
+    assert len(timings) == 5
+    for name in ("token", "quiet_heartbeats", *timings):
+        assert f"MESH_{name.upper()}" in text

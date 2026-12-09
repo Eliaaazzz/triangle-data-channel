@@ -105,7 +105,8 @@ class UserSession:
         self._close_reason: str | None = None
         self._closed_event = asyncio.Event()
         self._robot: RobotStatus | None = None
-        self._status_count = 0
+        # The number of the last stop command the robot reported as executed, standing still.
+        self._stop_executed: int | None = None
         self._status_waiters: set[asyncio.Event] = set()
 
         self._intent: Command | None = None
@@ -221,9 +222,11 @@ class UserSession:
         )
 
     async def stop(self) -> bool:
-        """Cancel the motion intent and repeat ``stop`` until the robot reports idle.
+        """Cancel the motion intent and repeat ``stop`` until the robot confirms one.
 
-        Return True once the robot confirmed. Return False if the session closed, or if no
+        The confirmation is the robot's report that it executed a stop command of this call
+        and stands still. An idle status proves nothing by itself: the robot may have
+        published it before the motion began. Return False if the session closed, or if no
         confirmation arrived within ``stop_confirm_timeout``: the robot may still be moving
         then, for at most the rest of its motion lease.
         """
@@ -233,14 +236,15 @@ class UserSession:
             return False
         payload = Command(STOP).to_payload()
         deadline = self._clock() + self._stop_confirm_timeout
-        baseline = self._status_count
+        first: int | None = None
         while not self._closed:
             try:
-                await self._mesh.publish(Topic.COMMAND, payload)
+                seq = await self._mesh.publish(Topic.COMMAND, payload)
             except MeshError as exc:
                 self._logger.debug("stop publish failed: %s", exc)
                 return False
-            if await self._wait_for_idle_or_retry(baseline, deadline):
+            first = seq if first is None else first
+            if await self._wait_for_stop_or_retry(first, deadline):
                 return True
             if self._clock() >= deadline:
                 return False
@@ -279,7 +283,13 @@ class UserSession:
         if status is None:
             return
         self._robot = status
-        self._status_count += 1
+        if (
+            status.event == EVENT_COMMAND_EXECUTED
+            and status.command == STOP
+            and status.state == STATE_IDLE
+            and status.command_seq is not None
+        ):
+            self._stop_executed = status.command_seq
         self._notify_status_waiters()
         if status.event in _ROBOT_EVENTS:
             self._emit(
@@ -340,24 +350,21 @@ class UserSession:
                 raise SessionNotReady("robot did not report armed in time")
             await self._wait_status_change(remaining)
 
-    async def _wait_for_idle_or_retry(self, baseline: int, deadline: float) -> bool:
+    async def _wait_for_stop_or_retry(self, first: int, deadline: float) -> bool:
         next_retry = min(self._clock() + self._stop_retry_interval, deadline)
         while True:
             if self._closed:
                 return False
-            if self._idle_confirmed(baseline):
+            if self._stop_confirmed(first):
                 return True
             remaining = next_retry - self._clock()
             if remaining <= 0:
                 return False
             await self._wait_status_change(remaining)
 
-    def _idle_confirmed(self, baseline: int) -> bool:
-        return (
-            self._status_count > baseline
-            and self._robot is not None
-            and self._robot.state == STATE_IDLE
-        )
+    def _stop_confirmed(self, first: int) -> bool:
+        """True once the robot executed a stop that was published as number ``first`` or later."""
+        return self._stop_executed is not None and self._stop_executed >= first
 
     async def _wait_status_change(self, timeout: float) -> bool:
         waiter = asyncio.Event()
