@@ -432,3 +432,66 @@ async def test_an_offer_with_timings_that_cannot_work_is_refused(cloud: Cloud) -
         assert "must be a positive number" in robot.sent_of(SessionFailed)[-1].reason
     assert robot.participant.session is None
     assert cloud.network.node_count == 0
+
+
+class Held:
+    """Holds back one kind of control message of a member until ``release`` is set."""
+
+    def __init__(self, member: Member, kind: type[Message]) -> None:
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        send = member.participant._send
+
+        async def slow(message: Message) -> None:
+            if isinstance(message, kind):
+                self.entered.set()
+                await self.release.wait()
+            await send(message)
+
+        member.participant._send = slow
+
+
+def tasks_named(name: str) -> list[asyncio.Task]:
+    return [task for task in asyncio.all_tasks() if task.get_name() == name]
+
+
+async def test_a_close_while_the_offer_is_still_answered_leaves_no_task_behind(
+    cloud: Cloud,
+) -> None:
+    member = cloud.members[P]
+    held = Held(member, SessionReady)
+    answering = asyncio.create_task(member.participant.handle(cloud.offer(P)))
+    await asyncio.wait_for(held.entered.wait(), 1.0)
+    await member.participant.close()
+    held.release.set()
+    await answering
+    assert member.participant.session is None
+    assert tasks_named("player-report-ready") == []
+    assert cloud.network.node_count == 0
+
+
+async def test_a_withdrawal_that_is_still_on_its_way_ends_with_the_session(cloud: Cloud) -> None:
+    member = cloud.members[P]
+    held = Held(member, SessionFailed)
+    await cloud.run_to_mesh_ready()
+    await cloud.members[R].participant.close()  # the robot leaves before activation
+    await asyncio.wait_for(held.entered.wait(), 1.0)
+    await member.participant.close()
+    assert tasks_named("withdraw-readiness") == []
+    held.release.set()
+    await asyncio.sleep(0.05)
+    assert member.sent_of(SessionFailed) == []  # nothing is written after the close
+
+
+async def test_an_activation_that_crosses_a_withdrawal_still_activates(cloud: Cloud) -> None:
+    # The member lost a peer and said so, and the cloud service had already declared the
+    # session active. The cloud service decides: the member is active, with one link down,
+    # which is the state of a link that drops right after activation.
+    member = cloud.members[P]
+    await cloud.run_to_mesh_ready()
+    cloud.network.block(cloud.members[R].endpoint, member.endpoint)
+    await eventually(lambda: member.sent_of(SessionFailed) != [], what="the withdrawal")
+    assert member.participant.session is not None
+    assert not member.participant.session.peer_alive(R)
+    await member.participant.handle(SessionActive(session_id=SESSION_ID))
+    assert member.participant.active
+    assert ("active", SESSION_ID) in member.hooks

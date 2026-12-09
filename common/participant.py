@@ -149,7 +149,8 @@ class MeshParticipant:
                 "session %s: pub/sub server listening on %s", offer.session_id, endpoint
             )
             await self._send(SessionReady(session_id=offer.session_id, endpoint=endpoint))
-            await self._dial(session, peers)
+            if self._session is session:
+                await self._dial(session, peers)
         except ChannelClosed:
             await self._end_session(SETUP_FAILED, "control channel closed")
             raise
@@ -159,6 +160,8 @@ class MeshParticipant:
             await self._end_session(SETUP_FAILED, reason)
             await self._send(SessionFailed(session_id=offer.session_id, reason=reason))
             return
+        if self._session is not session:
+            return  # close() ended the session while this offer was still being answered
         self._ready_task = asyncio.create_task(
             self._report_ready(session), name=f"{self._role.value}-report-ready"
         )
@@ -182,6 +185,10 @@ class MeshParticipant:
         session = self._current(message.session_id)
         if session is None:
             return
+        # The cloud service decides when a session is active. A member that withdrew its
+        # readiness a moment ago activates all the same. If the withdrawal arrived first,
+        # the cloud service closes the session. If it arrived second, this is the state of
+        # a link that dropped right after activation, which every entity handles.
         self._active = True
         self._logger.info("session %s: active", message.session_id)
         await _maybe_await(self._on_active, session)
@@ -278,10 +285,13 @@ class MeshParticipant:
         self._active = False
         self._ready_reported = False
         ready_task, self._ready_task = self._ready_task, None
+        # Nothing of a session runs, or writes to the cloud service, once it has ended: the
+        # task that reports readiness, and a notice that withdraws it.
+        pending = [task for task in (ready_task, *self._notices) if task is not None]
         try:
-            if ready_task is not None:
-                ready_task.cancel()
-                await asyncio.gather(ready_task, return_exceptions=True)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         finally:
             if session is not None:
                 await session.close()
