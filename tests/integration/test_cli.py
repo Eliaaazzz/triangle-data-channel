@@ -9,10 +9,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+import time
+from collections.abc import Iterator, Mapping, Sequence
 
 import pytest
 
+import demo
 from demo import ROOT, ManagedProcess, free_port
 
 HOST = "127.0.0.1"
@@ -188,3 +190,63 @@ def test_a_cloud_crash_takes_its_player_down_and_the_robot_recovers(stage: Stage
     again.wait_for_line(f"robot {ROBOT_ID} registered", WAIT)  # the same robot process is back
     retry = stage.user("connect", ROBOT_ID, "--script", "forward; stop; quit")
     assert retry.wait(WAIT) == 0
+
+
+def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stops: list[str] = []
+
+    class FakeProcess:
+        def __init__(
+            self,
+            label: str,
+            module: str,
+            arguments: Sequence[str],
+            *,
+            env: Mapping[str, str] | None = None,
+            echo: bool = True,
+        ) -> None:
+            self.label = label
+
+        def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+            return fragment
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def stop(self) -> int:
+            stops.append(self.label)
+            if self.label in ("robot", "user"):
+                raise ProcessLookupError(f"{self.label} exited before the signal")
+            return 0
+
+    monkeypatch.setattr(demo, "ManagedProcess", FakeProcess)
+    assert demo.main(["--script", "quit"]) == 0
+    assert stops == ["user", "robot", "cloud"]  # the last one started goes first, none is skipped
+    error = capsys.readouterr().err
+    assert "could not stop user" in error
+    assert "could not stop robot" in error
+    assert "cloud" not in error
+
+
+def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    begun = time.monotonic()
+    code = demo.main(["--robot-id", "bad/id", "--script", "quit"])
+    elapsed = time.monotonic() - begun
+    assert code == 1
+    assert elapsed < demo.START_TIMEOUT / 2, f"waited {elapsed:.1f} s for a line that cannot come"
+    error = capsys.readouterr().err
+    assert "demo failed" in error
+    assert "robot exited with code 2" in error
+
+
+def test_a_process_that_exits_before_its_line_is_reported_with_its_exit_code() -> None:
+    process = ManagedProcess("broken", "module_that_does_not_exist_for_this_test", [], echo=False)
+    try:
+        with pytest.raises(TimeoutError, match=r"broken: .*exited with code 1"):
+            process.wait_for_line("cloud service listening", 30.0)
+    finally:
+        process.kill()

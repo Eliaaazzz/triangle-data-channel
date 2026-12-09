@@ -62,6 +62,7 @@ ROBOT_ID = "bench-robot"
 SESSION_ID = "bench-session"
 SENSOR_PAYLOAD = {"state": 25.5}
 NS_PER_MS = 1_000_000
+NS_PER_S = 1_000_000_000
 # Messages sent and thrown away before each measurement: first use of a code path is slow.
 WARMUP = 50
 # Sessions set up and thrown away first: they load the Player's files into the OS cache.
@@ -79,7 +80,10 @@ OPEN_FILES_BASE = 128
 # ends of control connections and the Player's lifeline. Measured on Linux: 368 open files
 # with 8 sessions, 144 of them the eventfds libzmq wakes its threads with. macOS uses a pair
 # of sockets for each of those, so the estimate leaves room for it.
+# 368 open files for 8 sessions is 46 each on Linux, and 80 leaves room for the pairs on macOS.
 OPEN_FILES_PER_SESSION = 80
+# Control connections to the cloud service that one session holds: robot, user and Player.
+CONNECTIONS_PER_SESSION = 3
 
 Publish = Callable[[int], Awaitable[None]]
 
@@ -124,13 +128,30 @@ def summarize(name: str, sent: int, samples_ns: Sequence[int], detail: str) -> R
     )
 
 
+class Samples(list[int]):
+    """Latencies in ns of the messages that arrived, and the time the last of them arrived."""
+
+    last_arrival_ns = 0
+
+    def add(self, started_ns: int) -> None:
+        self.last_arrival_ns = time.perf_counter_ns()
+        self.append(self.last_arrival_ns - started_ns)
+
+
 def counted(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
 def delivery(sent: int, received: int, seconds: float) -> str:
-    rate = sent / seconds if seconds > 0 else 0.0
-    return f"{received}/{sent} delivered, {sent - received} lost, {rate:.0f} msg/s"
+    """Count what arrived and what was lost, and the rate of the arrivals.
+
+    ``seconds`` runs from the first publish to the last delivery. A run that delivered
+    nothing has no rate.
+    """
+    counts = f"{received}/{sent} delivered, {sent - received} lost"
+    if received == 0 or seconds <= 0:
+        return counts
+    return f"{counts}, {received / seconds:.0f} msg/s"
 
 
 # ------------------------------------------------------------------------- mesh scenarios
@@ -171,8 +192,8 @@ class Mesh:
         await asyncio.gather(*(session.close() for session in self.sessions.values()))
 
 
-async def paced(count: int, rate: float, publish: Publish) -> float:
-    """Call ``publish(i)`` ``count`` times at ``rate`` per second. Return the elapsed seconds.
+async def paced(count: int, rate: float, publish: Publish) -> None:
+    """Call ``publish(i)`` ``count`` times at ``rate`` per second.
 
     ``rate`` 0 means as fast as possible. Waiting spins on ``sleep(0)``: the event loop keeps
     running, and the pace does not depend on the timer resolution of the platform.
@@ -185,7 +206,6 @@ async def paced(count: int, rate: float, publish: Publish) -> float:
                 await asyncio.sleep(0)
         await publish(index)
         await asyncio.sleep(0)
-    return time.perf_counter() - started
 
 
 async def drained(samples: Sequence[int], expected: int) -> None:
@@ -199,16 +219,22 @@ async def measure(
     count: int,
     rate: float,
     publish: Publish,
-    samples: list[int],
+    samples: Samples,
     pending: dict[int, int],
 ) -> Result:
-    """Warm up, forget the warm up, then time ``count`` messages."""
+    """Warm up, forget the warm up, then time ``count`` messages.
+
+    The rate in the detail is what arrived, divided by the time from the first publish to
+    the last delivery.
+    """
     await paced(WARMUP, rate, publish)
     await drained(samples, WARMUP)
     samples.clear()
     pending.clear()
-    seconds = await paced(count, rate, publish)
+    first_publish_ns = time.perf_counter_ns()
+    await paced(count, rate, publish)
     await drained(samples, count)
+    seconds = (samples.last_arrival_ns - first_publish_ns) / NS_PER_S
     return summarize(name, count, samples, delivery(count, len(samples), seconds))
 
 
@@ -216,12 +242,12 @@ async def bench_link(mesh: Mesh, name: str, count: int, rate: float) -> Result:
     """One hop: the Robot publishes a sensor sample, the User receives it."""
     robot, user = mesh.sessions[Role.ROBOT], mesh.sessions[Role.USER]
     sent: dict[int, int] = {}
-    samples: list[int] = []
+    samples = Samples()
 
     def on_sensor(message: MeshMessage) -> None:
         started = sent.pop(message.seq, None)
         if started is not None:
-            samples.append(time.perf_counter_ns() - started)
+            samples.add(started)
 
     async def publish(_: int) -> None:
         # The next sequence number is known before the send, so the receiver can never
@@ -238,7 +264,7 @@ async def bench_pipeline(mesh: Mesh, count: int, rate: float) -> Result:
     """Two hops plus processing: Robot sensor, Player classifies, User gets the result."""
     robot, user, player = (mesh.sessions[role] for role in (Role.ROBOT, Role.USER, Role.PLAYER))
     sent: dict[int, int] = {}
-    samples: list[int] = []
+    samples = Samples()
     thresholds = Thresholds()
 
     async def on_sensor(message: MeshMessage) -> None:
@@ -247,7 +273,7 @@ async def bench_pipeline(mesh: Mesh, count: int, rate: float) -> Result:
     def on_processed(message: MeshMessage) -> None:
         started = sent.pop(message.ref, None) if message.ref is not None else None
         if started is not None:
-            samples.append(time.perf_counter_ns() - started)
+            samples.add(started)
 
     async def publish(_: int) -> None:
         sent[robot.stats.sent[Topic.SENSOR] + 1] = time.perf_counter_ns()
@@ -264,7 +290,7 @@ async def bench_command(mesh: Mesh, count: int, rate: float) -> Result:
     """Round trip: User command, Robot executes it on the guard, User sees the status event."""
     robot, user = mesh.sessions[Role.ROBOT], mesh.sessions[Role.USER]
     sent: dict[int, int] = {}
-    samples: list[int] = []
+    samples = Samples()
     guard = MotionGuard(FakeJetBot(), lease_ttl=60.0, default_speed=0.5)
     guard.arm()
     commands = (teleop.FORWARD, teleop.LEFT)  # alternate, so each one reaches the motors
@@ -278,7 +304,7 @@ async def bench_command(mesh: Mesh, count: int, rate: float) -> Result:
             return
         started = sent.pop(message.payload.get("command_seq", -1), None)
         if started is not None:
-            samples.append(time.perf_counter_ns() - started)
+            samples.add(started)
 
     async def publish(index: int) -> None:
         sent[user.stats.sent[Topic.COMMAND] + 1] = time.perf_counter_ns()
@@ -412,7 +438,15 @@ class Fleet:
 def cloud_config(sessions: int) -> CloudConfig:
     # A Player that is still exiting counts against the limit, so leave the default headroom.
     limit = max(sessions, CloudConfig.max_sessions)
-    return CloudConfig(dev=True, host=HOST, port=0, log_level="WARNING", max_sessions=limit)
+    connections = max(CONNECTIONS_PER_SESSION * limit, CloudConfig.max_connections)
+    return CloudConfig(
+        dev=True,
+        host=HOST,
+        port=0,
+        log_level="WARNING",
+        max_sessions=limit,
+        max_connections=connections,
+    )
 
 
 async def bench_setup(rounds: int) -> Result:
@@ -434,7 +468,11 @@ async def bench_setup(rounds: int) -> Result:
 
 
 async def bench_scale(sessions: int, seconds: float, rate: float, warmup: float) -> list[Result]:
-    """``sessions`` users connect at the same moment, then all pipelines run side by side."""
+    """``sessions`` users connect at the same moment, then all pipelines run side by side.
+
+    The rate in the pipeline detail is the answers to the samples taken in the window, divided
+    by the measured length of the window. ``seconds`` is the length asked for.
+    """
     setup: list[int] = []
     async with serve(cloud_config(sessions)) as cloud:
         fleet = Fleet(cloud.url, sessions, sensor_interval=1.0 / rate)
@@ -450,7 +488,9 @@ async def bench_scale(sessions: int, seconds: float, rate: float, warmup: float)
             await asyncio.sleep(warmup)
             for probe in probes:
                 probe.begin()
+            window_started = time.perf_counter()
             await asyncio.sleep(seconds)
+            window = time.perf_counter() - window_started
             for probe in probes:
                 probe.end()
             await answered(probes)
@@ -470,7 +510,7 @@ async def bench_scale(sessions: int, seconds: float, rate: float, warmup: float)
             f"pipeline through a real Player process, {side_by_side} at {rate:.0f} Hz each",
             sent,
             samples,
-            delivery(sent, len(samples), seconds),
+            delivery(sent, len(samples), window),
         ),
     ]
 
@@ -543,17 +583,25 @@ def open_files_needed(sessions: Sequence[int]) -> int:
     return OPEN_FILES_BASE + OPEN_FILES_PER_SESSION * max(sessions, default=0)
 
 
+def open_files_message(sessions: Sequence[int], needed: int, limit: int) -> str:
+    """What to tell a reader whose process may open fewer files than the run needs."""
+    largest = f"{max(sessions)} sessions side by side" if sessions else "the benchmark"
+    fewer = " Smaller numbers in --sessions need fewer files." if sessions else ""
+    return (
+        f"Running {largest} takes about {needed} open files, and this process may open "
+        f"{limit}. The program has raised its own limit as far as the operating system "
+        f"lets it. On Linux the hard limit has to rise (as root: ulimit -Hn {needed}), on "
+        f"macOS the kernel setting kern.maxfilesperproc.{fewer}\n"
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
     needed = open_files_needed(args.sessions)
     limit = open_file_shortfall(needed)
     if limit is not None:
         # libzmq aborts the process when it cannot open a descriptor. Say so before it does.
-        sys.stderr.write(
-            f"{max(args.sessions)} sessions side by side need about {needed} open files, and "
-            f"this process may open {limit}. Raise the limit (ulimit -n {needed}) or pass "
-            "smaller numbers to --sessions.\n"
-        )
+        sys.stderr.write(open_files_message(args.sessions, needed, limit))
         return EXIT_CONFIG
     setup_logging(args.log_level)
     logging.getLogger("jetbot").setLevel(logging.WARNING)

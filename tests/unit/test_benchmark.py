@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import re
+import time
+from collections.abc import AsyncIterator
 from dataclasses import asdict
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
@@ -17,10 +23,15 @@ from benchmarks.latency import (
     OPEN_FILES_BASE,
     PipelineProbe,
     ProbeSensor,
+    Samples,
+    cloud_config,
     counted,
+    delivery,
+    measure,
     open_files_needed,
     summarize,
 )
+from cloud_service.config import CloudConfig
 from common.mesh import MeshMessage
 from common.topics import Role, Topic, topic_name
 from tests.helpers import ROBOT_ID
@@ -139,4 +150,156 @@ def test_a_run_that_may_not_open_enough_files_says_so_and_does_not_start(
     message = capsys.readouterr().err
     assert "8 sessions" in message
     assert "may open 256" in message
-    assert f"ulimit -n {open_files_needed([8])}" in message
+    assert "--sessions" in message  # smaller numbers need fewer files
+
+
+def test_the_file_limit_message_says_the_hard_limit_has_to_rise(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The program raised its soft limit as far as it could before it wrote this.
+    monkeypatch.setattr(latency, "open_file_shortfall", lambda needed: 256)
+    monkeypatch.setattr(latency, "run", Mock(side_effect=AssertionError("the run started")))
+    assert latency.main(["--sessions", "8"]) == latency.EXIT_CONFIG
+    message = capsys.readouterr().err
+    assert "hard limit" in message
+    assert f"ulimit -Hn {open_files_needed([8])}" in message
+    assert "ulimit -n" not in message  # that raises the soft limit again, which is at its top
+    assert "kern.maxfilesperproc" in message  # the cap on macOS, where no hard limit is set
+
+
+def test_a_run_without_a_scale_scenario_can_still_report_a_file_limit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(latency, "open_file_shortfall", lambda needed: 64)
+    monkeypatch.setattr(latency, "run", Mock(side_effect=AssertionError("the run started")))
+    assert latency.main(["--sessions"]) == latency.EXIT_CONFIG  # an empty list skips the scale
+    message = capsys.readouterr().err
+    assert f"about {OPEN_FILES_BASE} open files" in message
+    assert "may open 64" in message
+    assert "hard limit" in message
+
+
+@pytest.mark.parametrize("sessions", [1, 8, 85, 86, 100, 500])
+def test_the_cloud_of_the_benchmark_accepts_the_connections_of_all_its_sessions(
+    sessions: int,
+) -> None:
+    config = cloud_config(sessions)
+    assert config.max_sessions >= sessions
+    # Each session holds a robot, a user and a Player connection to the cloud service.
+    assert config.max_connections >= 3 * sessions
+
+
+def test_a_small_run_keeps_the_default_limits_of_the_cloud_service() -> None:
+    config = cloud_config(1)
+    assert config.max_sessions == CloudConfig.max_sessions
+    assert config.max_connections == CloudConfig.max_connections
+
+
+def test_delivery_names_the_rate_of_what_arrived_in_the_time_it_took() -> None:
+    assert delivery(100, 50, 0.5) == "50/100 delivered, 50 lost, 100 msg/s"
+    assert delivery(10, 10, 2.0) == "10/10 delivered, 0 lost, 5 msg/s"
+
+
+@pytest.mark.parametrize("seconds", [0.5, 0.0])
+def test_a_run_that_delivered_nothing_prints_no_rate(seconds: float) -> None:
+    assert delivery(100, 0, seconds) == "0/100 delivered, 100 lost"
+
+
+def test_delivery_prints_no_rate_for_a_span_without_length() -> None:
+    assert delivery(3, 3, 0.0) == "3/3 delivered, 0 lost"
+
+
+async def test_a_burst_that_nothing_answers_prints_no_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(latency, "DRAIN_TIMEOUT", 0.05)
+    samples = Samples()
+    pending: dict[int, int] = {}
+
+    async def dropping_publish(index: int) -> None:
+        pending[index] = time.perf_counter_ns()
+
+    result = await measure("lost", 100, 0, dropping_publish, samples, pending)
+    assert result.detail == "0/100 delivered, 100 lost"
+    assert result.line() == "- lost: no samples (0/100 delivered, 100 lost)"
+
+
+async def test_the_rate_of_a_slow_link_runs_to_the_last_delivery() -> None:
+    delay = 0.2
+    samples = Samples()
+    pending: dict[int, int] = {}
+    loop = asyncio.get_running_loop()
+
+    def deliver(index: int) -> None:
+        samples.add(pending.pop(index))
+
+    async def slow_link(index: int) -> None:
+        pending[index] = time.perf_counter_ns()
+        loop.call_later(delay, deliver, index)
+
+    result = await measure("slow", 20, 0, slow_link, samples, pending)
+    assert (result.sent, result.received) == (20, 20)
+    # The publish loop of an unpaced burst ends within milliseconds, and the send rate is in
+    # the tens of thousands. Nothing arrives before the delay is over, so the rate of what
+    # arrived is about 100 per second. The bound allows twice that for the timer resolution.
+    rate = float(re.search(r"(\d+) msg/s", result.detail)[1])  # type: ignore[index]
+    assert 0 < rate <= 20 / (delay / 2)
+
+
+class FakeFleet:
+    """Stands in for the real fleet of ``bench_scale``: no cloud service, no Player process."""
+
+    def __init__(self, url: str, size: int, sensor_interval: float) -> None:
+        self.sensors = [ProbeSensor() for _ in range(size)]
+        self.sessions = [FakeSession() for _ in range(size)]
+
+    async def start(self) -> None:
+        pass
+
+    async def connect(self, index: int, timings: list[int]) -> FakeSession:
+        timings.append(NS_PER_MS)
+        return self.sessions[index]
+
+    async def close(self) -> None:
+        pass
+
+    def answered_samples(self, count: int) -> None:
+        for _ in range(count):
+            self.sessions[0].answer(self.sensors[0].read())
+
+
+@contextlib.asynccontextmanager
+async def fake_serve(config: CloudConfig) -> AsyncIterator[SimpleNamespace]:
+    yield SimpleNamespace(url="ws://fake")
+
+
+async def test_the_scale_rate_divides_by_the_measured_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fleets: list[FakeFleet] = []
+    stall = 0.3
+    begin = PipelineProbe.begin
+
+    def open_window_then_stall(probe: PipelineProbe) -> None:
+        begin(probe)
+        # Both run at the first wait after the window opens: three answered samples, then a
+        # stall that holds the event loop past the end of the nominal window.
+        loop = asyncio.get_running_loop()
+        loop.call_soon(fleets[0].answered_samples, 3)
+        loop.call_soon(time.sleep, stall)
+
+    def make_fleet(url: str, size: int, sensor_interval: float) -> FakeFleet:
+        fleets.append(FakeFleet(url, size, sensor_interval))
+        return fleets[0]
+
+    monkeypatch.setattr(latency, "Fleet", make_fleet)
+    monkeypatch.setattr(latency, "serve", fake_serve)
+    monkeypatch.setattr(PipelineProbe, "begin", open_window_then_stall)
+
+    results = await latency.bench_scale(1, 0.1, 20.0, 0.0)
+
+    system = results[1]
+    assert (system.sent, system.received) == (3, 3)
+    rate = float(re.search(r"(\d+) msg/s", system.detail)[1])  # type: ignore[index]
+    # Three answers in a window that lasted at least the stall. The nominal 0.1 s gives 30.
+    assert 0 < rate <= 3 / stall

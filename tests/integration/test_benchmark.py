@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -47,9 +48,16 @@ def test_the_benchmark_runs_every_scenario_and_accounts_for_each_message(tmp_pat
         assert 0 < result["received"] <= result["sent"], result
         assert 0 < result["p50_ms"] <= result["max_ms"], result
 
+    for result in results:
+        if "delivered" in result["detail"]:
+            assert re.search(r"[1-9][0-9]* msg/s$", result["detail"]), result
+
     by_name = {result["name"]: result for result in results}
     paced = by_name["link robot -> user, CURVE on"]
     assert (paced["sent"], paced["received"]) == (40, 40)
+    # 40 messages paced at 400 per second span 39 intervals, so no more than 410 arrive per second.
+    paced_rate = int(re.search(r"([0-9]+) msg/s", paced["detail"])[1])  # type: ignore[index]
+    assert 0 < paced_rate <= 411
     assert paced["p95_ms"] is not None
     assert paced["p99_ms"] is None  # 40 samples do not support a 99th percentile
     setup = by_name["session setup, connect_robot to session_active, one at a time"]

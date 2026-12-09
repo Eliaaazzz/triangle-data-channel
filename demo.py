@@ -32,6 +32,8 @@ DEFAULT_SCRIPT = (
 )
 START_TIMEOUT = 20.0
 STOP_TIMEOUT = 5.0
+# How often a wait for a line looks at the processes it watches.
+WATCH_INTERVAL = 0.1
 DEFAULT_TIME_LIMIT = 300.0
 QUIET_ENV = "MESH_QUIET_HEARTBEATS"
 PLAYER_MARK = "[player"
@@ -40,6 +42,10 @@ AUTH_ENV = ("MESH_AUTH_SECRET", "MESH_TOKEN", "MESH_DEV")
 WINDOWS = os.name == "nt"
 # Windows: each program gets its own process group, so it can be sent Ctrl+Break alone.
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
+class ProcessExited(RuntimeError):
+    """A process the demo started has exited while the demo still needed it."""
 
 
 def free_port(host: str = DEFAULT_HOST) -> int:
@@ -110,8 +116,18 @@ class ManagedProcess:
             self._finished = True
             self._changed.notify_all()
 
-    def wait_for_line(self, fragment: str, timeout: float = START_TIMEOUT) -> str:
-        """Return the first output line that contains ``fragment``. Raise on timeout or exit."""
+    def wait_for_line(
+        self,
+        fragment: str,
+        timeout: float = START_TIMEOUT,
+        *,
+        watch: Sequence[ManagedProcess] = (),
+    ) -> str:
+        """Return the first output line that contains ``fragment``.
+
+        Raise ``TimeoutError`` on timeout or when this process ends. Raise ``ProcessExited``
+        as soon as a process in ``watch`` has exited: the line may never come then.
+        """
         deadline = time.monotonic() + timeout
         seen = 0
         with self._changed:
@@ -120,13 +136,24 @@ class ManagedProcess:
                     if fragment in line:
                         return line
                 seen = len(self.lines)
+                for other in watch:
+                    if other.returncode is not None:
+                        raise ProcessExited(
+                            f"{other.label} exited with code {other.returncode} "
+                            f"while waiting for {fragment!r} from {self.label}"
+                        )
                 remaining = deadline - time.monotonic()
                 if self._finished or remaining <= 0:
-                    raise TimeoutError(
-                        f"{self.label}: no output containing {fragment!r} "
-                        f"({'process output ended' if self._finished else 'timeout'})"
-                    )
-                self._changed.wait(remaining)
+                    how = self._how_it_ended() if self._finished else "timeout"
+                    raise TimeoutError(f"{self.label}: no output containing {fragment!r} ({how})")
+                self._changed.wait(min(remaining, WATCH_INTERVAL))
+
+    def _how_it_ended(self) -> str:
+        """The exit code of a process whose output has closed. The exit may still be under way."""
+        try:
+            return f"exited with code {self._process.wait(STOP_TIMEOUT)}"
+        except subprocess.TimeoutExpired:
+            return "output ended"
 
     def wait_for_output_end(self, timeout: float) -> bool:
         """Wait until the output stream closes: the process and its children are gone."""
@@ -193,6 +220,15 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def stop_all(started: Sequence[ManagedProcess]) -> None:
+    """Stop the processes, the last one started first. A failure to stop one is reported."""
+    for process in reversed(started):
+        try:
+            process.stop()
+        except Exception as exc:  # whatever goes wrong here must not spare the other processes
+            sys.stderr.write(f"demo: could not stop {process.label}: {exc!r}\n")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
     port = args.port or free_port(args.host)
@@ -211,7 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "robot", "robot", ["--robot-id", args.robot_id, "--cloud-url", url], env=env
         )
         started.append(robot)
-        cloud.wait_for_line(f"robot {args.robot_id} registered")
+        cloud.wait_for_line(f"robot {args.robot_id} registered", watch=[robot])
         user = ManagedProcess(
             "user",
             "user",
@@ -223,14 +259,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"demo failed: the operator script ran longer than {args.time_limit} s\n")
         return 1
-    except TimeoutError as exc:
+    except (TimeoutError, ProcessExited) as exc:
         sys.stderr.write(f"demo failed: {exc}\n")
         return 1
     except KeyboardInterrupt:
         return 130
     finally:
-        for process in reversed(started):
-            process.stop()
+        stop_all(started)
 
 
 if __name__ == "__main__":
