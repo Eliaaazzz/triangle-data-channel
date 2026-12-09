@@ -1,0 +1,111 @@
+"""How ``UserClient`` reports a stop that nobody confirmed when it ends a session or itself."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from common.errors import ChannelClosed
+from common.protocol import Disconnected, DisconnectRobot
+from common.topics import Role
+from tests.harness import MemberHarness
+from tests.helpers import QUICK_LOSS, eventually
+from tests.unit.test_user_client import (
+    PATIENT,
+    UNCONFIRMED,
+    _connect_session,
+    _fast_config,
+    _moving_and_deaf,
+    _RobotHolder,
+    _start_client,
+    _stops,
+)
+from user.client import UserClient
+
+
+async def test_a_robot_last_seen_moving_is_told_to_stop_after_it_was_lost() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3, timings=QUICK_LOSS)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        await _moving_and_deaf(hs, session)  # moving on its own: this session sent nothing
+        harness.network.block(hs.endpoints[Role.ROBOT], hs.endpoint)
+        await eventually(lambda: session.robot is None, what="the loss of the robot")
+
+        disconnecting = asyncio.create_task(client.disconnect())
+        request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
+        assert await disconnecting is False
+        assert _stops(hs) != []  # the link to the robot still worked
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_drive_while_the_session_ends_makes_the_disconnect_unconfirmed() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        hs.robot.set_status_provider(_RobotHolder(moving=False, armed=True, epoch=1).fields)
+        await eventually(lambda: session.robot is not None and session.robot.armed)
+
+        disconnecting = asyncio.create_task(client.disconnect())  # nothing to stop yet
+        request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
+        await session.drive("forward")  # another task of the program, a moment too late
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
+        assert await disconnecting is False
+        assert session.stop_owed
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+@pytest.mark.parametrize("moving", [True, False])
+async def test_a_close_remembers_whether_it_left_a_stop_unconfirmed(moving: bool) -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        if moving:
+            await _moving_and_deaf(hs, session)
+        assert client.stop_unconfirmed is False
+        closing = asyncio.create_task(client.close())
+        request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
+        await closing
+        assert client.stop_unconfirmed is moving
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_close_during_the_dial_of_start_leaves_no_connection_behind() -> None:
+    harness = MemberHarness(Role.USER)
+    dialling, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_connect() -> object:
+        dialling.set()
+        await gate.wait()
+        return await harness.connect()
+
+    client = UserClient(_fast_config(), transport=harness.transport, connect=slow_connect)  # type: ignore[arg-type]
+    starting = asyncio.create_task(client.start())
+    await asyncio.wait_for(dialling.wait(), PATIENT)
+    await client.close()
+    gate.set()  # the connection opens after the close
+    with pytest.raises(ChannelClosed):
+        await starting
+    cloud = await harness.accept(timeout=PATIENT)
+    await asyncio.wait_for(cloud.closed.wait(), PATIENT)
+    tasks = [task.get_name() for task in asyncio.all_tasks()]
+    assert not any(name.startswith(("user-watch", "control-reader")) for name in tasks)
+    await harness.close()

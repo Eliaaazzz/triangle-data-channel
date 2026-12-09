@@ -120,6 +120,19 @@ class TransportContract:
         await eventually(lambda: len(subscriber.received) == len(sent))
         assert subscriber.payloads() == sent
 
+    async def test_frames_of_overlapping_calls_arrive_in_call_order(
+        self, transport: Transport, nodes: list[Endpoint]
+    ) -> None:
+        publisher, subscriber = await self.pair(transport, nodes)
+        await subscriber.subscribe(publisher)
+        await link_up(publisher, subscriber)
+        sent = [str(n).encode() for n in range(50)]
+        # No call waits for the one before it. The operator's stop bookkeeping relies on
+        # this order: a command with a higher number left later.
+        await asyncio.gather(*(publisher.node.publish(TOPIC, b"{}", p) for p in sent))
+        await eventually(lambda: len(subscriber.received) == len(sent))
+        assert subscriber.payloads() == sent
+
     async def test_each_link_reports_its_own_peer(
         self, transport: Transport, nodes: list[Endpoint]
     ) -> None:

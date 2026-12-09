@@ -277,6 +277,14 @@ class MeshSession:
         self.stats.sent[topic] += 1
         return seq
 
+    def last_sequence(self, topic: Topic) -> int:
+        """The number of the last message published on ``topic``, 0 before the first.
+
+        ``publish`` numbers a message when it is called, and a node sends in the order of
+        the calls. A message with a higher number therefore left later.
+        """
+        return self._sequence[topic]
+
     async def publish_status(self, **fields: Any) -> int:
         """Publish a status message now. ``fields`` override the periodic ones."""
         return await self.publish(Topic.STATUS, self._status_payload(fields))

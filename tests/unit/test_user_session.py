@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 
 import pytest
 
 from common.errors import ChannelClosed, ConfigError
-from common.mesh import MeshMessage
+from common.mesh import MeshMessage, MeshTimings
 from common.protocol import ConnectRobot, Hello, Welcome
 from common.teleop import (
     EVENT_COMMAND_EXECUTED,
@@ -19,7 +20,7 @@ from common.teleop import (
 )
 from common.topics import Role, Topic
 from tests.harness import CloudEnd, HarnessSession, MemberHarness
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import FAST, QUICK_LOSS, ROBOT_ID, eventually
 from user.client import UserClient
 from user.config import UserConfig
 from user.session import (
@@ -34,6 +35,13 @@ from user.session import (
     SessionNotReady,
     UserSession,
 )
+
+# For a wait that a test expects to end by itself. A slow machine must not turn it into a
+# failure, so it is long. A test that wants a timeout to expire passes its own short value.
+PATIENT = 10.0
+# How long a stop waits in a test that counts the repeats of a stop nobody confirms. It
+# leaves room for many repeats, so a machine that pauses for a moment still sends two.
+UNANSWERED = 0.5
 
 
 @dataclass
@@ -59,17 +67,18 @@ class _RobotState:
 async def _open_active_session(
     *,
     command_ttl: float = 0.15,
-    arm_wait_timeout: float = 0.15,
+    timings: MeshTimings = FAST,
+    arm_wait_timeout: float = PATIENT,
     stop_retry_interval: float = 0.03,
-    stop_confirm_timeout: float = 0.15,
+    stop_confirm_timeout: float = PATIENT,
     armed: bool = True,
     epoch: int = 1,
 ) -> tuple[MemberHarness, UserClient, CloudEnd, HarnessSession, UserSession, _RobotState]:
-    harness = MemberHarness(Role.USER, command_ttl=command_ttl)
+    harness = MemberHarness(Role.USER, command_ttl=command_ttl, timings=timings)
     config = UserConfig(
         user_id="alice",
-        request_timeout=0.5,
-        connect_timeout=1.0,
+        request_timeout=PATIENT,
+        connect_timeout=PATIENT,
         arm_wait_timeout=arm_wait_timeout,
         stop_retry_interval=stop_retry_interval,
         stop_confirm_timeout=stop_confirm_timeout,
@@ -186,9 +195,7 @@ async def test_changing_direction_replaces_intent_renewals() -> None:
 
 
 async def test_stop_clears_intent_and_confirms_idle() -> None:
-    harness, client, cloud, hs, session, state = await _open_active_session(
-        command_ttl=0.12, stop_retry_interval=0.03, stop_confirm_timeout=0.3
-    )
+    harness, client, cloud, hs, session, state = await _open_active_session(command_ttl=0.12)
     try:
         await session.drive("forward")
         state.moving = True
@@ -221,7 +228,7 @@ async def test_an_idle_status_from_before_the_motion_does_not_confirm_a_stop() -
     # The robot reported idle, then began to move. That report reaches the operator after
     # the stop was sent, and the stop itself is lost. Nothing confirms the stop.
     harness, client, cloud, hs, session, state = await _open_active_session(
-        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=0.12
+        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=UNANSWERED
     )
     try:
         await session.drive("forward")
@@ -239,9 +246,7 @@ async def test_an_idle_status_from_before_the_motion_does_not_confirm_a_stop() -
 
 
 async def test_a_stop_is_confirmed_only_by_the_report_of_one_of_its_own_commands() -> None:
-    harness, client, cloud, hs, session, _ = await _open_active_session(
-        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=0.5
-    )
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.3)
     try:
         hs.answer_stops()
         assert await session.stop() is True
@@ -273,7 +278,7 @@ async def test_a_stop_is_confirmed_only_by_the_report_of_one_of_its_own_commands
 
 async def test_stop_retries_while_moving_and_times_out_returning_false() -> None:
     harness, client, cloud, hs, session, state = await _open_active_session(
-        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=0.11
+        command_ttl=0.3, stop_retry_interval=0.03, stop_confirm_timeout=UNANSWERED
     )
     try:
         state.moving = True
@@ -446,9 +451,7 @@ async def test_say_publishes_note_to_player_and_validates_length() -> None:
 
 
 async def test_drive_waits_for_arm_and_rejects_inactive_or_closed_session() -> None:
-    harness, client, cloud, hs, session, state = await _open_active_session(
-        arm_wait_timeout=0.3, armed=False
-    )
+    harness, client, cloud, hs, session, state = await _open_active_session(armed=False)
     try:
 
         async def _arm_soon() -> None:
@@ -511,10 +514,9 @@ async def test_drive_refused_before_session_active() -> None:
 
 
 async def test_a_stop_that_overtakes_a_waiting_drive_wins() -> None:
-    harness, client, _cloud, hs, session, state = await _open_active_session(
-        arm_wait_timeout=2.0, armed=False
-    )
+    harness, client, cloud, hs, session, state = await _open_active_session(armed=False)
     try:
+        hs.answer_stops()
         driving = asyncio.create_task(session.drive("forward"))
         await asyncio.sleep(0.02)  # drive() now waits for the robot to report armed
         stopping = asyncio.create_task(session.stop())  # the operator changed their mind
@@ -523,27 +525,25 @@ async def test_a_stop_that_overtakes_a_waiting_drive_wins() -> None:
         await hs.robot.publish_status()
         with pytest.raises(SessionNotReady, match="replaced this one"):
             await driving
-        await stopping
+        assert await stopping is True
         assert session.intent is None
         await asyncio.sleep(0.05)
         commands = [p.get("command") for p in hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)]
         assert "stop" in commands
         assert "forward" not in commands  # the robot never hears the request that lost
     finally:
-        await client.close()
-        await harness.close()
+        await _shut(harness, client, cloud, hs)
 
 
 async def test_a_lease_length_that_cannot_work_is_refused() -> None:
-    harness, client, _cloud, hs, _session, _state = await _open_active_session()
+    harness, client, cloud, hs, _session, _state = await _open_active_session()
     try:
         for ttl in (0.0, -1.0, float("nan"), float("inf")):
             # The constructor refuses before it touches the mesh, so any mesh will do here.
             with pytest.raises(ConfigError):
                 UserSession(hs.player, command_ttl=ttl)
     finally:
-        await client.close()
-        await harness.close()
+        await _shut(harness, client, cloud, hs)
 
 
 async def _shut(
@@ -626,8 +626,81 @@ async def test_a_drive_that_is_cancelled_on_its_way_out_leaves_a_stop_owed() -> 
         await _shut(harness, client, cloud, hs)
 
 
+def _hold_motion_commands(session: UserSession) -> asyncio.Event:
+    """Make the transport hold every motion command for ever. The event tells when one waits.
+
+    The mesh has numbered the command by then, as it has with a socket that cannot send yet.
+    """
+    node = session._mesh._node
+    send = node.publish
+    waiting = asyncio.Event()
+
+    async def publish(topic: str, header: bytes, payload: bytes) -> None:
+        if topic.endswith("/command") and json.loads(payload)["command"] != "stop":
+            waiting.set()
+            await asyncio.Event().wait()
+        await send(topic, header, payload)
+
+    node.publish = publish  # type: ignore[method-assign]
+    return waiting
+
+
+async def test_a_confirmed_stop_settles_a_drive_that_was_cancelled_on_its_way_out() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        command_ttl=0.3, stop_confirm_timeout=10.0
+    )
+    try:
+        hs.answer_stops()
+        waiting = _hold_motion_commands(session)
+        driving = asyncio.create_task(session.drive("forward"))
+        await asyncio.wait_for(waiting.wait(), 10.0)
+        driving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await driving
+        assert session.stop_owed  # nobody knows whether the command left
+
+        # This stop left after the command, so its confirmation answers for it.
+        assert await session.stop() is True
+        assert not session.stop_owed
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_stop_settles_the_renewal_that_it_cancelled_on_its_way_out() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        command_ttl=0.09, stop_confirm_timeout=10.0
+    )
+    try:
+        hs.answer_stops()
+        await session.drive("forward")
+        waiting = _hold_motion_commands(session)
+        await asyncio.wait_for(waiting.wait(), 10.0)  # the first renewal is on its way
+        assert await session.stop() is True
+        assert not session.stop_owed
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_drive_that_follows_a_stop_is_a_new_order_and_owes_a_stop_again() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        command_ttl=0.3, stop_retry_interval=10.0, stop_confirm_timeout=10.0
+    )
+    try:
+        hs.robot.on(Topic.COMMAND, hs.inbox[Role.ROBOT].messages.append)
+        stopping = asyncio.create_task(session.stop())
+        await eventually(lambda: len(_stops(hs)) == 1, what="the stop command")
+        await session.drive("forward")  # the latest request wins
+        await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=_stops(hs)[0].seq)
+        assert await stopping is True  # the robot executed this stop
+        assert session.stop_owed  # and may be moving again on the later order
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
 async def test_a_robot_that_returns_must_report_before_a_drive_trusts_its_state() -> None:
-    harness, client, cloud, hs, session, state = await _open_active_session(command_ttl=0.3)
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=0.3, timings=QUICK_LOSS
+    )
     try:
         events: list[SessionEvent] = []
         session.add_listener(events.append)

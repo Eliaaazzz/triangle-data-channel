@@ -53,21 +53,29 @@ class _RobotHolder:
         )
 
 
+# For a wait that a test expects to end by itself. A slow machine must not turn it into a
+# failure, so it is long. A test that wants a timeout to expire passes its own short value.
+PATIENT = 10.0
+# How long a stop waits in the tests whose robot never confirms one.
+UNCONFIRMED = 0.2
+
+
 def _fast_config(
     *,
     user_id: str = "alice",
     token: str | None = None,
-    request_timeout: float = 0.5,
-    connect_timeout: float = 1.0,
+    request_timeout: float = PATIENT,
+    connect_timeout: float = PATIENT,
+    stop_confirm_timeout: float = PATIENT,
 ) -> UserConfig:
     return UserConfig(
         user_id=user_id,
         token=token,
         request_timeout=request_timeout,
         connect_timeout=connect_timeout,
-        arm_wait_timeout=0.3,
+        arm_wait_timeout=PATIENT,
         stop_retry_interval=0.03,
-        stop_confirm_timeout=0.2,
+        stop_confirm_timeout=stop_confirm_timeout,
     )
 
 
@@ -600,6 +608,8 @@ async def test_cancelling_a_connect_closes_the_client_and_leaves_nothing_half_bu
         )
         assert harness.network.node_count == 3
         connecting.cancel()
+        request = await cloud.expect(DisconnectRobot)
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
         with pytest.raises(asyncio.CancelledError):
             await connecting
         # Closing the control connection is what makes the cloud service drop its half.
@@ -615,7 +625,9 @@ async def test_cancelling_a_connect_closes_the_client_and_leaves_nothing_half_bu
 
 async def test_disconnect_reports_a_stop_the_robot_never_confirmed() -> None:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
-    client, cloud, hello = await _start_client(harness)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
     try:
         harness_session, user_session = await _connect_session(
             harness, client, cloud, hello.public_key
@@ -642,7 +654,9 @@ async def test_disconnect_reports_a_stop_the_robot_never_confirmed() -> None:
 
 async def test_disconnect_repeats_a_stop_the_robot_has_not_confirmed() -> None:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
-    client, cloud, hello = await _start_client(harness)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
     try:
         harness_session, user_session = await _connect_session(
             harness, client, cloud, hello.public_key
@@ -680,7 +694,9 @@ async def test_an_unconfirmed_stop_is_reported_even_when_ending_the_session_fail
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
-    client, cloud, hello = await _start_client(harness)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
     try:
         harness_session, user_session = await _connect_session(
             harness, client, cloud, hello.public_key
@@ -723,7 +739,9 @@ async def test_close_says_when_it_ends_a_session_without_a_confirmed_stop(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
-    client, cloud, hello = await _start_client(harness)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
     try:
         harness_session, user_session = await _connect_session(
             harness, client, cloud, hello.public_key

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,9 +41,6 @@ from user.config import (
 
 MAX_NOTE_CHARS = 1000
 RENEWAL_DIVISOR = 3.0
-# Stands for the number of a motion command whose publish call was cancelled: nobody knows
-# whether it left, and no stop that was sent before it can answer for it.
-_NUMBER_UNKNOWN = sys.maxsize
 
 EVENT_MOTION_CANCELLED = "motion_cancelled"
 EVENT_PEER_LOST = "peer_lost"
@@ -109,6 +105,9 @@ class UserSession:
         self._close_reason: str | None = None
         self._closed_event = asyncio.Event()
         self._robot: RobotStatus | None = None
+        # What the last status of the robot said. Unlike ``_robot`` it survives a loss of the
+        # robot: whoever ends the session must still ask a robot last seen moving to stop.
+        self._last_seen_moving = False
         # The number of the last stop command the robot reported as executed, standing still.
         self._stop_executed: int | None = None
         # Commands are numbered in the order they leave. This is the number of the last
@@ -146,6 +145,11 @@ class UserSession:
     @property
     def robot(self) -> RobotStatus | None:
         return self._robot
+
+    @property
+    def last_seen_moving(self) -> bool:
+        """True when the last status of the robot said it was moving, also after its loss."""
+        return self._last_seen_moving
 
     @property
     def intent(self) -> Command | None:
@@ -256,6 +260,9 @@ class UserSession:
         published it before the motion began. Return False if the session closed, or if no
         confirmation arrived within ``stop_confirm_timeout``: the robot may still be moving
         then, for at most the rest of its motion lease.
+
+        A ``drive()`` that is called while this call waits is a newer order. The result
+        still says whether the robot executed the stop, and ``stop_owed`` is true again.
         """
         # Clear intent before any await so renewals stop immediately.
         self._clear_intent()
@@ -310,6 +317,7 @@ class UserSession:
         if status is None:
             return
         self._robot = status
+        self._last_seen_moving = status.moving
         if (
             status.event == EVENT_COMMAND_EXECUTED
             and status.command == STOP
@@ -414,13 +422,17 @@ class UserSession:
 
     async def _publish_motion(self, payload: dict[str, Any]) -> int:
         """Publish a motion command and note that the robot may be moving from now on."""
+        # The mesh numbers a command when publish() is called. This is the number of the
+        # command below, also when the call never returns.
+        number = self._mesh.last_sequence(Topic.COMMAND) + 1
         try:
             seq = await self._mesh.publish(Topic.COMMAND, payload)
         except MeshError:
             raise  # refused before anything left
         except BaseException:
-            # Cancelled on the way out: the command may have left.
-            self._motion_sent = _NUMBER_UNKNOWN
+            # Cancelled on the way out: nobody knows whether the command left. A stop that
+            # is published from now on carries a higher number and answers for it.
+            self._motion_sent = max(self._motion_sent, number)
             raise
         self._motion_sent = max(self._motion_sent, seq)
         return seq

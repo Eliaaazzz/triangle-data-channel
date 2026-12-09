@@ -97,12 +97,25 @@ class Console:
         stream.flush()
 
 
+STOP_UNCONFIRMED = "STOP NOT CONFIRMED: the robot did not report a stop as executed."
+
+
 def stop_unconfirmed_text(session: UserSession) -> str:
     """What the operator must know when the robot did not report a stop as executed."""
     return (
-        "STOP NOT CONFIRMED: the robot did not report the stop as executed. "
-        f"Without renewals its motion lease ends within {session.command_ttl:g} s."
+        f"{STOP_UNCONFIRMED} Without renewals its motion lease ends within "
+        f"{session.command_ttl:g} s."
     )
+
+
+@dataclasses.dataclass
+class Outcome:
+    """What a run learned that its exit code must report, also when it was interrupted.
+
+    ``run`` fills it in while it ends, so ``main`` can read it after ``asyncio.run`` raised.
+    """
+
+    stop_unconfirmed: bool = False
 
 
 def format_robot_row(robot: RobotInfo) -> str:
@@ -406,8 +419,9 @@ async def run(
     connect: Connector,
     console: Console,
     lines: AsyncIterator[str] | None = None,
+    outcome: Outcome | None = None,
 ) -> int:
-    """Execute the parsed CLI command using injected transport, connector, and console."""
+    """Run the parsed command. ``outcome`` learns of a stop left unconfirmed, also on Ctrl+C."""
     try:
         config = UserConfig.from_args(args)
         if args.command == "connect":
@@ -445,6 +459,8 @@ async def run(
         return EXIT_CLOUD_ERROR
     finally:
         await client.close()
+        if outcome is not None and client.stop_unconfirmed:
+            outcome.stop_unconfirmed = True
 
 
 async def _run_list(client: UserClient, console: Console, *, as_json: bool) -> int:
@@ -489,12 +505,23 @@ async def _run_connect(
     finally:
         if stdin_source is not None:
             stdin_source.close()
-    # Leaving ends the session. A robot that was moving must confirm the stop first, and a
-    # script that drives it learns from the exit code when it did not.
-    if code == EXIT_OK and not await client.disconnect():
-        console.write(stop_unconfirmed_text(session))
-        return EXIT_STOP_UNCONFIRMED
-    return code
+    if code != EXIT_OK:
+        return code
+    return await _leave(client, session, console)
+
+
+async def _leave(client: UserClient, session: UserSession, console: Console) -> int:
+    """End the session after the operator's last line and return the exit code.
+
+    A robot that was moving must confirm the stop first, and a script that drives it learns
+    from the exit code when it did not. A session that ended by itself a moment ago counts
+    too: nobody asked its robot to stop.
+    """
+    confirmed = await client.disconnect()
+    if confirmed and not session.stop_owed:
+        return EXIT_OK
+    console.write(stop_unconfirmed_text(session))
+    return EXIT_STOP_UNCONFIRMED
 
 
 async def _next_line(line_iter: AsyncIterator[str]) -> str:
@@ -522,15 +549,17 @@ async def _process_session_lines(
                 next_task.cancel()
                 await asyncio.gather(next_task, return_exceptions=True)
                 return EXIT_CONNECTION_LOST
+            # The session can end in the turn of the loop in which a line arrives. The
+            # check comes first on every path, so the last line never hides that end.
             try:
                 line = next_task.result()
             except StopAsyncIteration:
-                return EXIT_OK
+                return EXIT_CONNECTION_LOST if session.closed else EXIT_OK
             keep_going = await interpreter.execute(line)
-            if not keep_going:
-                return EXIT_OK
             if session.closed:
                 return EXIT_CONNECTION_LOST
+            if not keep_going:
+                return EXIT_OK
     finally:
         closed_task.cancel()
         await asyncio.gather(closed_task, return_exceptions=True)
@@ -554,7 +583,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         console.write(f"Configuration error: {exc}")
         return EXIT_CONFIG_ERROR
+    outcome = Outcome()
     try:
-        return asyncio.run(run(args, transport=transport, connect=connect, console=console))
+        return asyncio.run(
+            run(args, transport=transport, connect=connect, console=console, outcome=outcome)
+        )
     except KeyboardInterrupt:
+        # The robot's program gives the same rule: a stop in doubt outranks the interrupt.
+        if outcome.stop_unconfirmed:
+            console.write(f"{STOP_UNCONFIRMED} Its motion lease ends by itself.")
+            return EXIT_STOP_UNCONFIRMED
         return EXIT_INTERRUPTED

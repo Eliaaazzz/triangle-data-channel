@@ -64,6 +64,8 @@ class PubSubNode(ABC):
     async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
         """Send one message to every connected subscriber of ``topic``. Best effort.
 
+        A subscriber receives the messages of one node in the order of the calls, also
+        when a call has not returned before the next one begins.
         Raise ``MessageTooLarge`` if a frame exceeds the transport's limit.
         """
 

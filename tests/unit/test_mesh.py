@@ -17,6 +17,7 @@ from common.pubsub.memory import MemoryNetwork
 from common.topics import Role, Topic, topic_name
 from tests.helpers import (
     FAST,
+    QUICK_LOSS,
     ROBOT_ID,
     SESSION_ID,
     GatedCloseTransport,
@@ -138,6 +139,15 @@ async def test_sequence_numbers_are_per_topic(trio: Trio) -> None:
 # ------------------------------------------------------- validation on the receive path
 
 
+async def test_the_last_number_of_a_topic_can_be_read_before_the_next_publish(trio: Trio) -> None:
+    assert trio.user.last_sequence(Topic.COMMAND) == 0
+    first = await trio.user.publish(Topic.COMMAND, {"command": "stop"})
+    second = await trio.user.publish(Topic.COMMAND, {"command": "stop"})
+    assert (first, second) == (1, 2)
+    assert trio.user.last_sequence(Topic.COMMAND) == 2
+    assert trio.user.last_sequence(Topic.SENSOR) == 0  # every topic counts by itself
+
+
 async def test_frame_whose_header_names_another_sender_is_dropped(trio: Trio) -> None:
     """The link identifies the sender. A member cannot speak for another member."""
     before = trio.robot.stats.dropped
@@ -242,7 +252,7 @@ async def test_readiness_needs_both_directions_of_every_link(network: MemoryNetw
 
 
 async def test_silent_peer_is_declared_lost_then_recovers(network: MemoryNetwork) -> None:
-    trio = await start_trio(network.transport(), timings=FAST)
+    trio = await start_trio(network.transport(), timings=QUICK_LOSS)
     lost: list[Role] = []
     back: list[Role] = []
     trio.user.on_peer_lost(lost.append)

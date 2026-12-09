@@ -71,6 +71,7 @@ class UserClient:
         self._started = False
         self._connecting = False
         self._closed = False
+        self._stop_unconfirmed = False
         self._closed_event = asyncio.Event()
 
     # ------------------------------------------------------------------ properties
@@ -88,6 +89,14 @@ class UserClient:
             and not self._control.is_closed
         )
 
+    @property
+    def stop_unconfirmed(self) -> bool:
+        """True when ``close()`` ended a session whose robot did not confirm a stop.
+
+        A program that is interrupted learns from this what its exit code must say.
+        """
+        return self._stop_unconfirmed
+
     async def wait_closed(self) -> None:
         """Return once the control channel is closed and local teardown finishes."""
         await self._closed_event.wait()
@@ -99,6 +108,10 @@ class UserClient:
         if self._started or self._closed:
             raise MeshError("user client was already started")
         channel = await self._connect()
+        if self._closed:
+            # close() ran while the connection was being opened: nobody will release it.
+            await channel.close()
+            raise ChannelClosed("the client was closed while it connected")
         self._control = ControlClient(channel, on_push=self._on_push, logger=self._logger)
         self._participant = MeshParticipant(
             role=Role.USER,
@@ -157,14 +170,19 @@ class UserClient:
 
     async def _leave_session(self) -> None:
         """End the session in order while the cloud service can still be told."""
-        if self._session is None or self._control is None or self._control.is_closed:
+        session = self._session
+        if session is None:
+            return
+        if self._control is None or self._control.is_closed:
+            self._stop_unconfirmed = session.stop_owed
             return
         try:
             stopped = await self.disconnect()
         except Exception as exc:
             self._logger.warning("disconnect during close failed: %s", exc)
-            return
+            stopped = not session.stop_owed
         if not stopped:
+            self._stop_unconfirmed = True
             self._logger.warning(
                 "the session is closed, and the robot did not confirm the stop: "
                 "it may move until its motion lease ends"
@@ -265,26 +283,30 @@ class UserClient:
     async def disconnect(self) -> bool:
         """Stop the robot if it may be moving and end the current session.
 
-        Return False if a stop was needed and the robot did not confirm it. That answer
-        comes first: if the request to end the session fails as well, the failure is logged
-        and the result is still False. Without a session this does nothing and returns True.
+        Return False if a stop was needed and the robot did not confirm it, and also when a
+        motion command of this session went out after the stop, for instance from another
+        task. That answer comes first: if the request to end the session fails as well, the
+        failure is logged and the result is still False. Without a session this does
+        nothing and returns True.
+
+        A robot last seen moving is asked to stop, also when it moves on its own and also
+        after its loss: the link towards it may still work.
         """
         session = self._session
         if session is None:
             return True
         stopped = True
-        robot = session.robot
-        if session.stop_owed or (robot is not None and robot.moving):
+        if session.stop_owed or session.last_seen_moving:
             stopped = await session.stop()
         if self._session is not session:
-            return stopped
+            return stopped and not session.stop_owed
         try:
             await self._end_session(session)
         except MeshError as exc:
             if stopped:
                 raise
             self._logger.warning("ending the session failed after an unconfirmed stop: %s", exc)
-        return stopped
+        return stopped and not session.stop_owed
 
     async def _end_session(self, session: UserSession) -> None:
         """Tell the cloud service that the session is over, and release it here."""

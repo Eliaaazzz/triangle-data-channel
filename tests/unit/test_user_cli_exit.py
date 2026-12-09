@@ -1,0 +1,161 @@
+"""Unit tests for the exit code of ``user.cli`` when a session ends as the operator leaves."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+from collections.abc import AsyncIterator
+from typing import cast
+
+import pytest
+
+from common.protocol import (
+    ConnectRobot,
+    Disconnected,
+    DisconnectRobot,
+    Hello,
+    SessionClosed,
+    Welcome,
+)
+from common.topics import Role, Topic
+from tests.harness import MemberHarness
+from tests.helpers import ROBOT_ID, eventually
+from tests.unit.test_user_cli import _make_session, _RecordingConsole, _RobotState
+from user import cli
+from user.cli import (
+    EXIT_CONNECTION_LOST,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_STOP_UNCONFIRMED,
+    Console,
+    Outcome,
+    _leave,
+    _process_session_lines,
+    build_parser,
+    run,
+    stop_unconfirmed_text,
+)
+from user.session import UserSession
+
+WAIT = 10.0
+
+
+class _SessionThatEnds:
+    """Stands for a session that ends in the turn of the loop in which a line arrives.
+
+    ``closed`` is true by then, and the task that waits in ``wait_closed`` has not run yet.
+    """
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def wait_closed(self) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+
+@pytest.mark.parametrize("last_line", ["quit", None])
+async def test_a_session_that_ends_as_the_last_line_arrives_is_a_lost_connection(
+    last_line: str | None,
+) -> None:
+    session = _SessionThatEnds()
+
+    async def lines() -> AsyncIterator[str]:
+        session.closed = True
+        if last_line is not None:
+            yield last_line
+
+    code = await _process_session_lines(cast(UserSession, session), Console(io.StringIO()), lines())
+    assert code == EXIT_CONNECTION_LOST
+
+
+async def test_leaving_a_session_that_ended_under_a_moving_robot_is_an_error_exit() -> None:
+    harness, client, cloud, hs, session, _ = await _make_session()
+    console = _RecordingConsole()
+    try:
+        await session.drive("forward")
+        # The session ends by itself before the operator's client could ask for a stop.
+        await cloud.send(SessionClosed(session_id=session.session_id, reason="robot_lost"))
+        await asyncio.wait_for(session.wait_closed(), WAIT)
+        assert await _leave(client, session, console) == EXIT_STOP_UNCONFIRMED
+        assert console.lines == [stop_unconfirmed_text(session)]
+        assert console.lines[0] == (
+            "STOP NOT CONFIRMED: the robot did not report a stop as executed. "
+            "Without renewals its motion lease ends within 0.3 s."
+        )
+    finally:
+        await hs.close()
+        await client.close()
+        await harness.close()
+
+
+async def test_leaving_a_session_that_ended_after_a_confirmed_stop_is_a_clean_exit() -> None:
+    harness, client, cloud, hs, session, _ = await _make_session()
+    console = _RecordingConsole()
+    try:
+        await session.drive("forward")
+        assert await session.stop() is True
+        await cloud.send(SessionClosed(session_id=session.session_id, reason="robot_lost"))
+        await asyncio.wait_for(session.wait_closed(), WAIT)
+        assert await _leave(client, session, console) == EXIT_OK
+        assert console.lines == []
+    finally:
+        await hs.close()
+        await client.close()
+        await harness.close()
+
+
+async def test_an_interrupted_session_records_the_stop_that_nobody_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MESH_STOP_CONFIRM_TIMEOUT", "0.1")
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    args = build_parser().parse_args(["connect", ROBOT_ID, "--quiet"])
+
+    async def lines() -> AsyncIterator[str]:
+        yield "forward"
+        await asyncio.Event().wait()  # the operator types nothing more
+
+    outcome = Outcome()
+    running = asyncio.create_task(
+        run(
+            args,
+            transport=harness.transport,
+            connect=harness.connect,
+            console=_RecordingConsole(),
+            lines=lines(),
+            outcome=outcome,
+        )
+    )
+    cloud = await harness.accept()
+    hello = await cloud.expect(Hello)
+    await cloud.send(Welcome(user_id=hello.user_id))
+    request = await cloud.expect(ConnectRobot)
+    hs = await harness.open_session(cloud, public_key=hello.public_key, req_id=request.req_id)
+    hs.robot.set_status_provider(_RobotState(moving=True).fields)  # it never answers a stop
+    await hs.robot.publish_status()
+    commands = hs.inbox[Role.ROBOT].payloads
+    await eventually(lambda: any(c["command"] == "forward" for c in commands(Topic.COMMAND)))
+
+    running.cancel()  # what asyncio.run does to the main task when the operator presses Ctrl+C
+    leaving = await cloud.expect(DisconnectRobot)
+    await cloud.send(Disconnected(req_id=leaving.req_id, session_id=leaving.session_id))
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert outcome.stop_unconfirmed
+    assert {"command": "stop"} in commands(Topic.COMMAND)
+    await harness.close()
+
+
+@pytest.mark.parametrize(
+    ("unconfirmed", "code"), [(True, EXIT_STOP_UNCONFIRMED), (False, EXIT_INTERRUPTED)]
+)
+def test_an_unconfirmed_stop_outranks_the_interrupt_in_the_exit_code(
+    monkeypatch: pytest.MonkeyPatch, unconfirmed: bool, code: int
+) -> None:
+    async def interrupted(*args: object, outcome: Outcome, **settings: object) -> int:
+        outcome.stop_unconfirmed = unconfirmed
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run", interrupted)
+    assert cli.main(["list"]) == code

@@ -90,17 +90,24 @@ class _RobotState:
         )
 
 
-async def _make_session() -> tuple[
-    MemberHarness, UserClient, CloudEnd, HarnessSession, UserSession, _RobotState
-]:
+# For a wait that a test expects to end by itself. A slow machine must not turn it into a
+# failure, so it is long. A test that wants a timeout to expire passes its own short value.
+PATIENT = 10.0
+# How long a stop waits in the tests whose robot never confirms one.
+UNCONFIRMED = 0.08
+
+
+async def _make_session(
+    stop_confirm_timeout: float = PATIENT,
+) -> tuple[MemberHarness, UserClient, CloudEnd, HarnessSession, UserSession, _RobotState]:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
     config = UserConfig(
         user_id="alice",
-        request_timeout=0.5,
-        connect_timeout=1.0,
-        arm_wait_timeout=0.1,
+        request_timeout=PATIENT,
+        connect_timeout=PATIENT,
+        arm_wait_timeout=PATIENT,
         stop_retry_interval=0.02,
-        stop_confirm_timeout=0.08,
+        stop_confirm_timeout=stop_confirm_timeout,
     )
     client = UserClient(config, transport=harness.transport, connect=harness.connect)
     start_task = asyncio.create_task(client.start())
@@ -332,14 +339,19 @@ async def test_stop_reports_when_the_robot_confirms_idle(
     assert "confirmed idle" in interpreter_env.console.lines[-1]
 
 
-async def test_stop_warns_when_the_robot_stays_moving(
-    interpreter_env: _InterpreterEnv,
-) -> None:
-    interpreter_env.state.moving = True
-    await interpreter_env.hs.robot.publish_status()
-    assert await interpreter_env.interp.execute("stop") is True
-    assert interpreter_env.console.lines[-1].startswith("STOP NOT CONFIRMED")
-    assert "0.3 s" in interpreter_env.console.lines[-1]  # the lease that bounds the motion
+async def test_stop_warns_when_the_robot_stays_moving() -> None:
+    harness, client, cloud, hs, session, state = await _make_session(UNCONFIRMED)
+    console = _RecordingConsole()
+    try:
+        state.moving = True
+        await hs.robot.publish_status()
+        assert await CommandInterpreter(session, console).execute("stop") is True
+        assert console.lines[-1].startswith("STOP NOT CONFIRMED")
+        assert "0.3 s" in console.lines[-1]  # the lease that bounds the motion
+    finally:
+        await harness.close_session(cloud, hs)
+        await client.close()
+        await harness.close()
 
 
 async def test_unknown_command_prints_an_error(interpreter_env: _InterpreterEnv) -> None:
@@ -569,7 +581,7 @@ def test_the_console_never_passes_control_characters_to_the_terminal() -> None:
 
 
 async def test_status_shows_a_fault_and_stop_tells_a_closed_session_apart() -> None:
-    harness, client, cloud, hs, session, state = await _make_session()
+    harness, client, cloud, hs, session, state = await _make_session(UNCONFIRMED)
     console = _RecordingConsole()
     interp = CommandInterpreter(session, console)
     try:

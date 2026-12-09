@@ -14,7 +14,7 @@ from user.config import UserConfig
 
 
 def _client(harness: MemberHarness) -> UserClient:
-    config = UserConfig(user_id="alice", request_timeout=0.5)
+    config = UserConfig(user_id="alice", request_timeout=10.0)
     return UserClient(config, transport=harness.transport, connect=harness.connect)
 
 
