@@ -14,7 +14,7 @@ from common.config import ClientNetworkConfig
 from common.errors import ConfigError
 from robot import __main__ as cli
 from robot.agent import RegistrationRejected
-from robot.config import BackoffPolicy, RobotConfig
+from robot.config import BackoffPolicy, RobotConfig, build_parser
 from robot.jetbot import HISTORY_LIMIT, FakeJetBot, Motor, RobotDriver
 from robot.sensor import SimulatedSensor
 from tests.helpers import ROBOT_ID
@@ -240,8 +240,16 @@ def test_invalid_backoff_is_rejected(settings: dict[str, float]) -> None:
         BackoffPolicy(**settings)
 
 
-def test_main_returns_config_error_without_connecting() -> None:
-    assert cli.main(["--robot-id", "/bad"]) == 2
+def test_main_returns_config_error_without_connecting(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    setup = Mock()
+    monkeypatch.setattr(cli, "setup_logging", setup)
+    with caplog.at_level(logging.ERROR, logger="robot"):
+        assert cli.main(["--robot-id", "/bad"]) == 2
+    # The message leaves through the configured log format, like every other line.
+    setup.assert_called_once_with()
+    assert "robot id" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -260,3 +268,7 @@ def test_main_closes_agent_on_exit(
     monkeypatch.setattr(cli, "setup_logging", Mock())
     assert cli.main(["--robot-id", ROBOT_ID]) == code
     agent.close.assert_awaited_once()
+
+
+def test_the_help_names_the_setting_that_has_no_flag() -> None:
+    assert "MESH_TOKEN" in build_parser().format_help()

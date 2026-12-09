@@ -11,6 +11,7 @@ import argparse
 import ipaddress
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -64,6 +65,14 @@ def env_bool(name: str, default: bool) -> bool:
     if lowered in _FALSE:
         return False
     raise ConfigError(f"{ENV_PREFIX}{name} must be a boolean, got {raw!r}")
+
+
+def environment_help(settings: Mapping[str, str]) -> str:
+    """Text for the end of a ``--help``: the settings that have no flag, by variable name."""
+    width = max(len(name) for name in settings)
+    lines = ["settings without a flag (environment only):"]
+    lines += [f"  {name:<{width}}  {text}" for name, text in settings.items()]
+    return "\n".join(lines)
 
 
 def require_positive(name: str, value: float) -> float:

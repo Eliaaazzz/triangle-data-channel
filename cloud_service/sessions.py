@@ -86,7 +86,7 @@ class Session:
     session_id: str
     robot_id: str
     user_id: str
-    player_token: str
+    player_token: str = field(repr=False)
     created_at: float
     failure: asyncio.Future[CloudError]
     state: SessionState = SessionState.SETUP

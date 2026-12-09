@@ -39,6 +39,22 @@ _TIMINGS = {
     "stop_retry_interval": DEFAULT_STOP_RETRY_INTERVAL,
     "stop_confirm_timeout": DEFAULT_STOP_CONFIRM_TIMEOUT,
 }
+_TIMING_HELP = {
+    "request_timeout": "seconds to wait for an answer from the cloud service",
+    "connect_timeout": "seconds to wait for a session to become active",
+    "arm_wait_timeout": "seconds a drive command waits for the robot to report armed",
+    "stop_retry_interval": "seconds between repeats of a stop the robot has not confirmed",
+    "stop_confirm_timeout": "seconds to wait for the robot to confirm a stop",
+}
+# The settings of this program that have no flag.
+ENVIRONMENT_ONLY = {
+    f"{ENV_PREFIX}TOKEN": "this operator's token. A secret never travels on a command line",
+    f"{ENV_PREFIX}QUIET_HEARTBEATS": "1 hides the periodic status heartbeats, like --quiet",
+    **{
+        f"{ENV_PREFIX}{name.upper()}": f"{text} (default {_TIMINGS[name]:g})"
+        for name, text in _TIMING_HELP.items()
+    },
+}
 
 
 def _validate_positive_finite(name: str, value: float) -> float:

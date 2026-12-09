@@ -15,6 +15,7 @@ from common.config import (
     env_bool,
     env_float,
     env_str,
+    environment_help,
     network_config_from_args,
     require_positive,
 )
@@ -25,6 +26,10 @@ from robot.sensor import DEFAULT_NOISE, DEFAULT_VALUE
 
 DEFAULT_TICK = 0.05
 DEFAULT_SPEED = 0.5
+# The settings of this program that have no flag.
+ENVIRONMENT_ONLY = {
+    f"{ENV_PREFIX}TOKEN": "this robot's token. A secret never travels on a command line",
+}
 # The longest motion lease this robot accepts from a session offer, in seconds. The cloud
 # service proposes the lease. The robot is the one that moves, so it has the last word.
 DEFAULT_MAX_COMMAND_TTL = 10.0
@@ -100,45 +105,13 @@ class RobotConfig:
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> RobotConfig:
-        parser = argparse.ArgumentParser(
-            prog="python -m robot", description="Run a Robot in the teleoperation mesh."
-        )
-        parser.add_argument(
-            "--robot-id",
-            default=env_str("ROBOT_ID"),
-            help=f"unique id of this robot (env {ENV_PREFIX}ROBOT_ID)",
-        )
-        parser.add_argument(
-            "--quiet",
-            action="store_true",
-            default=env_bool("QUIET_HEARTBEATS", False),
-            help="do not print the periodic status heartbeats of the peers "
-            f"(env {ENV_PREFIX}QUIET_HEARTBEATS)",
-        )
-        settings = {
-            "sensor_interval": "seconds between sensor samples",
-            "sensor_value": "the reading the simulated sensor reports",
-            "sensor_noise": "largest random offset added to each reading",
-            "default_speed": "motor speed for commands that carry none, in (0, 1]",
-            "duplicate_grace": "seconds to keep retrying while the cloud service still holds "
-            "an older registration of this id; keep it above the cloud's heartbeat timeout",
-            "max_command_ttl": "longest motion lease, in seconds, this robot accepts from a "
-            "session offer",
-        }
-        for name, text in settings.items():
-            parser.add_argument(
-                "--" + name.replace("_", "-"),
-                type=float,
-                help=f"{text} (env {ENV_PREFIX}{name.upper()}, default {getattr(cls, name)})",
-            )
-        add_network_arguments(parser)
-        args = parser.parse_args(argv)
+        args = build_parser().parse_args(argv)
         if not args.robot_id:
             raise ConfigError(
                 f"a robot id is required: pass --robot-id or set {ENV_PREFIX}ROBOT_ID"
             )
         values = {}
-        for name in settings:
+        for name in _SETTING_HELP:
             value = getattr(args, name)
             values[name] = env_float(name.upper(), getattr(cls, name)) if value is None else value
         return cls(
@@ -148,3 +121,46 @@ class RobotConfig:
             quiet_heartbeats=args.quiet,
             **values,
         )
+
+
+# The numeric settings that have a flag, with the text ``--help`` shows for each.
+_SETTING_HELP = {
+    "sensor_interval": "seconds between sensor samples",
+    "sensor_value": "the reading the simulated sensor reports",
+    "sensor_noise": "largest random offset added to each reading",
+    "default_speed": "motor speed for commands that carry none, in (0, 1]",
+    "duplicate_grace": "seconds to keep retrying while the cloud service still holds "
+    "an older registration of this id; keep it above the cloud's heartbeat timeout",
+    "max_command_ttl": "longest motion lease, in seconds, this robot accepts from a session offer",
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Command line interface of ``python -m robot``."""
+    parser = argparse.ArgumentParser(
+        prog="python -m robot",
+        description="Run a Robot in the teleoperation mesh.",
+        epilog=environment_help(ENVIRONMENT_ONLY),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--robot-id",
+        default=env_str("ROBOT_ID"),
+        help=f"unique id of this robot (env {ENV_PREFIX}ROBOT_ID)",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        default=env_bool("QUIET_HEARTBEATS", False),
+        help="do not print the periodic status heartbeats of the peers "
+        f"(env {ENV_PREFIX}QUIET_HEARTBEATS)",
+    )
+    for name, text in _SETTING_HELP.items():
+        default = getattr(RobotConfig, name)
+        parser.add_argument(
+            "--" + name.replace("_", "-"),
+            type=float,
+            help=f"{text} (env {ENV_PREFIX}{name.upper()}, default {default})",
+        )
+    add_network_arguments(parser)
+    return parser

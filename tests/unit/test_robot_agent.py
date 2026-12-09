@@ -30,7 +30,7 @@ from common.protocol import (
     SessionOffer,
 )
 from common.topics import Role, Topic
-from robot.agent import RegistrationRejected, RobotAgent
+from robot.agent import RegistrationRejected, RobotAgent, retry_delay
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
 from robot.safety import WATCHDOG_NAME
@@ -224,6 +224,36 @@ async def test_duplicate_becomes_fatal_after_grace_period() -> None:
         await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "busy"))
         await rig.request()
         rig.now += GRACE + INTERVAL
+        await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "still busy"))
+        with pytest.raises(RegistrationRejected) as error:
+            await asyncio.wait_for(rig.run, WAIT)
+        assert error.value.code == ErrorCode.DUPLICATE_ROBOT_ID
+        assert rig.harness.connect_attempts == 2
+
+
+@pytest.mark.parametrize(
+    ("backoff", "grace_left", "expected"),
+    [
+        (0.5, 4.5, 0.5),  # early in the grace period the backoff decides
+        (4.0, 1.5, 1.5),  # the last attempt happens when the period ends
+        (4.0, 0.0, 4.0),  # the period is over: never a retry without a pause
+        (4.0, -2.0, 4.0),
+    ],
+)
+def test_the_wait_before_a_retry_never_passes_the_end_of_the_grace_period(
+    backoff: float, grace_left: float, expected: float
+) -> None:
+    assert retry_delay(backoff, grace_left) == expected
+
+
+async def test_a_duplicate_is_retried_when_the_grace_period_ends_whatever_the_backoff() -> None:
+    slow = BackoffPolicy(initial=30.0, maximum=30.0, jitter=0)
+    async with running(backoff=slow) as rig:
+        await rig.request()
+        await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "busy"))
+        # The backoff alone would wait 30 s. The grace period of 0.3 s ends first.
+        await asyncio.wait_for(rig.request(), WAIT)
+        rig.now += GRACE
         await rig.cloud.send(Error(ErrorCode.DUPLICATE_ROBOT_ID, "still busy"))
         with pytest.raises(RegistrationRejected) as error:
             await asyncio.wait_for(rig.run, WAIT)

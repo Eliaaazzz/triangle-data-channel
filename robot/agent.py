@@ -52,6 +52,16 @@ class RegistrationRejected(CloudError):
     """The server refused registration permanently."""
 
 
+def retry_delay(backoff: float, grace_left: float) -> float:
+    """Seconds to wait before the next attempt while an older registration may still expire.
+
+    The last attempt of the grace period happens when the period ends, so a robot whose id
+    stays taken gives up on time. Once the period is over the backoff alone decides, and a
+    cloud service that went away meanwhile is redialed at the usual pace.
+    """
+    return grace_left if 0 < grace_left < backoff else backoff
+
+
 class RobotAgent:
     """The robot process: registers with the cloud service, heartbeats, and joins sessions.
 
@@ -168,15 +178,21 @@ class RobotAgent:
                     # network for good. The motors were stopped when the connection ended.
                     _LOG.exception("control connection failed, reconnecting")
                 if not self._closing:
-                    delay = self._config.backoff.delay(self._attempt, self._rng)
-                    self._attempt += 1
-                    await self._interruptible(asyncio.sleep(delay))
+                    await self._interruptible(asyncio.sleep(self._next_delay()))
         except asyncio.CancelledError:
             if not self._closing:
                 raise
         finally:
             self._begin_shutdown()
             await self._finish()
+
+    def _next_delay(self) -> float:
+        delay = self._config.backoff.delay(self._attempt, self._rng)
+        self._attempt += 1
+        if self._first_duplicate is None:
+            return delay
+        grace_ends = self._first_duplicate + self._config.duplicate_grace
+        return retry_delay(delay, grace_ends - self._clock())
 
     async def _interruptible(self, operation: Awaitable[_T]) -> _T:
         self._input = asyncio.ensure_future(operation)
@@ -275,7 +291,7 @@ class RobotAgent:
                 now = self._clock()
                 if self._first_duplicate is None:
                     self._first_duplicate = now
-                if now - self._first_duplicate > self._config.duplicate_grace:
+                if now - self._first_duplicate >= self._config.duplicate_grace:
                     raise RegistrationRejected(reply.code, reply.message)
             elif reply.code in _FATAL:
                 raise RegistrationRejected(reply.code, reply.message)

@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 
+from cloud_service.sessions import Session
 from common.errors import CloseReason, ErrorCode
 from common.protocol import (
     ConnectRobot,
@@ -737,3 +738,10 @@ async def test_a_failure_reason_from_a_member_is_bounded_and_stays_on_one_line(
     assert "\x1b" not in error.message
     assert len(error.message) < 400
     assert "boom" in error.message
+
+
+async def test_the_token_of_a_player_never_shows_up_in_a_repr() -> None:
+    failure = asyncio.get_running_loop().create_future()
+    session = Session("0123456789abcdef", ROBOT_ID, "alice", "one-time-token", 0.0, failure)
+    assert "one-time-token" not in repr(session)
+    assert "0123456789abcdef" in repr(session)

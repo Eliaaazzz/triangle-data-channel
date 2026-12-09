@@ -46,8 +46,15 @@ async def _run(config: RobotConfig) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = RobotConfig.from_args(argv)
-        setup_logging(config.network.log_level)
-        interrupt_on_break()
+    except ConfigError as exc:
+        setup_logging()
+        _LOG.error("%s", exc)
+        return EXIT_CONFIG
+    except SystemExit as exc:  # argparse: --help, or a flag it cannot parse
+        return EXIT_OK if exc.code == EXIT_OK else EXIT_CONFIG
+    setup_logging(config.network.log_level)
+    interrupt_on_break()
+    try:
         asyncio.run(_run(config))
     except ConfigError as exc:
         _LOG.error("%s", exc)
@@ -57,8 +64,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_REJECTED
     except KeyboardInterrupt:
         return EXIT_INTERRUPT
-    except SystemExit as exc:
-        return EXIT_OK if exc.code == EXIT_OK else EXIT_CONFIG
     return EXIT_OK
 
 
