@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. Windows needs a third, `tornado`, which gives pyzmq its asyncio support there. `requirements.txt` handles it.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 758 tests with 95% branch coverage. The whole suite takes under a minute, and most failure cases run without a socket.
+- 857 tests with 96% branch coverage. The whole suite takes about a minute, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
@@ -74,7 +74,7 @@ The Player has no terminal of its own. The Cloud Service spawns it, so its lines
 Operator commands inside `connect`:
 
 - `forward`, `backward`, `left`, `right`, each with an optional speed in (0, 1].
-- `stop` stops the robot and waits until the robot reports that it is idle. If no confirmation arrives within 3 s, it prints `STOP NOT CONFIRMED` and the time the motion lease can still run. Extra words are ignored, so `stop now` stops.
+- `stop` stops the robot and waits until the robot reports that it executed this stop. If no confirmation arrives within 3 s, it prints `STOP NOT CONFIRMED` and the time the motion lease can still run. Extra words are ignored, so `stop now` stops.
 - `say <text>` publishes a note on the status topic. The Player and the Robot print it.
 - `status` shows the robot state, the operator's current intent and the six directed links.
 - `sleep <seconds>`, `help`, `quit` or `exit`.
@@ -206,8 +206,8 @@ The robot never trusts one message to keep it safe.
 - **Motion lease**: a motion command grants motion for `command_ttl` (3 s). The operator's client renews it every second while the operator wants motion. When renewals stop for any reason, the lease expires and the motors stop.
 - **Fencing epoch**: the robot publishes an epoch and raises it on every safety stop. A motion command must carry the current epoch, so a `forward` that sat in a buffer during a stop is rejected when it arrives. The robot never resumes by itself.
 - **Watchdog thread**: lease expiry runs on a thread inside `MotionGuard`, independent of the event loop. A frozen robot process still stops its motors.
-- **Stop is special**: it needs no lease and no epoch, it is always accepted, and the client repeats it until the robot reports `idle`. If the robot does not confirm within 3 s the CLI says so, and it exits with code 4 when the operator leaves in that state.
-- **A failed stop is never reported as a stop**: if the motor driver raises during a stop, the robot reports `moving` with `fault: stop_failed` and calls the driver again every 50 ms until it succeeds.
+- **Stop is special**: it needs no lease and no epoch, it is always accepted, and the client repeats it until the robot reports that it executed one of these stop commands and stands still. An `idle` status alone confirms nothing, because the robot may have sent it before the motion began. If the robot does not confirm within 3 s the CLI says so. A motion without a confirmed stop is remembered: when the operator leaves, the client sends a stop once more, and the CLI exits with code 4 if that one stays unconfirmed too.
+- **A failed stop is never reported as a stop**: if the motor driver raises during a stop, the robot reports `moving` with `fault: stop_failed` and calls the driver again every 50 ms until it succeeds. A robot program that shuts down keeps calling the driver for 2 s more. If the driver never confirms, the program says that the motors may still be running and exits with code 4.
 - **The robot owns the upper limit of the lease**: it refuses a session whose `command_ttl` is longer than its own `--max-command-ttl` (10 s).
 
 What triggers a safety stop: the lease expires, the User goes silent or says goodbye, the Cloud Service closes the session, the control connection drops, the driver raises an error, or the robot program shuts down. The worst case from the operator's last command to stopped motors is `command_ttl` plus one watchdog tick of 50 ms. The common cases are much faster, because a closed operator process is reported by the Cloud Service at once.
@@ -240,7 +240,7 @@ Resource rules:
 - **Browsers**: the server refuses every WebSocket handshake that carries an `Origin` header, so a web page in an operator's browser cannot open the control channel.
 - **Player authentication**: a random one time token per session, passed through the Player's environment and removed from it once read. Of the Cloud Service's own `MESH_*` variables only the three Player settings are passed on, so the server secret never reaches a Player.
 - **Authorization**: the topic matrix is checked on receive, together with the unforgeable sender of each link. A user can only end its own session. Messages are checked against the sender's role.
-- **Input validation**: ids must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, which keeps them safe inside topic names. Advertised endpoints must be `tcp://<host>:<port>` with a concrete host, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback endpoint is accepted only from a member on the Cloud Service's own host. Text from a peer is printed on one line with its control characters escaped, in every log and on the operator's terminal.
+- **Input validation**: ids must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, which keeps them safe inside topic names. Advertised endpoints must be `tcp://<host>:<port>` with a concrete host, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback endpoint, `localhost` and `*.localhost` included, is accepted only from a member on the Cloud Service's own host. Other host names are not resolved. A number in a control message must be finite, and the 64 KiB limit counts the bytes of a message. Text from a peer is printed on one line with its control characters escaped, in every log and on the operator's terminal.
 - **Secrets**: the secret and the tokens are read from the environment only, never from the command line, never logged, and excluded from every `repr`.
 
 Running with authentication and TLS:
@@ -277,7 +277,7 @@ Stated limits: the three members of a session can read all of that session's tra
 - **The control plane is light.** One asyncio process holds one idle WebSocket per robot and user and handles a few messages per second per robot.
 - **The data plane is peer to peer.** Adding sessions adds no load to the Cloud Service. One session costs six TCP connections in total.
 - **Player processes are the main cost**, one per active session, bounded by `--max-sessions`.
-- **Measured**: with 8 sessions side by side, each with its own Player process and a 20 Hz sensor, the sensor to processed pipeline has a median of 1.4 ms and a p99 of 3.1 ms, and all 800 samples arrive. 8 users that connect at the same moment are all active after 0.82 s. One Player process holds about 36 MB. Details under [Benchmarks](#benchmarks).
+- **Measured**: with 8 sessions side by side, each with its own Player process and a 20 Hz sensor, the sensor to processed pipeline has a median of 0.5 ms and a p99 of 0.7 ms on Linux, and 1.0 ms and 1.9 ms on Windows. All 800 samples arrive on both. 8 users that connect at the same moment are all active after 0.22 s on Linux and 0.69 s on Windows. One Player process holds about 36 MB. Details under [Benchmarks](#benchmarks).
 
 Next steps for a real fleet:
 
@@ -292,23 +292,26 @@ Next steps for a real fleet:
 python -m benchmarks.latency
 ```
 
-One run on Windows 11, Python 3.13.5, pyzmq 27.1.0 with libzmq 4.3.5, Intel Core i5-14600KF, everything on loopback. Latencies are in milliseconds.
+One run on each of two systems on the same machine, an Intel Core i5-14600KF with 6 performance and 8 efficiency cores. Both use libzmq 4.3.5, and everything runs on loopback. Latencies are in milliseconds.
+
+- **Linux**: Ubuntu 24.04 under WSL2, Python 3.12.3, pyzmq 27.3.0.
+- **Windows**: Windows 11, Python 3.13.5, pyzmq 27.1.0, pinned to the performance cores. "How to read the numbers" gives the reason.
 
 Data plane, three nodes in one process, 2000 messages at 200 Hz per scenario:
 
-- **One hop, Robot to User, CURVE on**: p50 0.41, p95 0.68, p99 0.97, max 6.5. No loss.
-- **One hop, CURVE off**: p50 0.37, p95 0.59, p99 0.83, max 7.1. The gap to CURVE on is within the noise between runs.
-- **Sensor to processed at the User, two hops through the Player**: p50 0.56, p95 1.04, p99 1.97, max 7.0.
-- **Command round trip, User to Robot to User, through the real `MotionGuard`**: p50 0.61, p95 1.12, p99 1.81, max 3.8.
-- **Unpaced burst of 5000 messages on one hop**: 6774 messages per second, p50 0.25, p99 2.1, no loss.
+- **One hop, Robot to User, CURVE on**: Linux p50 0.19, p95 0.32, p99 0.40. Windows p50 0.26, p95 0.41, p99 0.53. No loss.
+- **One hop, CURVE off**: Linux p50 0.15, p95 0.28, p99 0.35. Windows p50 0.26, p95 0.39, p99 0.44. The gap to CURVE on is within the noise between runs.
+- **Sensor to processed at the User, two hops through the Player**: Linux p50 0.28, p95 0.46, p99 0.54. Windows p50 0.49, p95 0.70, p99 0.81.
+- **Command round trip, User to Robot to User, through the real `MotionGuard`**: Linux p50 0.31, p95 0.46, p99 0.53. Windows p50 0.43, p95 0.63, p99 0.71.
+- **Unpaced burst of 5000 messages on one hop**: Linux delivers 11557 messages per second with p50 0.20 and p99 0.38. Windows delivers 7775 per second with p50 0.23 and p99 0.50. No loss on either.
 
 Whole system, with real Player processes:
 
-- **Session setup, `connect_robot` to `session_active`, one at a time**: p50 401, max 429 over 10 sessions.
-- **Setup when several users connect at the same moment**: 4 sessions are all active after 0.53 s, 8 sessions after 0.82 s.
-- **Sensor to processed through a Player in its own process, 20 Hz per robot**: p50 0.91 and p99 1.69 with 1 session, p50 0.95 and p99 1.80 with 4 sessions, p50 1.42 and p99 3.07 with 8 sessions. No loss in any run.
+- **Session setup, `connect_robot` to `session_active`, one at a time**: Linux p50 179, max 182 over 10 sessions. Windows p50 394, max 407.
+- **Setup when several users connect at the same moment**: on Linux 4 sessions are all active after 0.19 s and 8 sessions after 0.22 s. On Windows after 0.53 s and 0.69 s.
+- **Sensor to processed through a Player in its own process, 20 Hz per robot**: Linux p50 0.57 and p99 0.71 with 1 session, 0.55 and 0.82 with 4 sessions, 0.48 and 0.71 with 8 sessions. Windows p50 0.73 and p99 0.91 with 1 session, 0.84 and 1.30 with 4, 0.99 and 1.94 with 8. No loss in any run.
 
-Measured by hand on the three running programs, outside the benchmark program:
+Measured by hand on the three running programs on Windows, outside the benchmark program:
 
 - **Stop after the operator's process is killed**: the robot logs its safety stop about 5 ms after the kill call (three runs: 5, 5 and 4 ms).
 - **Interpreter start**: 29 ms for a bare interpreter and 257 ms with the Player's imports, the median of 15 starts of `python -c "import cloud_service.player.__main__"`. This is most of the session setup time.
@@ -316,9 +319,11 @@ Measured by hand on the three running programs, outside the benchmark program:
 
 How to read the numbers:
 
+- **The Windows run is pinned** with `cmd /c "start /b /wait /affinity FFF python -m benchmarks.latency"`. The mask `FFF` selects the performance cores of this CPU, and the Player processes inherit it. Left alone, Windows moved the benchmark to the efficiency cores about a second after its start: it ran from a shell without a visible window. Recording the processor number of the event loop thread at every publish showed the move, with 99% of the later samples on efficiency cores. The medians then doubled (one hop 0.50, pipeline 1.20). The burst fell to 2366 messages per second and lost up to 26 of its 5000 messages at the queue limit of 100. A run pinned to the efficiency cores measured the same figures. The Linux run is not pinned.
+- Between runs the medians moved by up to 0.04 ms on Linux and by about 0.1 ms on Windows with pinning. On Windows every socket event also passes through pyzmq's selector thread (docs/DESIGN.md section 9.3).
 - In the first group all three nodes share one event loop, so every sample includes Python scheduling for both ends. Read those numbers as an upper bound for the loopback path.
 - "Sent" is counted where messages are produced, "delivered" where the last hop ends. Both ends of a sample read one monotonic clock. The first messages of a scenario are sent and thrown away. A percentile is printed only when enough samples support it.
-- The maxima are single outliers, most likely scheduler pauses of a desktop operating system. The p99 is the stable figure.
+- The rate of a scenario is the number of messages delivered, divided by the time from the first publish to the last delivery. For the burst that is end to end throughput.
 - Everything runs on loopback. A real network adds its own latency on top of these numbers.
 
 `--help` lists the knobs. `--json results.json` writes the raw results.
@@ -330,7 +335,7 @@ The last scenario keeps two pub/sub nodes per session in the benchmark process: 
 ```bash
 python -m pip install -r requirements-dev.txt
 python -m pytest                      # everything
-python -m pytest tests/unit           # no sockets, about 20 s
+python -m pytest tests/unit           # no sockets, about 25 s
 python -m pytest tests/integration    # real sockets and processes
 python -m pytest --cov                # with coverage
 ```
@@ -354,7 +359,7 @@ Settings come from flags and from environment variables with the prefix `MESH_`:
 - `python -m user`: `--user-id`, `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, `--log-level`, then `list [--json]` or `connect <robot_id> [--script "..."] [--quiet]`. Variables only: `MESH_REQUEST_TIMEOUT`, `MESH_CONNECT_TIMEOUT`, `MESH_ARM_WAIT_TIMEOUT`, `MESH_STOP_RETRY_INTERVAL` and `MESH_STOP_CONFIRM_TIMEOUT`.
 - Secrets come from the environment only: `MESH_AUTH_SECRET` for the server, `MESH_TOKEN` for a robot or a user. `python -m cloud_service.tokens secret` prints a new secret, and `python -m cloud_service.tokens robot <id>` or `user <id>` prints a token.
 
-Exit codes: 0 success, 1 the cloud service refused the request, 2 bad configuration, 3 connection lost or registration rejected, 4 the operator left before the robot confirmed a stop, 130 interrupted.
+Exit codes: 0 success, 1 the cloud service refused the request, 2 bad configuration, 3 connection lost or registration rejected, 4 a stop that nobody confirmed (the operator left before the robot confirmed one, or the robot's motor driver never confirmed the last stop of a shutdown), 130 interrupted.
 
 ## Assumptions
 

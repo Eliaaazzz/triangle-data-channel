@@ -159,7 +159,8 @@ ZeroMQ PUB sockets drop messages for subscribers that have not finished subscrib
 - Heartbeats go out every `handshake_interval` (0.1 s) until the node is ready, then every `status_interval` (1 s).
 - Each node reports `mesh_ready`. The session becomes `ACTIVE` when all three have reported. Together that covers all six directed links.
 - A member that loses a peer after reporting `mesh_ready` and before `session_active` reports `session_failed`, and setup aborts.
-- After `session_active`, a `session_failed` report is logged and changes nothing. From then on each member watches its own links (section 6.5) and the Robot's safety rules apply (section 7).
+- After `session_active`, a `session_failed` report is logged and changes nothing. From then on each member watches its own links (section 6.5) and the Robot's safety rules apply (section 7). A `session_active` that crosses a member's `session_failed` on the wire still activates that member: the Cloud Service decides, and the member is in the state of a link that dropped right after activation.
+- The Cloud Service counts a report only when the order of the handshake makes it possible: `session_ready` from a member that was sent an offer, `mesh_ready` from a member that reported its endpoint and was told the endpoints of both peers. Any other report is ignored with a warning, so no member can talk a session into `ACTIVE` early.
 - If the mesh does not converge within `session_setup_timeout`, the session fails with `SESSION_SETUP_TIMEOUT` and names the members that did not report.
 
 All subscriptions on a link are set before the socket connects. libzmq sends them in one batch in byte order, so `status` is the last filter to arrive. A status heartbeat on a link therefore implies the other filters on that link are installed.
@@ -288,7 +289,7 @@ Pub/sub here is best effort and favors fresh data.
 
 - A subscriber that is disconnected misses messages. Nothing is replayed when it returns.
 - On a live connection ZeroMQ and TCP buffer briefly. Queues are capped at 100 messages per link (`ZMQ_SNDHWM`, `ZMQ_RCVHWM`). `ZMQ_MAXMSGSIZE` caps inbound frames. A SUB socket accepts 64 KiB plus a margin of 256 bytes for the encryption overhead. A PUB socket accepts 1024 bytes, which is enough for a subscription and the CURVE handshake.
-- A publisher refuses to send a frame above 64 KiB and raises `MessageTooLarge`. libzmq drops the whole connection of a peer that sends an oversized frame, so the sender checks first. The receiver's limit stays as the defense against a hostile peer.
+- A publisher refuses to send a frame above 64 KiB and raises `MessageTooLarge`. libzmq drops the whole connection of a peer that sends an oversized frame, so the sender checks first. The receiver's limit stays as the defense against a hostile peer. The Player's answer to a sample is a few bytes longer than the sample. When that takes it past the limit, the Player skips the sample with one warning and keeps serving.
 - ZMTP heartbeats (0.5 s interval, 1.5 s timeout) detect half open TCP connections, so a silent link is torn down and redialed.
 
 Buffered data can still arrive late. Late sensor data is harmless. Late motion commands are handled by the lease and the fencing epoch in section 7, which do not depend on synchronized clocks.
@@ -318,7 +319,9 @@ A motion command grants motion for `command_ttl` seconds (3 s in the demo). The 
 
 This is the same idea as the velocity command timeout on a mobile base. It bounds the damage of every failure on the command path: lost `stop`, frozen operator process, broken link, crashed client.
 
-`stop` needs no lease and is always accepted. The Robot reads no other field of a stop payload, so nothing in the payload can cause a rejection. The client repeats `stop` every `stop_retry_interval` (0.2 s) until the Robot reports `state: idle`, for at most `stop_confirm_timeout` (3 s). Without a confirmation the CLI prints `STOP NOT CONFIRMED` together with the time the lease can still run, and it exits with code 4 if the operator leaves in that state.
+`stop` needs no lease and is always accepted. The Robot reads no other field of a stop payload, so nothing in the payload can cause a rejection. The client repeats `stop` every `stop_retry_interval` (0.2 s), for at most `stop_confirm_timeout` (3 s), until the Robot confirms one of these commands. The confirmation is the Robot's `command_executed` event that carries the sequence number of a stop of this call, with `state: idle`. A plain `idle` status proves nothing: the Robot may have published it before the motion began, and a review found a stop that was confirmed that way while the robot was driving. Without a confirmation the CLI prints `STOP NOT CONFIRMED` together with the time the lease can still run.
+
+The client also remembers that a stop is owed. Commands on the command topic are numbered in the order they leave, and a stop is owed from the first motion command until the Robot confirms a stop with a higher number. When the operator leaves, the client sends a stop once more if one is owed, whatever the last status said. The CLI exits with code 4 if that stop stays unconfirmed, also when the request that ends the session fails at the same time.
 
 The Robot refuses a session whose `command_ttl` is longer than its own `max_command_ttl` (10 s). The lease bounds how long the Robot moves without hearing from its operator, so the Robot owns the upper limit and the Cloud Service cannot raise it.
 
@@ -335,6 +338,8 @@ Fencing tokens solve the same problem for distributed locks: a holder that pause
 `MotionGuard` is the only code that touches the driver. Lease expiry is enforced by a small thread inside it, independent of the asyncio loop. If the Robot's event loop freezes while the motors are running, renewals stop being processed and the thread stops the motors at the deadline.
 
 A stop that the driver did not carry out is never reported as a stop. The guard keeps the stop pending, reports `state: moving` with `fault: stop_failed`, rejects motion commands, and calls the driver again on every watchdog tick until the call succeeds. The operator's `stop` gets no false confirmation in the meantime.
+
+The same holds when the Robot program shuts down. The watchdog thread ends with the guard, so `close()` itself keeps calling the driver on every tick, for 2 s. If the driver never confirms, the guard logs that the motors may still be running and the program exits with code 4, so a supervisor or a script can tell this exit from a clean one.
 
 A process crash is outside the reach of software in that process. Real hardware needs a motor controller watchdog for that case. `FakeJetBot` stops its motors at interpreter exit, as the real SDK does. The guard assumes that driver calls return promptly, because it holds its lock while it talks to the motors.
 
@@ -391,7 +396,9 @@ Invariants in the Cloud Service:
 - Session teardown is idempotent and runs the same path for setup failure and normal close. `session_closed` goes to every member that received an offer, concurrently and with a send timeout, so a stalled member cannot delay the Robot's notification.
 - Teardown does its bookkeeping before its first `await`: the session leaves the table, the robot's reservation is released and the capacity count is updated. Then the members are notified, then the Player is stopped in a tracked background task. A user that receives `session_closed` can connect again at once, and a Player that is still exiting keeps counting against `max_sessions`.
 - Every setup step has a timeout.
-- A session that fails does not wait for a slow Player launch. The launch is raced against the session's failure and cancelled when the failure wins. A Player that came up in the meantime is stopped.
+- A session that fails does not wait for a slow Player launch. The launch is raced against the session's failure and cancelled when the failure wins. A Player that came up in the meantime is stopped, also when the setup is cancelled in the very turn of the loop in which the launch completed.
+- A setup step that writes to two members at once waits for both sends to end before it fails. No offer leaves after the user was told that the setup failed.
+- A robot that registers again receives `registered` before any session message. The session of the connection it replaced is ended right after that, on every path.
 - A cancelled setup still closes its session. On Python 3.10 Ctrl+C cancels every task at once (section 9.1), and the robot's reservation, the members and the Player must be released on that path too.
 - The heartbeat sweep expires robots concurrently and survives a failed pass. One stalled session cannot delay the others, and one error cannot end liveness checking.
 
@@ -408,7 +415,7 @@ Invariants in the Cloud Service:
 
 Three rules live in `common/tasks.py`. Each one exists because a test run or a review found the failure it prevents.
 
-- **A cleanup runs once and to its end** (`Teardown`). Closing a node, a mesh session, a participant's session or a Player handle starts the cleanup in a task of its own. Every caller waits for that task behind `asyncio.shield`. A caller that is cancelled stops waiting, and the cleanup carries on. A later caller waits for the same run and returns when everything is released. Sockets and threads are released in a `finally` block, so even a cancelled cleanup task lets go of them.
+- **A cleanup runs once and to its end** (`Teardown`). Closing a node, a mesh session, a participant's session, a Player handle, a connection of the Cloud Service, the Cloud Service itself or the operator's client starts the cleanup in a task of its own. Every caller waits for that task behind `asyncio.shield`. A caller that is cancelled stops waiting, and the cleanup carries on. A later caller waits for the same run and returns when everything is released. Sockets and threads are released in a `finally` block, so even a cancelled cleanup task lets go of them.
 - **A timeout never loses a cancellation** (`wait_for`). Before Python 3.12, `asyncio.wait_for` returns normally when its caller is cancelled in the same loop iteration in which the awaited future completes. A loop around such a call then runs forever, and whoever awaits that task hangs. On those versions every timeout in this project goes through a wrapper built on `asyncio.wait`.
 - **A lost cancellation is visible** (`TaskSet.close`). A task that still runs 5 s after its cancellation is named in the log and cancelled again. A library that swallows one cancellation can delay a shutdown by 5 s. It cannot hang it silently.
 
@@ -418,7 +425,8 @@ Shutdown of the Cloud Service: it stops accepting sessions, closes every session
 
 ### 9.2 The Player process
 
-- Each Player holds a lifeline: its stdin is a pipe from the Cloud Service that carries no data. When the pipe closes, the Player shuts down, and a thread forces the exit if the event loop does not finish in time. Closing the pipe is also the graceful stop signal, which works the same on Windows and Linux. `terminate` and `kill` follow after timeouts.
+- Each Player holds a lifeline: its stdin is a pipe from the Cloud Service that carries no data. When the pipe closes, the Player shuts down, and a thread forces the exit if the event loop does not finish in time. Closing the pipe is also the graceful stop signal, which works the same on Windows and Linux. `terminate` and `kill` follow after timeouts. A Player that is still alive when the stop sequence ends for any reason, a cancellation included, is killed.
+- A stop request wins inside the Player: it ends a connect that is still under way without a `player_hello`, and it is handled before a control message that is ready at the same moment.
 - The lifeline watcher is a daemon thread that reads the raw descriptor with `os.read`. At end of file it wakes the event loop, waits 2 s and then calls `os._exit(70)`. The operating system closes the pipe when the Cloud Service dies in any way, including `kill -9`, so the Player needs no polling of its parent.
 - The Player ignores SIGINT and, on Windows, Ctrl+Break. Ctrl+C in the Cloud Service terminal reaches every process of the terminal, and the Player must leave through the orderly path that the Cloud Service drives.
 - Player exit codes: 0 clean, 2 bad configuration, 3 control connection lost, 4 rejected by the Cloud Service, 70 forced exit.
@@ -445,8 +453,9 @@ Threats covered:
 - **Player impersonation**: each Player gets a random one time token through its environment, bound to its session. The token is accepted once, and only while that session is in setup. The Player removes it from its environment after reading it. Of all `MESH_*` variables of the Cloud Service only the Player's own three settings pass. The server secret, client tokens and `MESH_DEV` never reach it. Variables of other programs pass through unchanged: keeping those from a Player takes a separate account or a container.
 - **Control plane MITM**: the server accepts `--tls-cert` and `--tls-key`, clients accept `wss://` URLs and `--tls-ca`. The server refuses to bind a non loopback address without TLS unless `--allow-insecure` is given.
 - **Topic injection**: `robot_id` and `user_id` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`.
-- **Dial target injection**: advertised endpoints are validated (section 5). Loopback addresses are accepted only from members on the Cloud Service's own host.
-- **Forged log lines and terminal escape sequences**: text that came from a peer (an id, a note, an error message, a failure reason) is written on one line with its control characters escaped, in every log and on the operator's terminal. A failure reason that the Cloud Service relays to other members is cut to 300 characters first. Everything else is bounded by the 64 KiB limit of a message.
+- **Dial target injection**: advertised endpoints are validated (section 5). Loopback addresses are accepted only from members on the Cloud Service's own host. The names `localhost` and `*.localhost` count as loopback, and no address in `0.0.0.0/8` is accepted from anyone. Other host names are not resolved, so the rule covers literal addresses and these reserved names.
+- **Numbers that are no numbers**: a float in a control message must be finite. `NaN`, `Infinity` and an integer too large for a float are answered with `BAD_REQUEST`. A review found that a number of 400 digits ended the handler of its connection with an `OverflowError` before this rule existed.
+- **Forged log lines and terminal escape sequences**: text that came from a peer (an id, a note, an error message, a failure reason) is written on one line with its control characters escaped, in every log and on the operator's terminal. A failure reason that the Cloud Service relays to other members is cut to 300 characters, counted after the escaping. Everything else is bounded by the 64 KiB limit of a message, which counts UTF-8 bytes.
 - **Secrets in logs**: the secret and every token are excluded from `repr`, so a logged configuration object or message cannot reveal them.
 - **Acting on another user's session**: `disconnect_robot` is honored only from the connection that owns the session.
 
@@ -518,7 +527,7 @@ The test configuration turns three kinds of warning into failures: a coroutine t
 
 Platforms: the suite runs on Windows and Linux, on Python 3.10 to 3.14. Running every version matters here. Two shutdown bugs appeared only on 3.10 and 3.11 (section 9.1), and one dependency gap appeared only on Windows (section 9.3). macOS is covered by CI only. Its limit of 256 open files per process was applied to a Linux run to see what it does: libzmq aborted the benchmark's scale scenario, which led to the rule on open files in section 9.
 
-Benchmarks (`python -m benchmarks.latency`). Each scenario reports the median, the maximum, the percentiles its sample count supports (p95 from 20 samples, p99 from 100), and the messages sent, delivered and lost. "Sent" is counted where messages are produced. Both ends of every sample are read from one monotonic clock. The first messages of each scenario are sent and thrown away.
+Benchmarks (`python -m benchmarks.latency`). Each scenario reports the median, the maximum, the percentiles its sample count supports (p95 from 20 samples, p99 from 100), and the messages sent, delivered and lost. "Sent" is counted where messages are produced. Both ends of every sample are read from one monotonic clock. The first messages of each scenario are sent and thrown away. The rate of a scenario is the number of messages delivered, divided by the time from the first publish to the last delivery, so the burst figure is end to end throughput. On a CPU with performance and efficiency cores, Windows moved the benchmark to the efficiency cores about a second after its start, which doubled every median. The Windows figures in the README are therefore taken with the processes pinned to the performance cores, and the README gives the command.
 
 - **Link**: one hop from publish to receive over loopback TCP, with CURVE on and off, paced and as an unpaced burst.
 - **Pipeline**: sensor to processed at the User. Once with all three nodes in one process, paired by `ref`. Once through real Player processes: the benchmark's sensor reports the number of each sample, and the Player's answer carries that number back.
