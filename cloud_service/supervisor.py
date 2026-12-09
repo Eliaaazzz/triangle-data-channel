@@ -166,28 +166,32 @@ class SubprocessPlayerHandle(PlayerHandle):
 
     async def _stop(self) -> None:
         process = self._process
-        self._close_lifeline()
-        if await self._exited_within(self._stop_timeout):
-            _logger.info(
-                "session %s: player %s exited with code %s",
+        try:
+            self._close_lifeline()
+            if await self._exited_within(self._stop_timeout):
+                _logger.info(
+                    "session %s: player %s exited with code %s",
+                    self._session_id,
+                    self.description,
+                    process.returncode,
+                )
+                return
+            _logger.warning(
+                "session %s: player %s ignored the lifeline, terminating it",
                 self._session_id,
                 self.description,
-                process.returncode,
             )
-            return
-        _logger.warning(
-            "session %s: player %s ignored the lifeline, terminating it",
-            self._session_id,
-            self.description,
-        )
-        with contextlib.suppress(ProcessLookupError):
-            process.terminate()
-        if await self._exited_within(TERMINATE_GRACE):
-            return
-        _logger.error("session %s: killing player %s", self._session_id, self.description)
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
-        await process.wait()
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+            await self._exited_within(TERMINATE_GRACE)
+        finally:
+            # Whatever ended the steps above, a Player that is still alive is killed. The
+            # task that runs this stop is cancelled too when the interpreter is interrupted.
+            if process.returncode is None:
+                _logger.error("session %s: killing player %s", self._session_id, self.description)
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
 
     def _close_lifeline(self) -> None:
         stdin = self._process.stdin

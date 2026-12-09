@@ -27,7 +27,7 @@ import asyncio
 import logging
 import secrets
 import time
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -121,6 +121,19 @@ _LOST_DURING_SETUP: dict[CloseReason, ErrorCode] = {
     CloseReason.PLAYER_EXITED: ErrorCode.PLAYER_SPAWN_FAILED,
     CloseReason.SERVER_SHUTDOWN: ErrorCode.SERVER_SHUTDOWN,
 }
+
+
+async def _finish_all(*steps: Awaitable[None]) -> None:
+    """Run the steps side by side. Raise the first error once every step has ended.
+
+    ``asyncio.gather`` raises at the first error and leaves the other steps running, so one
+    could still send a message after the setup answered the user with its failure. A
+    cancellation of the caller reaches every step, and ``gather`` returns once they all ended.
+    """
+    results = await asyncio.gather(*steps, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 class SessionManager:
@@ -236,7 +249,7 @@ class SessionManager:
         if isinstance(message, SessionReady):
             self._on_session_ready(session, member, message)
         elif isinstance(message, MeshReady):
-            member.meshed.set()
+            self._on_mesh_ready(session, member)
         elif isinstance(message, SessionFailed):
             # The member chose this text, and it travels on to the user and into the log.
             reason = remote_text(message.reason)
@@ -258,6 +271,9 @@ class SessionManager:
     def _on_session_ready(self, session: Session, member: Member, message: SessionReady) -> None:
         if session.state is not SessionState.SETUP or member.ready.is_set():
             return
+        if not member.offered:
+            self._ignore(session, member, message.TYPE, "it was not sent an offer yet")
+            return
         try:
             # A member on another machine has no business pointing its peers at loopback.
             member.endpoint = validate_tcp_endpoint(
@@ -270,6 +286,29 @@ class SessionManager:
             )
             return
         member.ready.set()
+
+    def _on_mesh_ready(self, session: Session, member: Member) -> None:
+        """Count a verified mesh from a member that could have verified one. Warn otherwise."""
+        others = {m.role for m in session.members.values() if m is not member}
+        if session.state is not SessionState.SETUP:
+            reason = "the session is not in setup"
+        elif not member.ready.is_set():
+            reason = "it has not reported its endpoint"
+        elif not others <= member.told_endpoints:
+            reason = "it has not been told the endpoints of both peers"
+        else:
+            member.meshed.set()
+            return
+        self._ignore(session, member, MeshReady.TYPE, reason)
+
+    def _ignore(self, session: Session, member: Member, report: str, reason: str) -> None:
+        _logger.warning(
+            "session %s: ignoring %s from the %s: %s",
+            session.session_id,
+            report,
+            member.role.value,
+            reason,
+        )
 
     # ------------------------------------------------------------------ external events
 
@@ -397,12 +436,12 @@ class SessionManager:
         # Step 2: Robot and User start theirs, knowing the Player's endpoint and key.
         deadline = loop.time() + config.session_setup_timeout
         robot, user = session.members[Role.ROBOT], session.members[Role.USER]
-        await asyncio.gather(self._offer(session, robot), self._offer(session, user))
+        await _finish_all(self._offer(session, robot), self._offer(session, user))
         await self._wait_for_members(session, [robot, user], "ready", deadline, "start a node")
 
         # Step 3: exchange the remaining endpoints, which closes the triangle.
         everyone = [player, robot, user]
-        await asyncio.gather(*(self._send_peers(session, member) for member in everyone))
+        await _finish_all(*(self._send_peers(session, member) for member in everyone))
 
         # Step 4: every member proves its links end to end.
         await self._wait_for_members(session, everyone, "meshed", deadline, "verify the mesh")
@@ -422,16 +461,19 @@ class SessionManager:
             if not launch.done():
                 launch.cancel()  # the launcher stops a process it was still starting
                 await asyncio.gather(launch, return_exceptions=True)
+            # A launch that finished is recorded on every path, a cancellation of this task
+            # included, even if the session failed meanwhile. The teardown finds the
+            # process through the session and stops it.
+            if not launch.cancelled() and launch.exception() is None:
+                session.player = launch.result()
         if launch.cancelled():
             session.raise_if_failed()
             raise CloudError(ErrorCode.PLAYER_SPAWN_FAILED, "starting the player process timed out")
         try:
-            # A launch that finished is recorded even if the session failed meanwhile, so
-            # the teardown finds the process and stops it.
-            session.player = launch.result()
+            player = launch.result()
         except PlayerSpawnError as exc:
             raise CloudError(ErrorCode.PLAYER_SPAWN_FAILED, str(exc)) from exc
-        self._spawn(self._watch_player(session, session.player), f"watch-{session.session_id}")
+        self._spawn(self._watch_player(session, player), f"watch-{session.session_id}")
 
     async def _watch_player(self, session: Session, player: PlayerHandle) -> None:
         code = await player.wait()

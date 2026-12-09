@@ -26,7 +26,6 @@ from common.protocol import (
     Registered,
     RobotList,
     SessionActive,
-    SessionClosed,
     SessionFailed,
     SessionOffer,
     SessionPeers,
@@ -42,7 +41,10 @@ from tests.system import (
     USER_KEY,
     InProcessCloud,
     ScriptedPeer,
+    closed_with,
+    failed_with,
     fast_cloud_config,
+    nothing_left_behind,
     scripted_player,
     scripted_robot,
     scripted_session,
@@ -65,25 +67,6 @@ async def robot_state(cloud: InProcessCloud, user: ScriptedPeer) -> tuple[str, b
     await user.send(ListRobots(req_id="list"))
     [robot] = (await user.expect(RobotList)).robots
     return robot.status, robot.busy, robot.operator
-
-
-async def closed_with(peer: ScriptedPeer, reason: CloseReason) -> SessionClosed:
-    notice = await peer.expect(SessionClosed)
-    assert notice.reason == reason.value, notice
-    return notice
-
-
-async def failed_with(user: ScriptedPeer, code: ErrorCode, req_id: str = "connect-1") -> Error:
-    error = await user.expect(Error)
-    assert (error.code, error.req_id) == (code.value, req_id), error
-    return error
-
-
-async def nothing_left_behind(cloud: InProcessCloud) -> None:
-    await eventually(lambda: cloud.launcher.running == 0, what="players stopped")
-    assert len(cloud.server.sessions) == 0
-    record = cloud.server.registry.get(ROBOT_ID)
-    assert record is None or record.session_id is None
 
 
 # ------------------------------------------------------------------------------ happy path
@@ -695,6 +678,28 @@ async def test_a_player_that_started_while_the_session_failed_is_still_stopped()
         await eventually(lambda: len(cloud.launcher.handles) == 1, what="player handle")
         await nothing_left_behind(cloud)
         assert cloud.launcher.handles[0].stop_calls == 1
+
+
+async def test_a_player_that_started_in_the_turn_the_setup_is_cancelled_is_still_stopped(
+    cloud: InProcessCloud,
+) -> None:
+    gate = cloud.launcher.start_gate = asyncio.Event()
+    await scripted_robot(cloud)
+    user = await scripted_user(cloud)
+    await user.send(ConnectRobot(req_id="connect-1", robot_id=ROBOT_ID))
+    await eventually(lambda: len(cloud.launcher.specs) == 1, what="player launch")
+    session = cloud.server.sessions.get(cloud.launcher.specs[0].session_id)
+    assert session is not None
+    assert session.setup is not None
+
+    # The launch finishes and the cancellation arrives in the same turn of the loop.
+    gate.set()
+    session.setup.cancel()
+    await asyncio.gather(session.setup, return_exceptions=True)
+    await asyncio.wait_for(session.closed.wait(), 2.0)
+    assert session.player is cloud.launcher.handles[0]
+    await nothing_left_behind(cloud)
+    assert cloud.launcher.handles[0].stop_calls == 1
 
 
 # ------------------------------------------------------------ what members may tell peers

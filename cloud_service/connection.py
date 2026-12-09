@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from common.control import ControlChannel
 from common.errors import ChannelClosed
 from common.protocol import Message
-from common.tasks import wait_for
+from common.tasks import Teardown, wait_for
 from common.topics import Role
 
 _ids = itertools.count(1)
@@ -27,7 +27,14 @@ class Connection:
     public_key: str = ""
     session_id: str | None = None
     number: int = field(default_factory=lambda: next(_ids))
-    closed: bool = False
+    closed: bool = False  # true from the moment the close begins
+    _close_code: int = field(default=1000, init=False, repr=False)
+    _close_reason: str = field(default="", init=False, repr=False)
+    _closing: Teardown = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # A caller that is cancelled must not leave the channel half closed.
+        self._closing = Teardown(self._close_channel, name=f"connection-{self.number}-close")
 
     @property
     def label(self) -> str:
@@ -54,11 +61,19 @@ class Connection:
         return True
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
-        """Close the underlying channel. Idempotent, never raises."""
-        if self.closed:
-            return
-        self.closed = True
+        """Close the underlying channel. Idempotent, never raises.
+
+        The first caller's ``code`` and ``reason`` are used. Every caller returns once the
+        channel is closed. A caller that is cancelled does not interrupt the close (see
+        ``common.tasks.Teardown``).
+        """
+        if not self.closed:
+            self.closed = True
+            self._close_code, self._close_reason = code, reason
+        await self._closing()
+
+    async def _close_channel(self) -> None:
         try:
-            await self.channel.close(code, reason)
+            await self.channel.close(self._close_code, self._close_reason)
         except Exception as exc:
             _logger.debug("%s: error while closing: %s", self.label, exc)

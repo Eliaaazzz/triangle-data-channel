@@ -16,7 +16,7 @@ from collections.abc import Callable
 
 from cloud_service.config import CloudConfig
 from cloud_service.connection import Connection
-from cloud_service.registry import ExpiredRobot, RobotRegistry
+from cloud_service.registry import ExpiredRobot, Registration, RobotRegistry
 from cloud_service.sessions import SessionManager
 from cloud_service.supervisor import PlayerLauncher
 from common.auth import verify_token
@@ -42,7 +42,7 @@ from common.protocol import (
     SessionReady,
     Welcome,
 )
-from common.tasks import TaskSet, wait_for
+from common.tasks import TaskSet, Teardown, wait_for
 from common.topics import Role, validate_id
 
 # WebSocket close codes (RFC 6455).
@@ -81,6 +81,7 @@ class CloudServer:
         self._connections: set[Connection] = set()
         self._tasks = TaskSet(_logger)
         self._closing = False
+        self._teardown = Teardown(self._shut_down, name="cloud-server-close")
 
     @property
     def connection_count(self) -> int:
@@ -92,15 +93,25 @@ class CloudServer:
         self._tasks.spawn(self._sweep(), name="heartbeat-sweep")
 
     async def close(self) -> None:
-        """End every session, stop every Player, close every connection. Idempotent."""
-        if self._closing:
-            return
+        """End every session, stop every Player, close every connection. Idempotent.
+
+        Every caller returns once all of it is done. A caller that is cancelled does not
+        interrupt the shutdown (see ``common.tasks.Teardown``).
+        """
         self._closing = True
-        await self.sessions.shutdown()
-        await asyncio.gather(
-            *(c.close(CLOSE_GOING_AWAY, "server shutdown") for c in list(self._connections))
-        )
-        await self._tasks.close()
+        await self._teardown()
+
+    async def _shut_down(self) -> None:
+        """Every step runs, whatever the one before it did."""
+        try:
+            await self.sessions.shutdown()
+        finally:
+            try:
+                await asyncio.gather(
+                    *(c.close(CLOSE_GOING_AWAY, "server shutdown") for c in self._connections)
+                )
+            finally:
+                await self._tasks.close()
 
     async def __aenter__(self) -> CloudServer:
         await self.start()
@@ -180,25 +191,36 @@ class CloudServer:
         )
         connection.kind, connection.identity = Role.ROBOT, robot_id
         connection.public_key = message.public_key
-        if registration.orphaned_session is not None:
-            await self.sessions.end(
-                registration.orphaned_session,
-                CloseReason.ROBOT_DISCONNECTED,
-                "the robot registered again",
+        try:
+            # The robot is idle in the registry from here on, so a user can reserve it as soon
+            # as this task waits for anything. The answer goes out first: no session message
+            # may reach the robot before it.
+            await connection.send(
+                Registered(
+                    robot_id=robot_id,
+                    heartbeat_interval=self._config.heartbeat_interval,
+                    heartbeat_timeout=self._config.heartbeat_timeout,
+                )
             )
-        stale = registration.replaced_connection
-        if isinstance(stale, Connection):
-            _logger.info("%s replaces its stale connection %s", connection.label, stale.label)
-            # Closing a dead peer can take a while. It must not delay this registration.
-            self._tasks.spawn(stale.close(CLOSE_NORMAL, "replaced"), name="close-stale")
-        await connection.send(
-            Registered(
-                robot_id=robot_id,
-                heartbeat_interval=self._config.heartbeat_interval,
-                heartbeat_timeout=self._config.heartbeat_timeout,
-            )
-        )
+        finally:
+            await self._retire_replaced(connection, registration)
         _logger.info("robot %s registered (%s)", robot_id, connection.channel.remote)
+
+    async def _retire_replaced(self, connection: Connection, registration: Registration) -> None:
+        """End the session of the connection that ``connection`` replaced, and close that one."""
+        try:
+            if registration.orphaned_session is not None:
+                await self.sessions.end(
+                    registration.orphaned_session,
+                    CloseReason.ROBOT_DISCONNECTED,
+                    "the robot registered again",
+                )
+        finally:
+            stale = registration.replaced_connection
+            if isinstance(stale, Connection):
+                _logger.info("%s replaces its stale connection %s", connection.label, stale.label)
+                # Closing a dead peer can take a while. It must not delay this registration.
+                self._tasks.spawn(stale.close(CLOSE_NORMAL, "replaced"), name="close-stale")
 
     async def _admit_user(self, connection: Connection, message: Hello) -> None:
         _check_version(message.v)

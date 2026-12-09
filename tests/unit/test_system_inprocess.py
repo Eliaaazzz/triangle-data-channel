@@ -103,6 +103,21 @@ def received(caplog: pytest.LogCaptureFixture, entity: str, fragment: str) -> li
     ]
 
 
+async def test_an_honest_setup_never_sends_a_report_out_of_order(
+    deployment: Deployment, caplog: pytest.LogCaptureFixture
+) -> None:
+    await deployment.robot()
+    user = await deployment.user()
+    session = await user.connect_robot(ROBOT_ID)
+    assert session.active  # the Player included, which is offered first and told its peers later
+    ignored = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "cloud.sessions" and "ignoring" in record.getMessage()
+    ]
+    assert ignored == []
+
+
 async def test_the_demo_scenario_of_the_brief(
     deployment: Deployment, caplog: pytest.LogCaptureFixture
 ) -> None:

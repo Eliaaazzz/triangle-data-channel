@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from cloud_service.supervisor import (
     SubprocessPlayerHandle,
     SubprocessPlayerLauncher,
 )
+from tests.helpers import eventually
 
 SPEC = PlayerSpec(session_id="session-1", robot_id="jetbot-01", token="one-time-token")
 STOP_TIMEOUT = 1.0
@@ -109,6 +111,26 @@ async def test_a_cancelled_stop_still_stops_the_player() -> None:
     stopping.cancel()
     await asyncio.gather(stopping, return_exceptions=True)
     assert await asyncio.wait_for(handle.wait(), WAIT) == 0
+
+
+async def test_a_stop_that_is_itself_cancelled_still_kills_the_player() -> None:
+    # asyncio cancels every task when the interpreter is interrupted, the task that runs the
+    # stop included. A Player that ignores the closed lifeline must not outlive that.
+    handle = await launch(IGNORE_LIFELINE)
+    try:
+        stopping = asyncio.create_task(handle.stop())
+        await eventually(
+            lambda: any(task.get_name() == "player-stop" for task in asyncio.all_tasks()),
+            what="stop running",
+        )
+        [teardown] = [task for task in asyncio.all_tasks() if task.get_name() == "player-stop"]
+        teardown.cancel()
+        await asyncio.gather(teardown, stopping, return_exceptions=True)
+        assert await asyncio.wait_for(handle.wait(), 5.0) != 0
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            handle._process.kill()  # leave no process behind, whatever the test found
+        await asyncio.wait_for(handle.wait(), WAIT)
 
 
 async def test_the_player_gets_its_own_secrets_and_none_of_the_servers(

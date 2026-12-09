@@ -23,15 +23,18 @@ from cloud_service.player.runtime import PlayerConfig, PlayerRuntime
 from cloud_service.server import CloudServer
 from cloud_service.supervisor import PlayerHandle, PlayerLauncher, PlayerSpawnError, PlayerSpec
 from common.control import Connector, ControlChannel, MemoryChannel
-from common.errors import ControlConnectError
+from common.errors import ChannelClosed, CloseReason, ControlConnectError, ErrorCode
 from common.protocol import (
     ConnectRobot,
+    Error,
     Hello,
     MeshReady,
+    Message,
     PlayerHello,
     Register,
     Registered,
     SessionActive,
+    SessionClosed,
     SessionOffer,
     SessionPeers,
     SessionReady,
@@ -186,6 +189,33 @@ class _RemoteChannel(MemoryChannel):
         return False
 
 
+class StallingChannel(MemoryChannel):
+    """A channel that fails, or holds back, the sending of one type of message.
+
+    Both ends of a pair have this class. Set the attributes on the end the cloud service holds.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.fail_on: type[Message] | None = None
+        self.hold_on: type[Message] | None = None
+        self.holding = asyncio.Event()  # a send is held back
+        self.release = asyncio.Event()  # lets the held sends go
+        self.abandoned = 0  # held sends that were cancelled
+
+    async def send(self, message: Message) -> None:
+        if self.fail_on is not None and isinstance(message, self.fail_on):
+            raise ChannelClosed("the link dropped")
+        if self.hold_on is not None and isinstance(message, self.hold_on):
+            self.holding.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.abandoned += 1
+                raise
+        await super().send(message)
+
+
 class InProcessCloud:
     """A ``CloudServer`` on in memory channels. ``connect`` is the ``Connector`` clients use."""
 
@@ -230,6 +260,16 @@ class InProcessCloud:
         channel = await self.connect(remote=remote)
         assert isinstance(channel, MemoryChannel)
         peer = ScriptedPeer(channel)
+        self._scripted.append(peer)
+        return peer
+
+    async def scripted_on(self, client: MemoryChannel, server_end: MemoryChannel) -> ScriptedPeer:
+        """Like ``scripted``, on a channel pair the test built, such as one that fails a send."""
+        self._count += 1
+        self._tasks.spawn(
+            self.server.handle_connection(server_end), name=f"connection-{self._count}"
+        )
+        peer = ScriptedPeer(client)
         self._scripted.append(peer)
         return peer
 
@@ -286,6 +326,24 @@ async def scripted_user(
     return peer
 
 
+async def stalling_robot(cloud: InProcessCloud) -> tuple[ScriptedPeer, StallingChannel]:
+    """A registered robot whose link to the cloud service is a ``StallingChannel``."""
+    client, server_end = StallingChannel.pair("client", "cloud")
+    peer = await cloud.scripted_on(client, server_end)
+    await peer.send(Register(robot_id=ROBOT_ID, instance_id="instance-1", public_key=ROBOT_KEY))
+    await peer.expect(Registered)
+    return peer, server_end
+
+
+async def stalling_user(cloud: InProcessCloud) -> tuple[ScriptedPeer, StallingChannel]:
+    """An introduced user whose link to the cloud service is a ``StallingChannel``."""
+    client, server_end = StallingChannel.pair("client", "cloud")
+    peer = await cloud.scripted_on(client, server_end)
+    await peer.send(Hello(user_id="alice", public_key=USER_KEY))
+    await peer.expect(Welcome)
+    return peer, server_end
+
+
 async def scripted_player(
     cloud: InProcessCloud, *, key: str = PLAYER_KEY, token: str | None = None
 ) -> tuple[ScriptedPeer, PlayerSpec]:
@@ -328,3 +386,28 @@ async def scripted_session(
     for member in (player, robot, user):
         await member.expect(SessionActive)
     return player, session_id
+
+
+# ----------------------------------------------------------------------- what a test expects
+
+
+async def closed_with(peer: ScriptedPeer, reason: CloseReason) -> SessionClosed:
+    """The next message to ``peer`` is the closure of its session, for ``reason``."""
+    notice = await peer.expect(SessionClosed)
+    assert notice.reason == reason.value, notice
+    return notice
+
+
+async def failed_with(user: ScriptedPeer, code: ErrorCode, req_id: str = "connect-1") -> Error:
+    """The next message to ``user`` is the failure of its connect request, with ``code``."""
+    error = await user.expect(Error)
+    assert (error.code, error.req_id) == (code.value, req_id), error
+    return error
+
+
+async def nothing_left_behind(cloud: InProcessCloud) -> None:
+    """No Player runs, no session exists and the robot is free again."""
+    await eventually(lambda: cloud.launcher.running == 0, what="players stopped")
+    assert len(cloud.server.sessions) == 0
+    record = cloud.server.registry.get(ROBOT_ID)
+    assert record is None or record.session_id is None
