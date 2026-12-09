@@ -66,6 +66,8 @@ SECRET = "unit-test-secret-0123456789abcdef"
 # Scripted robots send no heartbeats, so these tests use a timeout they never reach.
 PATIENT = {"heartbeat_timeout": 30.0}
 QUIET = 0.05  # long enough for a wrongly finished call to show
+# A timeout that a test waits to expire.
+EXPIRES = 0.3
 
 
 class GatedCloseChannel(MemoryChannel):
@@ -211,10 +213,11 @@ async def test_a_request_before_the_introduction_is_refused(cloud: InProcessClou
     await refused(peer, ErrorCode.UNAUTHORIZED)
 
 
-async def test_a_silent_connection_is_closed_after_the_auth_timeout(cloud: InProcessCloud) -> None:
-    peer = await cloud.scripted()
-    await refused(peer, ErrorCode.UNAUTHORIZED)
-    await eventually(lambda: cloud.server.connection_count == 0, what="connection forgotten")
+async def test_a_silent_connection_is_closed_after_the_auth_timeout() -> None:
+    async with InProcessCloud(fast_cloud_config(auth_timeout=EXPIRES, **PATIENT)) as cloud:
+        peer = await cloud.scripted()
+        await refused(peer, ErrorCode.UNAUTHORIZED)
+        await eventually(lambda: cloud.server.connection_count == 0, what="connection forgotten")
 
 
 async def test_a_malformed_introduction_is_refused(cloud: InProcessCloud) -> None:
@@ -440,7 +443,7 @@ async def test_welcome_and_registered_are_the_only_replies_to_an_introduction(
 async def test_the_heartbeat_sweep_survives_a_failed_pass(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async with InProcessCloud(fast_cloud_config()) as cloud:
+    async with InProcessCloud(fast_cloud_config(heartbeat_timeout=EXPIRES)) as cloud:
         registry = cloud.server.registry
         original, calls = registry.expire, 0
 
@@ -458,7 +461,7 @@ async def test_the_heartbeat_sweep_survives_a_failed_pass(
             record = registry.get(ROBOT_ID)
             return record is not None and not record.online
 
-        await eventually(offline, timeout=3.0, what="silent robot marked offline")
+        await eventually(offline, what="silent robot marked offline")
         assert "heartbeat sweep failed, continuing" in caplog.text
 
 
@@ -503,6 +506,21 @@ async def test_a_channel_that_fails_to_close_does_not_make_the_connection_raise(
     await connection.close()
     await connection.close()
     assert connection.closed
+
+
+async def test_a_send_to_a_stalled_peer_gives_up_after_the_send_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Teardown notifies every member through ``try_send``, so one stall must not hold it."""
+
+    class StalledChannel(MemoryChannel):
+        async def send(self, message: object) -> None:
+            await asyncio.Event().wait()  # the peer's receive window stays full
+
+    connection = Connection(StalledChannel("cloud"))
+    sent = await asyncio.wait_for(connection.try_send(HeartbeatAck(seq=1), EXPIRES), 2.0)
+    assert sent is False
+    assert "send of heartbeat_ack timed out" in caplog.text
 
 
 # ----------------------------------------------------------------- members in a session

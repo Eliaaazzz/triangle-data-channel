@@ -7,12 +7,17 @@ Run one group with ``pytest -m unit`` or ``pytest -m integration``.
 
 from __future__ import annotations
 
+import logging
+import signal
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from common.limits import open_file_shortfall
+from common.limits import open_file_shortfall, raise_open_file_limit
+from common.logging_utils import SingleLineFormatter
 from common.pubsub.memory import MemoryNetwork
+from common.signals import BREAK_SIGNAL
 
 _TESTS_ROOT = Path(__file__).parent
 # The integration tests keep several pub/sub nodes open in this process. macOS starts a
@@ -21,7 +26,7 @@ OPEN_FILES = 1024
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    open_file_shortfall(OPEN_FILES)
+    raise_open_file_limit(OPEN_FILES)
 
 
 def pytest_report_header() -> str | None:
@@ -38,6 +43,27 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         group = relative.parts[0] if relative.parts else ""
         if group in ("unit", "integration"):
             item.add_marker(getattr(pytest.mark, group))
+
+
+@pytest.fixture(autouse=True)
+def undo_what_a_main_leaves_behind() -> Iterator[None]:
+    """Undo the process wide changes of a program's ``main`` that a test called.
+
+    ``setup_logging`` installs a handler that writes to the stderr pytest captured for that
+    test. The stream is closed when the test ends, and every later log record would fail
+    inside the handler. ``interrupt_on_break`` replaces the Ctrl+Break handler.
+    """
+    root = logging.getLogger()
+    level = root.level
+    on_break = signal.getsignal(BREAK_SIGNAL) if BREAK_SIGNAL is not None else None
+    yield
+    for handler in list(root.handlers):
+        if isinstance(handler.formatter, SingleLineFormatter):
+            root.removeHandler(handler)
+            handler.close()
+    root.setLevel(level)
+    if BREAK_SIGNAL is not None and on_break is not None:
+        signal.signal(BREAK_SIGNAL, on_break)
 
 
 @pytest.fixture

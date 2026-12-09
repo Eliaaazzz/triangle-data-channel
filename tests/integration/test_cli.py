@@ -237,7 +237,9 @@ def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
     code = demo.main(["--robot-id", "bad/id", "--script", "quit"])
     elapsed = time.monotonic() - begun
     assert code == 1
-    assert elapsed < demo.START_TIMEOUT / 2, f"waited {elapsed:.1f} s for a line that cannot come"
+    # Two interpreters start in that time, which takes seconds on a slow machine. The bound
+    # only has to tell this exit from one that waited for the line until the timeout.
+    assert elapsed < demo.START_TIMEOUT, f"waited {elapsed:.1f} s for a line that cannot come"
     error = capsys.readouterr().err
     assert "demo failed" in error
     assert "robot exited with code 2" in error

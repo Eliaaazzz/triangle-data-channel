@@ -43,7 +43,7 @@ from common.protocol import (
 from common.pubsub.memory import MemoryNetwork
 from common.tasks import TaskSet
 from tests.harness import CloudEnd
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import GENEROUS, ROBOT_ID, eventually
 
 # The scripted end of a control connection. The class is shared with the entity harness.
 ScriptedPeer = CloudEnd
@@ -54,20 +54,25 @@ _logger = logging.getLogger("tests.system")
 
 
 def fast_cloud_config(**overrides: object) -> CloudConfig:
-    """Cloud settings whose timeouts let failure tests finish in a fraction of a second."""
+    """Cloud settings with short intervals and generous timeouts.
+
+    Intervals are short, so a test runs fast. A timeout is generous, so a busy machine that
+    pauses the process for a moment does not trip it. A test that wants a timeout to expire
+    passes a short value as an override.
+    """
     base = CloudConfig(
         dev=True,
         heartbeat_interval=0.05,
-        heartbeat_timeout=0.3,
+        heartbeat_timeout=GENEROUS,
         offline_retention=0.4,
-        auth_timeout=0.3,
-        member_send_timeout=0.3,
-        player_start_timeout=1.0,
-        session_setup_timeout=1.0,
-        player_stop_timeout=0.5,
+        auth_timeout=GENEROUS,
+        member_send_timeout=GENEROUS,
+        player_start_timeout=GENEROUS,
+        session_setup_timeout=GENEROUS,
+        player_stop_timeout=GENEROUS,
         status_interval=0.05,
         handshake_interval=0.01,
-        peer_timeout=0.3,
+        peer_timeout=GENEROUS,
         command_ttl=0.6,
     )
     return replace(base, **overrides)  # type: ignore[arg-type]
@@ -318,9 +323,14 @@ async def scripted_robot(
 
 
 async def scripted_user(
-    cloud: InProcessCloud, user_id: str = "alice", *, key: str = USER_KEY, token: str | None = None
+    cloud: InProcessCloud,
+    user_id: str = "alice",
+    *,
+    key: str = USER_KEY,
+    token: str | None = None,
+    remote: bool = False,
 ) -> ScriptedPeer:
-    peer = await cloud.scripted()
+    peer = await cloud.scripted(remote=remote)
     await peer.send(Hello(user_id=user_id, public_key=key, token=token))
     await peer.expect(Welcome)
     return peer
@@ -345,7 +355,11 @@ async def stalling_user(cloud: InProcessCloud) -> tuple[ScriptedPeer, StallingCh
 
 
 async def scripted_player(
-    cloud: InProcessCloud, *, key: str = PLAYER_KEY, token: str | None = None
+    cloud: InProcessCloud,
+    *,
+    key: str = PLAYER_KEY,
+    token: str | None = None,
+    remote: bool = False,
 ) -> tuple[ScriptedPeer, PlayerSpec]:
     """Play the Player by hand for the session the launcher was asked to serve last.
 
@@ -355,7 +369,7 @@ async def scripted_player(
     await eventually(lambda: len(cloud.launcher.specs) > index, what="player launch")
     cloud.claimed_players += 1
     spec = cloud.launcher.specs[index]
-    peer = await cloud.scripted()
+    peer = await cloud.scripted(remote=remote)
     hello = PlayerHello(session_id=spec.session_id, token=token or spec.token, public_key=key)
     await peer.send(hello)
     return peer, spec

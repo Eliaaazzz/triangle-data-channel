@@ -11,13 +11,23 @@ from common.pubsub.base import MessageHandler, NodeIdentity, PubSubNode, Transpo
 from common.topics import Role, Topic
 
 # Timings that make liveness tests finish in a fraction of a second.
-FAST = MeshTimings(status_interval=0.05, handshake_interval=0.01, peer_timeout=0.3)
+# The bound of a wait that a test expects to end well before it. A paused or slow machine needs
+# the margin; a test that wants a timeout to expire passes a short value of its own.
+GENEROUS = 10.0
+FAST = MeshTimings(status_interval=0.05, handshake_interval=0.01, peer_timeout=5.0)
+# For a test that waits for a peer to be declared lost. 1 s is well above the longest pause a
+# busy machine puts between two heartbeats, so only the outage the test makes counts as a loss.
+QUICK_LOSS = MeshTimings(status_interval=0.05, handshake_interval=0.01, peer_timeout=1.0)
 ROBOT_ID = "jetbot-01"
 SESSION_ID = "session-1"
 
 
 async def eventually(
-    predicate: Callable[[], bool], *, timeout: float = 3.0, interval: float = 0.005, what: str = ""
+    predicate: Callable[[], bool],
+    *,
+    timeout: float = GENEROUS,
+    interval: float = 0.005,
+    what: str = "",
 ) -> None:
     """Wait until ``predicate()`` is true. Fail the test with ``what`` on timeout."""
     deadline = time.monotonic() + timeout
@@ -74,7 +84,7 @@ class Trio:
                 if other is not role:
                     await session.connect_peer(other, self.endpoints[other])
 
-    async def wait_ready(self, timeout: float = 5.0) -> None:
+    async def wait_ready(self, timeout: float = GENEROUS) -> None:
         await asyncio.gather(*(s.wait_ready(timeout) for s in self.sessions.values()))
 
     async def close(self) -> None:

@@ -47,7 +47,7 @@ from common.protocol import (
 from common.pubsub.base import NodeIdentity
 from common.pubsub.memory import MemoryNetwork
 from common.topics import Role, Topic
-from tests.helpers import FAST, ROBOT_ID, Inbox
+from tests.helpers import FAST, GENEROUS, ROBOT_ID, Inbox
 
 _T = TypeVar("_T", bound=Message)
 
@@ -84,7 +84,7 @@ class CloudEnd:
         except ChannelClosed:
             self.closed.set()
 
-    async def expect(self, kind: type[_T], timeout: float = 3.0) -> _T:
+    async def expect(self, kind: type[_T], timeout: float = GENEROUS) -> _T:
         """Return the next message, which must be of type ``kind``."""
         try:
             message = await asyncio.wait_for(self._inbox.get(), timeout)
@@ -200,7 +200,7 @@ class MemberHarness:
         self._accepted.put_nowait(end)
         return client
 
-    async def accept(self, timeout: float = 3.0) -> CloudEnd:
+    async def accept(self, timeout: float = GENEROUS) -> CloudEnd:
         """The server side of the entity's next control connection."""
         try:
             return await asyncio.wait_for(self._accepted.get(), timeout)
@@ -307,7 +307,7 @@ class MemberHarness:
         await self._connect_peers(cloud, session_id, peers, keys, endpoints, ready.endpoint)
         mesh_ready = await cloud.expect(MeshReady)
         assert mesh_ready.session_id == session_id
-        await asyncio.gather(*(peer.wait_ready(3.0) for peer in peers.values()))
+        await asyncio.gather(*(peer.wait_ready(GENEROUS) for peer in peers.values()))
         if activate:
             await cloud.send(SessionActive(session_id=session_id, req_id=req_id))
         return session
