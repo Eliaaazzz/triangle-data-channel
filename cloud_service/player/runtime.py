@@ -23,12 +23,19 @@ from cloud_service.player.processing import (
 from common.auth import PLAYER_TOKEN_ENV
 from common.config import ClientNetworkConfig, env_bool, env_float
 from common.control import Connector, ControlChannel
-from common.errors import ChannelClosed, ConfigError, ControlConnectError, ProtocolError
+from common.errors import (
+    ChannelClosed,
+    ConfigError,
+    ControlConnectError,
+    MessageTooLarge,
+    ProtocolError,
+)
 from common.logging_utils import entity_logger
 from common.mesh import MeshMessage, MeshSession
 from common.participant import MeshParticipant
 from common.protocol import Error, Message, PlayerHello, SessionOffer
 from common.pubsub.base import Transport
+from common.tasks import Teardown
 from common.topics import Role, Topic
 
 EXIT_OK = 0
@@ -94,10 +101,13 @@ class PlayerRuntime:
 
     async def run(self) -> int:
         try:
-            channel = await self._connect()
+            channel = await self._connect_or_stop()
         except ControlConnectError as exc:
             self._logger.error("cannot reach the cloud service: %s", exc)
             return EXIT_CONTROL_LOST
+        if channel is None:
+            self._logger.info("stop requested before the connection was open")
+            return EXIT_OK
         participant = MeshParticipant(
             role=Role.PLAYER,
             label=self._config.session_id,
@@ -109,12 +119,37 @@ class PlayerRuntime:
             quiet_heartbeats=self._config.quiet_heartbeats,
             logger=self._logger,
         )
+        release = Teardown(
+            lambda: self._release(participant, channel),
+            name=f"player-release-{self._config.session_id}",
+        )
         try:
             return await self._serve(channel, participant)
         finally:
+            await release()  # a cancellation cannot stop it halfway
+
+    async def _release(self, participant: MeshParticipant, channel: ControlChannel) -> None:
+        try:
             # Publishes the offline status, then releases the sockets and the auth thread.
             await participant.close()
+        finally:
             await channel.close()
+
+    async def _connect_or_stop(self) -> ControlChannel | None:
+        """Open the control connection. Return None if a stop request comes first."""
+        connecting = asyncio.ensure_future(self._connect())
+        stopping = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({connecting, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if not stopping.done():
+                return connecting.result()
+        finally:
+            stopping.cancel()
+            connecting.cancel()  # does nothing once the connection is open
+            await asyncio.gather(connecting, stopping, return_exceptions=True)
+        if connecting.done() and not connecting.cancelled() and connecting.exception() is None:
+            await connecting.result().close()  # it opened at the same moment: let go of it
+        return None
 
     async def _serve(self, channel: ControlChannel, participant: MeshParticipant) -> int:
         hello = PlayerHello(
@@ -153,15 +188,14 @@ class PlayerRuntime:
             receiving = asyncio.ensure_future(channel.receive())
             try:
                 await asyncio.wait({receiving, stopping}, return_when=asyncio.FIRST_COMPLETED)
-                if not receiving.done():
+                if stopping.done():  # a stop request wins over a message that is ready too
                     return None
                 return receiving.result()
             except ProtocolError as exc:
                 self._logger.warning("ignored a malformed control message: %s", exc)
             finally:
-                if not receiving.done():
-                    receiving.cancel()
-                    await asyncio.gather(receiving, return_exceptions=True)
+                receiving.cancel()  # does nothing once a message has arrived
+                await asyncio.gather(receiving, return_exceptions=True)
 
     def _configure(self, session: MeshSession, offer: SessionOffer) -> None:
         async def on_sensor(message: MeshMessage) -> None:
@@ -174,7 +208,11 @@ class PlayerRuntime:
         result = process(message.payload, self._config.thresholds)
         # ``ref`` names the sample this result answers, so a receiver can pair the two
         # without synchronized clocks (docs/DESIGN.md section 6.3).
-        await session.publish(Topic.PROCESSED, result, ref=message.seq)
+        try:
+            await session.publish(Topic.PROCESSED, result, ref=message.seq)
+        except MessageTooLarge as exc:  # the answer carries a status, so it is a little larger
+            self._logger.warning("skipped sample %d: %s", message.seq, exc)
+            return
         self.processed += 1
 
     def _on_end(self, reason: str, detail: str) -> None:

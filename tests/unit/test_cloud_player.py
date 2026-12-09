@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import math
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -28,8 +30,10 @@ from cloud_service.player.runtime import (
 )
 from common.auth import PLAYER_TOKEN_ENV
 from common.config import ClientNetworkConfig
-from common.errors import CloseReason, ConfigError, ErrorCode
+from common.errors import CloseReason, ConfigError, ControlConnectError, ErrorCode
+from common.participant import MeshParticipant
 from common.protocol import Error, PlayerHello
+from common.pubsub.base import MAX_FRAME_BYTES
 from common.topics import Role, Topic
 from tests.harness import CloudEnd, MemberHarness
 from tests.helpers import SESSION_ID, eventually
@@ -244,3 +248,102 @@ async def test_an_unreachable_cloud_is_reported_as_an_exit_code() -> None:
         assert await runtime.run() == EXIT_CONTROL_LOST
     finally:
         await harness.close()
+
+
+async def test_a_stop_during_a_slow_connect_ends_the_run_without_a_hello() -> None:
+    harness = MemberHarness(Role.PLAYER)
+    connecting = asyncio.Event()
+    abandoned = asyncio.Event()
+
+    async def never_connects() -> object:
+        connecting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            abandoned.set()
+        raise ControlConnectError("unreachable")
+
+    runtime = PlayerRuntime(
+        PlayerConfig(session_id=SESSION_ID, token=TOKEN),
+        transport=harness.transport,
+        connect=never_connects,  # type: ignore[arg-type]
+    )
+    run = asyncio.create_task(runtime.run())
+    try:
+        await asyncio.wait_for(connecting.wait(), WAIT)
+        runtime.stop()
+        assert await asyncio.wait_for(run, WAIT) == EXIT_OK
+        assert abandoned.is_set()  # the connection attempt was cancelled
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await harness.close()
+
+
+async def test_a_stop_that_arrives_with_the_connection_sends_no_hello() -> None:
+    harness = MemberHarness(Role.PLAYER)
+    runtime = PlayerRuntime(
+        PlayerConfig(session_id=SESSION_ID, token=TOKEN),
+        transport=harness.transport,
+        connect=harness.connect,
+    )
+    runtime.stop()  # before the connection exists
+    try:
+        assert await asyncio.wait_for(runtime.run(), WAIT) == EXIT_OK
+        cloud = await harness.accept()
+        await asyncio.wait_for(cloud.closed.wait(), WAIT)  # the Player let go of it
+        assert cloud.pending() == []  # and never said hello
+    finally:
+        await harness.close()
+
+
+async def test_a_stop_wins_over_a_control_message_that_is_ready_with_it(rig: Rig) -> None:
+    await rig.hello()
+    await rig.cloud.send(Error(code=ErrorCode.UNAUTHORIZED.value, message="invalid player token"))
+    rig.runtime.stop()  # nothing awaited in between: the Player finds both ready at once
+    assert await rig.exit_code() == EXIT_OK
+
+
+async def test_a_cancellation_while_the_mesh_closes_still_closes_the_control_connection(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+    close = MeshParticipant.close
+
+    async def slow_close(self: MeshParticipant, *args: object, **kwargs: object) -> None:
+        closing.set()
+        await finish.wait()
+        await close(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(MeshParticipant, "close", slow_close)
+    await rig.hello()
+    rig.run.cancel()  # the first cancellation ends the session loop
+    await asyncio.wait_for(closing.wait(), WAIT)
+    rig.run.cancel()  # the second one arrives while the mesh is closing
+    finish.set()
+    await asyncio.gather(rig.run, return_exceptions=True)
+    await asyncio.wait_for(rig.cloud.closed.wait(), WAIT)
+
+
+async def test_a_sample_whose_answer_is_too_large_is_skipped_with_one_warning(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    hello = await rig.hello()
+    session = await rig.harness.open_session(
+        rig.cloud, public_key=hello.public_key, session_id=SESSION_ID
+    )
+    # The sample fits the frame limit. The answer carries the status as well and does not.
+    fitting = MAX_FRAME_BYTES - len(json.dumps({"state": 25.5, "pad": ""})) - 5
+    with caplog.at_level(logging.WARNING):
+        await session.robot.publish(Topic.SENSOR, {"state": 25.5, "pad": "x" * fitting})
+        await session.robot.publish(Topic.SENSOR, {"state": 26.5})
+        user = session.inbox[Role.USER]
+        await eventually(lambda: len(user.payloads(Topic.PROCESSED)) == 1, what="the next answer")
+    assert user.payloads(Topic.PROCESSED) == [{"state": 26.5, "status": "normal"}]
+    assert rig.runtime.processed == 1  # the skipped sample is not counted
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is None  # one line without a traceback
+    assert "processed" in warnings[0].getMessage()
+    assert str(MAX_FRAME_BYTES + 15) in warnings[0].getMessage()
