@@ -117,6 +117,32 @@ def test_robot_status_ignores_other_payloads(payload: dict) -> None:
     assert RobotStatus.from_payload(payload) is None
 
 
+@pytest.mark.parametrize(
+    "unusable",
+    [10**400, -(10**400), "0.5", None, True, [0.5], {"v": 1}],
+    ids=["huge", "huge-negative", "string", "null", "boolean", "array", "object"],
+)
+def test_a_motor_value_that_is_no_usable_number_reads_as_zero(unusable: object) -> None:
+    # An integer with 400 digits does not fit a float: float() raises OverflowError for it.
+    payload = {
+        "entity": "robot",
+        "state": "idle",
+        "armed": True,
+        "epoch": 1,
+        "motors": {"left": unusable, "right": 0.25},
+    }
+    status = RobotStatus.from_payload(payload)
+    assert status is not None
+    assert (status.left, status.right) == (0.0, 0.25)
+
+
+def test_a_large_integer_that_fits_a_float_is_kept() -> None:
+    payload = {"entity": "robot", "state": "idle", "armed": True, "epoch": 1}
+    status = RobotStatus.from_payload({**payload, "motors": {"left": 3, "right": 10**300}})
+    assert status is not None
+    assert (status.left, status.right) == (3.0, 1e300)
+
+
 def test_tokens_are_per_identity() -> None:
     secret = "s3cret"
     robot_token = derive_token(secret, Role.ROBOT, "jetbot-01")

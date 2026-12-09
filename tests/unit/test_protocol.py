@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import enum
 import json
 
 import pytest
@@ -123,6 +124,59 @@ def test_integers_are_accepted_where_floats_are_expected() -> None:
 def test_malformed_messages_are_rejected(raw: str | bytes) -> None:
     with pytest.raises(ProtocolError):
         decode(raw)
+
+
+# Text a hostile peer chooses: a forged log line, a terminal escape, and a great length.
+FORGED = "evil\n00:00:00 INFO [cloud] robot x registered\x1b[2J" + "k" * 5000
+# Room for an error message around the one quoted name, and no more.
+MAX_ERROR_CHARS = protocol.MAX_SHOWN_CHARS + 120
+
+
+def _decode_error(raw: str) -> str:
+    with pytest.raises(ProtocolError) as info:
+        decode(raw)
+    return str(info.value)
+
+
+def _assert_escaped_and_bounded(text: str) -> None:
+    assert text.isprintable()  # no line break, no escape character, nothing that reorders text
+    assert len(text) <= MAX_ERROR_CHARS
+
+
+def test_an_object_key_in_an_error_is_escaped_and_bounded() -> None:
+    peers = {FORGED: {"public_key": 1}}
+    text = _decode_error(json.dumps({"type": "session_peers", "session_id": "s", "peers": peers}))
+    _assert_escaped_and_bounded(text)
+    assert "evil" in text  # the reader still sees which field was wrong
+    assert text.endswith("public_key: expected string")
+
+
+def test_a_key_of_the_longest_quoted_length_is_shown_whole() -> None:
+    key = "k" * protocol.MAX_SHOWN_CHARS
+    raw = json.dumps({"type": "session_peers", "session_id": "s", "peers": {key: {}}})
+    assert _decode_error(raw).startswith(f"session_peers.peers.{key}.public_key: missing")
+    longer = "k" * (protocol.MAX_SHOWN_CHARS + 1)
+    raw = json.dumps({"type": "session_peers", "session_id": "s", "peers": {longer: {}}})
+    assert f"{key[:-3]}..." in _decode_error(raw)
+
+
+def test_an_unknown_message_type_in_an_error_is_escaped_and_bounded() -> None:
+    text = _decode_error(json.dumps({"type": FORGED}))
+    _assert_escaped_and_bounded(text)
+    assert text.startswith("unknown message type 'evil")
+    assert _decode_error('{"type": "no_such_message"}') == "unknown message type 'no_such_message'"
+
+
+def test_a_value_that_is_no_member_of_an_enum_is_escaped_and_bounded() -> None:
+    class Color(enum.Enum):
+        RED = "red"
+
+    for value in (FORGED, [FORGED] * 50, {FORGED: FORGED}):
+        with pytest.raises(ProtocolError) as info:
+            protocol._coerce(value, Color, "color")
+        _assert_escaped_and_bounded(str(info.value))
+        assert str(info.value).startswith("color: ")
+        assert str(info.value).endswith(" is not a valid Color")
 
 
 def test_oversized_messages_are_rejected() -> None:
@@ -289,6 +343,51 @@ def test_a_member_on_another_machine_cannot_advertise_its_own_loopback(endpoint:
         "tcp://localhost.example.com:5000",
     ):
         assert validate_tcp_endpoint(routable, allow_loopback=False) == routable
+
+
+# The names that the hosts files of common systems give to the loopback address.
+HOSTS_FILE_LOOPBACK_NAMES = [
+    "localhost",
+    "localhost.localdomain",
+    "localhost4",
+    "localhost4.localdomain4",
+    "localhost6",
+    "localhost6.localdomain6",
+    "ip6-localhost",
+    "ip6-loopback",
+]
+
+
+@pytest.mark.parametrize("name", HOSTS_FILE_LOOPBACK_NAMES)
+@pytest.mark.parametrize("spelling", [str.lower, str.upper, str.title], ids=["low", "up", "title"])
+def test_the_loopback_names_of_a_hosts_file_count_as_loopback(name: str, spelling) -> None:
+    endpoint = f"tcp://{spelling(name)}:5000"
+    assert validate_tcp_endpoint(endpoint) == endpoint
+    with pytest.raises(ProtocolError, match="own host"):
+        validate_tcp_endpoint(endpoint, allow_loopback=False)
+
+
+@pytest.mark.parametrize("domain", ["localhost", "localhost.localdomain"])
+def test_every_name_below_a_loopback_domain_counts_as_loopback(domain: str) -> None:
+    for endpoint in (f"tcp://evil.{domain}:5000", f"tcp://A.B.{domain.upper()}:5000"):
+        with pytest.raises(ProtocolError, match="own host"):
+            validate_tcp_endpoint(endpoint, allow_loopback=False)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "tcp://localhost5:5000",
+        "tcp://my-localhost6:5000",
+        "tcp://localdomain:5000",
+        "tcp://ip6-localnet:5000",
+        "tcp://ip6-localhost.example.com:5000",
+        "tcp://localhost4.example:5000",
+        "tcp://localhost.localdomain.example:5000",
+    ],
+)
+def test_names_that_only_look_like_a_loopback_name_stay_routable(endpoint: str) -> None:
+    assert validate_tcp_endpoint(endpoint, allow_loopback=False) == endpoint
 
 
 @pytest.mark.parametrize(

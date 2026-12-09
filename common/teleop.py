@@ -85,8 +85,8 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
             REJECT_INVALID_COMMAND, f"unknown command {name!r}; expected one of {ALL_COMMANDS}"
         )
     if name == STOP:
-        # Stop is always accepted (docs/DESIGN.md section 7.1). No other field of the payload
-        # is read, so none of them can turn a stop into a rejected command.
+        # No field of a stop's payload is read, so none of them can turn a stop into a
+        # rejected command (docs/DESIGN.md section 7.1). Only a failing driver rejects one.
         return Command(STOP)
     speed = payload.get("speed")
     if speed is not None:
@@ -199,6 +199,10 @@ class RobotStatus:
 
 
 def _number(value: object) -> float:
+    """``value`` as a float, or 0.0 if the peer sent no number a float can hold."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:  # an integer with hundreds of digits
+        return 0.0

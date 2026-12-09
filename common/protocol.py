@@ -20,9 +20,13 @@ from enum import Enum
 from typing import Any, ClassVar, TypeVar, Union, get_args, get_origin, get_type_hints
 
 from common.errors import ProtocolError
+from common.text import remote_text
 
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 64 * 1024
+# How many characters of a name or value that a peer chose an error message quotes. The text of
+# a ``ProtocolError`` goes into a log and back to the sender.
+MAX_SHOWN_CHARS = 40
 
 _REGISTRY: dict[str, type[Message]] = {}
 _M = TypeVar("_M", bound="type[Message]")
@@ -276,8 +280,13 @@ def decode(raw: str | bytes) -> Message:
         raise ProtocolError("message has no 'type'")
     cls = _REGISTRY.get(type_name)
     if cls is None:
-        raise ProtocolError(f"unknown message type {type_name!r}")
+        raise ProtocolError(f"unknown message type {_shown(type_name)}")
     return _build(cls, data, type_name)
+
+
+def _shown(value: object) -> str:
+    """``repr(value)`` for an error message: escaped by ``repr``, and cut to a short length."""
+    return remote_text(repr(value), MAX_SHOWN_CHARS)
 
 
 @functools.cache
@@ -309,6 +318,17 @@ def _finite_float(value: int | float, path: str) -> float:
     return number
 
 
+def _coerce_mapping(value: Any, expected: Any, path: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ProtocolError(f"{path}: expected object")
+    value_type = get_args(expected)[1]
+    # A key is the peer's text, and the path ends up in the error message.
+    return {
+        str(k): _coerce(v, value_type, f"{path}.{remote_text(str(k), MAX_SHOWN_CHARS)}")
+        for k, v in value.items()
+    }
+
+
 def _coerce(value: Any, expected: Any, path: str) -> Any:
     origin = get_origin(expected)
     if origin in (Union, types.UnionType):
@@ -338,10 +358,7 @@ def _coerce(value: Any, expected: Any, path: str) -> Any:
             raise ProtocolError(f"{path}: expected number")
         return _finite_float(value, path)
     if origin is dict:
-        if not isinstance(value, dict):
-            raise ProtocolError(f"{path}: expected object")
-        value_type = get_args(expected)[1]
-        return {str(k): _coerce(v, value_type, f"{path}.{k}") for k, v in value.items()}
+        return _coerce_mapping(value, expected, path)
     if origin is list:
         if not isinstance(value, list):
             raise ProtocolError(f"{path}: expected array")
@@ -355,7 +372,8 @@ def _coerce(value: Any, expected: Any, path: str) -> Any:
         try:
             return expected(value)
         except ValueError as exc:
-            raise ProtocolError(f"{path}: {value!r} is not a valid {expected.__name__}") from exc
+            shown = _shown(value)
+            raise ProtocolError(f"{path}: {shown} is not a valid {expected.__name__}") from exc
     raise ProtocolError(f"{path}: unsupported field type {expected!r}")  # pragma: no cover
 
 
@@ -369,6 +387,21 @@ _TCP_ENDPOINT = re.compile(rf"^tcp://(?P<host>{_HOST}):(?P<port>[0-9]{{1,5}})$")
 # libraries accept: "0", "127.1", "0x7f.0.0.1". Only the plain dotted form is allowed.
 _NUMERIC_HOST = re.compile(r"(^|\.)(0[xX][0-9A-Fa-f]*|[0-9]+)$")
 _THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")  # "this host" or "no address" (RFC 1122)
+# Names that the hosts file or the resolver of a common system maps to the loopback address.
+_LOOPBACK_NAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "localhost4",
+        "localhost4.localdomain4",
+        "localhost6",
+        "localhost6.localdomain6",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
+# Every name below these resolves to loopback as well (RFC 6761, and nss-myhostname).
+_LOOPBACK_DOMAINS = (".localhost", ".localhost.localdomain")
 
 
 def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> str:
@@ -379,10 +412,13 @@ def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> s
     ``inproc://``), several addresses at once, or a wildcard address.
 
     ``allow_loopback=False`` also refuses loopback and link local addresses. The cloud
-    service passes it for a member whose control connection comes from another machine:
-    such an address would point that member's peers at a port on their own hosts. The names
-    ``localhost`` and ``*.localhost`` count as loopback. Other host names are not resolved, so
-    the check covers literal addresses and these reserved names only.
+    service passes it unless every member of the session connects from its own host: such an
+    address would point a member's peers at a port on their own hosts. Host names are not
+    resolved. A name counts as loopback, in any letter case, when it is one of the names that
+    common hosts files give the loopback address (``localhost``, ``localhost.localdomain``,
+    ``localhost4``, ``localhost4.localdomain4``, ``localhost6``, ``localhost6.localdomain6``,
+    ``ip6-localhost``, ``ip6-loopback``) or lies below ``.localhost`` or
+    ``.localhost.localdomain``. Literal addresses are checked as addresses.
     """
     if not isinstance(endpoint, str) or len(endpoint) > 300:
         raise ProtocolError("endpoint must be a short string")
@@ -392,8 +428,11 @@ def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> s
     if not 1 <= int(match["port"]) <= 65535:
         raise ProtocolError(f"endpoint {endpoint!r} has an invalid port")
     host = match["host"]
-    name = host.lower().rstrip(".")  # _HOST allows no trailing dot, and DNS would ignore one
-    local = name == "localhost" or name.endswith(".localhost")
+    name = host.lower()
+    # This rule asks whether a name may be loopback and says yes for every name above, so it
+    # refuses more. ``common.config.is_loopback`` asks whether a host is certainly local, says
+    # yes only then, and refuses more in its own way (TLS, ``--dev``). They stay apart.
+    local = name in _LOOPBACK_NAMES or name.endswith(_LOOPBACK_DOMAINS)
     if _NUMERIC_HOST.search(host):
         try:
             address = ipaddress.IPv4Address(host)

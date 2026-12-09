@@ -71,6 +71,15 @@ def test_clip_never_returns_more_than_the_limit(limit: int) -> None:
     assert len(remote_text(ESC * 10, limit)) <= limit
 
 
+@pytest.mark.parametrize("limit", [-1, -3, -1000])
+def test_a_negative_limit_acts_as_zero(limit: int) -> None:
+    assert clip("abcdef", limit) == ""
+    assert clip("", limit) == ""
+    assert remote_text("abcdef", limit) == ""
+    assert remote_text(f"a{NEWLINE}b", limit) == ""
+    assert remote_text(ESC * 10, limit) == ""
+
+
 def test_clip_with_a_limit_below_the_ellipsis_keeps_the_start_of_the_text() -> None:
     assert clip("abcdef", 2) == "ab"
     assert clip("abcdef", 0) == ""
