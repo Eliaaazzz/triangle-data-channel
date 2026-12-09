@@ -303,3 +303,12 @@ async def test_the_scale_rate_divides_by_the_measured_window(
     rate = float(re.search(r"(\d+) msg/s", system.detail)[1])  # type: ignore[index]
     # Three answers in a window that lasted at least the stall. The nominal 0.1 s gives 30.
     assert 0 < rate <= 3 / stall
+
+
+def test_cleared_samples_forget_the_time_of_the_last_arrival() -> None:
+    samples = Samples()
+    samples.add(time.perf_counter_ns())
+    assert samples.last_arrival_ns > 0
+    samples.clear()
+    # A measurement in which nothing arrives must not see the warm up's last arrival.
+    assert (len(samples), samples.last_arrival_ns) == (0, 0)

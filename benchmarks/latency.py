@@ -137,6 +137,10 @@ class Samples(list[int]):
         self.last_arrival_ns = time.perf_counter_ns()
         self.append(self.last_arrival_ns - started_ns)
 
+    def clear(self) -> None:
+        super().clear()
+        self.last_arrival_ns = 0
+
 
 def counted(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
