@@ -98,9 +98,9 @@ class Console:
 
 
 def stop_unconfirmed_text(session: UserSession) -> str:
-    """What the operator must know when no idle report followed a stop."""
+    """What the operator must know when the robot did not report a stop as executed."""
     return (
-        "STOP NOT CONFIRMED: the robot did not report idle. "
+        "STOP NOT CONFIRMED: the robot did not report the stop as executed. "
         f"Without renewals its motion lease ends within {session.command_ttl:g} s."
     )
 
@@ -244,7 +244,7 @@ class CommandInterpreter:
     def _run_status(self) -> None:
         robot = self._session.robot
         if robot is None:
-            self._console.write("Robot: unknown (no status received yet)")
+            self._console.write("Robot: unknown (waiting for its next status)")
         else:
             fault = f" fault={robot.fault}" if robot.fault else ""
             self._console.write(

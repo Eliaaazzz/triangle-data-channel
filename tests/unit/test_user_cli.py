@@ -20,6 +20,7 @@ from common.protocol import (
     Error,
     Hello,
     ListRobots,
+    Message,
     RobotInfo,
     RobotList,
     SessionClosed,
@@ -614,13 +615,23 @@ async def test_sleep_ends_when_the_operator_types() -> None:
         await harness.close()
 
 
+@pytest.mark.parametrize(
+    ("script", "moving", "refused"),
+    [
+        ("forward; quit", True, False),
+        # The operator's own stop went unconfirmed, and the last status still says idle.
+        ("forward; stop; quit", False, False),
+        # The cloud service refuses the request that ends the session.
+        ("forward; quit", True, True),
+    ],
+)
 async def test_leaving_while_the_robot_does_not_confirm_the_stop_is_an_error_exit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, script: str, moving: bool, refused: bool
 ) -> None:
     monkeypatch.setenv("MESH_STOP_CONFIRM_TIMEOUT", "0.1")
     harness = MemberHarness(Role.USER, command_ttl=0.3)
     console = _RecordingConsole()
-    arguments = ["connect", ROBOT_ID, "--quiet", "--script", "forward; quit"]
+    arguments = ["connect", ROBOT_ID, "--quiet", "--script", script]
     args = build_parser().parse_args(arguments)
     task = asyncio.create_task(
         run(args, transport=harness.transport, connect=harness.connect, console=console)
@@ -630,12 +641,15 @@ async def test_leaving_while_the_robot_does_not_confirm_the_stop_is_an_error_exi
     await cloud.send(Welcome(user_id=hello.user_id))
     req = await cloud.expect(ConnectRobot)
     hs = await harness.open_session(cloud, public_key=hello.public_key, req_id=req.req_id)
-    state = _RobotState(moving=True)  # it drives, and it never answers a stop
+    state = _RobotState(moving=moving)  # it never answers a stop
     hs.robot.set_status_provider(state.fields)
     await hs.robot.publish_status()
 
     disc = await cloud.expect(DisconnectRobot)
-    await cloud.send(Disconnected(req_id=disc.req_id, session_id=disc.session_id))
+    answer: Message = Disconnected(req_id=disc.req_id, session_id=disc.session_id)
+    if refused:
+        answer = Error(code=ErrorCode.SESSION_NOT_FOUND.value, message="gone", req_id=disc.req_id)
+    await cloud.send(answer)
     assert await task == EXIT_STOP_UNCONFIRMED
     assert any(line.startswith("STOP NOT CONFIRMED") for line in console.lines)
     assert any(c == {"command": "stop"} for c in hs.inbox[Role.ROBOT].payloads(Topic.COMMAND))

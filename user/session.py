@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from common.errors import MeshError
 from common.logging_utils import entity_logger
 from common.mesh import MeshMessage, MeshSession
 from common.participant import LOCAL_CLOSE
-from common.tasks import TaskSet, wait_for
+from common.tasks import TaskSet, Teardown, wait_for
 from common.teleop import (
     EVENT_COMMAND_EXECUTED,
     EVENT_COMMAND_REJECTED,
@@ -41,6 +42,9 @@ from user.config import (
 
 MAX_NOTE_CHARS = 1000
 RENEWAL_DIVISOR = 3.0
+# Stands for the number of a motion command whose publish call was cancelled: nobody knows
+# whether it left, and no stop that was sent before it can answer for it.
+_NUMBER_UNKNOWN = sys.maxsize
 
 EVENT_MOTION_CANCELLED = "motion_cancelled"
 EVENT_PEER_LOST = "peer_lost"
@@ -107,6 +111,9 @@ class UserSession:
         self._robot: RobotStatus | None = None
         # The number of the last stop command the robot reported as executed, standing still.
         self._stop_executed: int | None = None
+        # Commands are numbered in the order they leave. This is the number of the last
+        # motion command, and 0 before the first one.
+        self._motion_sent = 0
         self._status_waiters: set[asyncio.Event] = set()
 
         self._intent: Command | None = None
@@ -114,6 +121,7 @@ class UserSession:
         self._intent_seqs: set[int] = set()
         self._renewal_task: asyncio.Task[Any] | None = None
         self._tasks = TaskSet(self._logger)
+        self._release = Teardown(self._tasks.close, name=f"user-session-close-{mesh.session_id}")
         self._listeners: list[SessionListener] = []
 
         mesh.on(Topic.STATUS, self._on_status)
@@ -143,6 +151,18 @@ class UserSession:
     def intent(self) -> Command | None:
         return self._intent
 
+    @property
+    def stop_owed(self) -> bool:
+        """True while the robot may be moving on an order of this session.
+
+        That is the case from the moment a motion command goes out until the robot reports
+        a later stop command as executed. A stop that was sent and never confirmed leaves it
+        true, so whoever ends the session knows that one more stop is due.
+        """
+        if self._intent is not None:
+            return True
+        return self._motion_sent > (self._stop_executed or 0)
+
     # ------------------------------------------------------------------ lifecycle
 
     def mark_active(self) -> None:
@@ -151,17 +171,20 @@ class UserSession:
             self._active = True
 
     async def close(self, reason: str = LOCAL_CLOSE, detail: str = "") -> None:
-        """Close the session, cancel any motion intent, and release tasks. Idempotent."""
-        if self._closed:
-            return
-        self._closed = True
-        self._active = False
-        self._close_reason = reason
-        self._cancel_intent(CANCEL_SESSION_CLOSED)
-        self._closed_event.set()
-        self._notify_status_waiters()
-        self._emit(SessionEvent(kind=EVENT_CLOSED, detail=detail, reason=reason))
-        await self._tasks.close()
+        """Close the session, cancel any motion intent, and release its tasks.
+
+        The first call decides the reason. Every caller returns once the tasks have ended,
+        and a caller that is cancelled does not stop the release.
+        """
+        if not self._closed:
+            self._closed = True
+            self._active = False
+            self._close_reason = reason
+            self._cancel_intent(CANCEL_SESSION_CLOSED)
+            self._closed_event.set()
+            self._notify_status_waiters()
+            self._emit(SessionEvent(kind=EVENT_CLOSED, detail=detail, reason=reason))
+        await self._release()
 
     async def wait_closed(self) -> str:
         """Wait until the session closes and return the close reason."""
@@ -189,7 +212,9 @@ class UserSession:
 
         The latest request wins. A ``stop()`` or another ``drive()`` that arrives while this
         call still waits for the robot to arm ends it with ``SessionNotReady``, and nothing
-        is published.
+        is published. The same error ends a call whose motion was cancelled while the
+        command was on its way: the command may have reached the robot, nothing renews it,
+        and ``stop_owed`` stays true.
         """
         validated = _validate_motion_command(name, speed)
         self._require_ready_for_drive()
@@ -207,14 +232,16 @@ class UserSession:
         self._intent = command
 
         try:
-            seq = await self._mesh.publish(Topic.COMMAND, payload)
+            seq = await self._publish_motion(payload)
         except BaseException:
-            # Nothing went out, so there is no motion to renew or to report.
+            # This request is over, so there is no motion to renew or to report.
             if self._intent_id == intent_id:
                 self._clear_intent()
             raise
         if self._intent_id != intent_id or self._closed:
-            return
+            # A stop, a later drive, a safety stop of the robot or the end of the session
+            # came while the command was on its way. The caller must not take it for motion.
+            raise SessionNotReady("the motion was cancelled while its command was on the way")
         self._intent_seqs.add(seq)
         self._renewal_task = self._tasks.spawn(
             self._renew_loop(intent_id, payload),
@@ -323,6 +350,10 @@ class UserSession:
             )
 
     def _on_peer_lost(self, role: Role) -> None:
+        if role is Role.ROBOT:
+            # What the robot said before the outage is history: it may have stopped by itself
+            # and begun a new epoch. A drive after its return waits for a new status.
+            self._robot = None
         self._emit(SessionEvent(kind=EVENT_PEER_LOST, detail=role.value))
         if role is Role.ROBOT:
             self._notify_status_waiters()
@@ -381,6 +412,19 @@ class UserSession:
         for waiter in list(self._status_waiters):
             waiter.set()
 
+    async def _publish_motion(self, payload: dict[str, Any]) -> int:
+        """Publish a motion command and note that the robot may be moving from now on."""
+        try:
+            seq = await self._mesh.publish(Topic.COMMAND, payload)
+        except MeshError:
+            raise  # refused before anything left
+        except BaseException:
+            # Cancelled on the way out: the command may have left.
+            self._motion_sent = _NUMBER_UNKNOWN
+            raise
+        self._motion_sent = max(self._motion_sent, seq)
+        return seq
+
     async def _renew_loop(self, intent_id: int, payload: dict[str, Any]) -> None:
         interval = self.command_ttl / RENEWAL_DIVISOR
         while True:
@@ -390,7 +434,7 @@ class UserSession:
             if not self._mesh.peer_alive(Role.ROBOT):
                 return
             try:
-                seq = await self._mesh.publish(Topic.COMMAND, payload)
+                seq = await self._publish_motion(payload)
             except MeshError as exc:
                 self._logger.debug("motion renewal stopped: %s", exc)
                 return

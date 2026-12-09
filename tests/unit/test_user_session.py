@@ -544,3 +544,139 @@ async def test_a_lease_length_that_cannot_work_is_refused() -> None:
     finally:
         await client.close()
         await harness.close()
+
+
+async def _shut(
+    harness: MemberHarness, client: UserClient, cloud: CloudEnd, hs: HarnessSession
+) -> None:
+    await harness.close_session(cloud, hs)
+    await client.close()
+    await harness.close()
+
+
+async def test_a_stop_is_owed_from_the_first_motion_command_until_a_confirmed_stop() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        stop_retry_interval=0.02, stop_confirm_timeout=0.06
+    )
+    try:
+        assert not session.stop_owed
+        await session.drive("forward")
+        assert session.stop_owed
+        # The robot never answers the stop, and the last status the operator has says idle.
+        assert await session.stop() is False
+        assert session.intent is None
+        assert session.robot is not None
+        assert not session.robot.moving
+        assert session.stop_owed
+        hs.answer_stops()
+        assert await session.stop() is True
+        assert not session.stop_owed
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_drive_whose_motion_ends_while_its_command_goes_out_fails() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(command_ttl=0.3)
+    try:
+        sent, release = asyncio.Event(), asyncio.Event()
+        publish = session._mesh.publish
+
+        async def held(topic: Topic, payload: dict[str, object]) -> int:
+            seq = await publish(topic, payload)
+            sent.set()
+            await release.wait()
+            return seq
+
+        session._mesh.publish = held
+        driving = asyncio.create_task(session.drive("forward"))
+        await asyncio.wait_for(sent.wait(), 1.0)
+        # The robot stops by itself and says so before the publish call has returned.
+        state.epoch = 2
+        await hs.robot.publish_status(event=EVENT_SAFETY_STOP, reason="lease_expired")
+        await eventually(lambda: session.intent is None, what="the cancelled intent")
+        release.set()
+        with pytest.raises(SessionNotReady, match="cancelled"):
+            await driving
+        assert session.stop_owed  # the command went out all the same
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_drive_that_is_cancelled_on_its_way_out_leaves_a_stop_owed() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(command_ttl=0.3)
+    try:
+        entered = asyncio.Event()
+        publish = session._mesh.publish
+
+        async def stuck(topic: Topic, payload: dict[str, object]) -> int:
+            entered.set()
+            await asyncio.Event().wait()
+            return 0
+
+        session._mesh.publish = stuck
+        driving = asyncio.create_task(session.drive("forward"))
+        await asyncio.wait_for(entered.wait(), 1.0)
+        driving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await driving
+        session._mesh.publish = publish
+        assert session.intent is None
+        assert session.stop_owed  # nobody knows whether the command left
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_robot_that_returns_must_report_before_a_drive_trusts_its_state() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(command_ttl=0.3)
+    try:
+        events: list[SessionEvent] = []
+        session.add_listener(events.append)
+        robot, user = hs.endpoints[Role.ROBOT], hs.endpoint
+        harness.network.block(robot, user)
+        await eventually(
+            lambda: any(e.kind == EVENT_PEER_LOST and e.detail == "robot" for e in events),
+            what="the loss of the robot",
+        )
+        assert session.robot is None  # what it said before the outage is history
+        state.epoch = 2  # the robot stopped by itself meanwhile
+        # The link returns, and the first frame the operator hears is a sensor reading.
+        harness.network.unblock(robot, user)
+        await hs.robot.publish(Topic.SENSOR, {"state": 25.5})
+        await eventually(lambda: any(e.kind == EVENT_PEER_RECOVERED for e in events))
+        await session.drive("forward")
+        await eventually(lambda: hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) != [])
+        first = hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)[0]
+        assert first == {"command": "forward", "epoch": 2}
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_everyone_who_closes_a_session_waits_until_its_tasks_have_ended() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session()
+    try:
+        release = asyncio.Event()
+
+        async def slow_to_end() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+                raise
+
+        task = session._tasks.spawn(slow_to_end(), name="slow-to-end")
+        await asyncio.sleep(0)
+        first = asyncio.create_task(session.close())
+        await asyncio.sleep(0.01)
+        second = asyncio.create_task(session.close())
+        await asyncio.sleep(0.02)
+        assert session.closed
+        assert not second.done()  # the session still has a task running
+        first.cancel()  # the first caller gives up, and the close carries on
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not second.done()
+        release.set()
+        await asyncio.wait_for(second, 1.0)
+        assert task.done()
+    finally:
+        await _shut(harness, client, cloud, hs)

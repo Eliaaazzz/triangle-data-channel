@@ -35,7 +35,7 @@ from common.protocol import (
     Welcome,
 )
 from common.pubsub.base import Transport
-from common.tasks import TaskSet, wait_for
+from common.tasks import TaskSet, Teardown, wait_for
 from common.topics import Role, validate_id
 from user.config import UserConfig
 from user.session import UserSession
@@ -66,6 +66,7 @@ class UserClient:
         self._session: UserSession | None = None
         self._welcome_future: asyncio.Future[Welcome] | None = None
         self._tasks = TaskSet(self._logger)
+        self._teardown = Teardown(self._release, name=f"user-close-{config.user_id}")
 
         self._started = False
         self._connecting = False
@@ -129,36 +130,64 @@ class UserClient:
                 ErrorCode.INTERNAL_ERROR.value,
                 f"timed out waiting for welcome after {self._config.request_timeout} s",
             ) from exc
-        except Exception:
+        except BaseException:
+            # A cancellation too: the connection and its tasks must not outlive this call.
             await self.close()
             raise
         self._started = True
 
     async def close(self) -> None:
-        """Disconnect any active session and release control and mesh resources. Idempotent."""
-        if self._closed:
-            return
+        """Disconnect any active session and release control and mesh resources.
+
+        Safe to call more than once and from several tasks. Every caller returns when the
+        release is complete, and a caller that is cancelled does not stop it.
+        """
         self._closed = True
+        await self._teardown()
+
+    async def _release(self) -> None:
+        """Every step runs, whatever the one before it did."""
         try:
-            if (
-                self._session is not None
-                and self._control is not None
-                and not self._control.is_closed
-            ):
-                try:
-                    await self.disconnect()
-                except Exception as exc:
-                    self._logger.warning("disconnect during close failed: %s", exc)
+            await self._leave_session()
         finally:
+            try:
+                await self._close_mesh()
+            finally:
+                await self._close_control()
+
+    async def _leave_session(self) -> None:
+        """End the session in order while the cloud service can still be told."""
+        if self._session is None or self._control is None or self._control.is_closed:
+            return
+        try:
+            stopped = await self.disconnect()
+        except Exception as exc:
+            self._logger.warning("disconnect during close failed: %s", exc)
+            return
+        if not stopped:
+            self._logger.warning(
+                "the session is closed, and the robot did not confirm the stop: "
+                "it may move until its motion lease ends"
+            )
+
+    async def _close_mesh(self) -> None:
+        try:
             if self._participant is not None:
                 await self._participant.close(LOCAL_CLOSE)
+        finally:
             session, self._session = self._session, None
             if session is not None:
                 await session.close(LOCAL_CLOSE)
+
+    async def _close_control(self) -> None:
+        try:
             if self._control is not None:
                 await self._control.close()
-            await self._tasks.close()
-            self._closed_event.set()
+        finally:
+            try:
+                await self._tasks.close()
+            finally:
+                self._closed_event.set()
 
     async def __aenter__(self) -> UserClient:
         await self.start()
@@ -234,21 +263,32 @@ class UserClient:
             raise
 
     async def disconnect(self) -> bool:
-        """Stop the robot if it moves and end the current session.
+        """Stop the robot if it may be moving and end the current session.
 
-        Return False if a stop was needed and the robot did not confirm it. Without a
-        session this does nothing and returns True.
+        Return False if a stop was needed and the robot did not confirm it. That answer
+        comes first: if the request to end the session fails as well, the failure is logged
+        and the result is still False. Without a session this does nothing and returns True.
         """
         session = self._session
         if session is None:
             return True
-        session_id = session.session_id
         stopped = True
         robot = session.robot
-        if session.intent is not None or (robot is not None and robot.moving):
+        if session.stop_owed or (robot is not None and robot.moving):
             stopped = await session.stop()
         if self._session is not session:
             return stopped
+        try:
+            await self._end_session(session)
+        except MeshError as exc:
+            if stopped:
+                raise
+            self._logger.warning("ending the session failed after an unconfirmed stop: %s", exc)
+        return stopped
+
+    async def _end_session(self, session: UserSession) -> None:
+        """Tell the cloud service that the session is over, and release it here."""
+        session_id = session.session_id
         try:
             control = self._control
             if control is not None and not control.is_closed:
@@ -267,7 +307,6 @@ class UserClient:
             if self._session is session:
                 self._session = None
                 await session.close(CloseReason.USER_REQUESTED.value)
-        return stopped
 
     # ------------------------------------------------------------------ control push & hooks
 

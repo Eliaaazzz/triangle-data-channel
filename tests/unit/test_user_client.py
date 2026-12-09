@@ -30,7 +30,7 @@ from tests.harness import CloudEnd, HarnessSession, MemberHarness
 from tests.helpers import ROBOT_ID, eventually
 from user.client import UserClient
 from user.config import UserConfig
-from user.session import EVENT_CLOSED, SessionEvent
+from user.session import EVENT_CLOSED, SessionEvent, UserSession
 
 
 @dataclass
@@ -400,20 +400,19 @@ async def test_control_channel_loss_closes_session_and_releases_node() -> None:
         await harness.close()
 
 
+def _stops(harness_session: HarnessSession) -> list[MeshMessage]:
+    """The stop commands the scripted robot has received."""
+    received = harness_session.inbox[Role.ROBOT].messages
+    return [m for m in received if m.topic is Topic.COMMAND and m.payload == {"command": "stop"}]
+
+
 async def _confirm_stop_on_command(harness_session: HarnessSession, holder: _RobotHolder) -> None:
     """Once a stop command arrives, stand still and report it as executed, like the real robot."""
-
-    def stops() -> list[MeshMessage]:
-        received = harness_session.inbox[Role.ROBOT].messages
-        return [
-            m for m in received if m.topic is Topic.COMMAND and m.payload == {"command": "stop"}
-        ]
-
-    await eventually(lambda: bool(stops()))
+    await eventually(lambda: bool(_stops(harness_session)))
     holder.moving = False
     holder.command = "stop"
     await harness_session.robot.publish_status(
-        event=EVENT_COMMAND_EXECUTED, command_seq=stops()[-1].seq
+        event=EVENT_COMMAND_EXECUTED, command_seq=_stops(harness_session)[-1].seq
     )
 
 
@@ -636,6 +635,106 @@ async def test_disconnect_reports_a_stop_the_robot_never_confirmed() -> None:
         assert all(command == {"command": "stop"} for command in commands)
         await harness_session.close()
         assert client.session is None
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_disconnect_repeats_a_stop_the_robot_has_not_confirmed() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        harness_session, user_session = await _connect_session(
+            harness, client, cloud, hello.public_key
+        )
+        # The robot reports idle and never answers a command: the operator's view of a robot
+        # whose reports stopped arriving after the first one.
+        harness_session.robot.set_status_provider(_RobotHolder().fields)
+        await eventually(lambda: user_session.robot is not None and user_session.robot.armed)
+        await user_session.drive("forward")
+        assert await user_session.stop() is False
+        assert user_session.intent is None
+        assert not user_session.robot.moving
+        sent_before = len(_stops(harness_session))
+
+        disconnecting = asyncio.create_task(client.disconnect())
+        request = await cloud.expect(DisconnectRobot)
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
+        assert await disconnecting is False
+        assert len(_stops(harness_session)) > sent_before
+        await harness_session.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def _moving_and_deaf(harness_session: HarnessSession, user_session: UserSession) -> None:
+    """The scripted robot moves and never reports a stop, whatever it is told."""
+    holder = _RobotHolder(moving=True, command="forward", left=0.5, right=0.5)
+    harness_session.robot.set_status_provider(holder.fields)
+    await harness_session.robot.publish_status()
+    await eventually(lambda: user_session.robot is not None and user_session.robot.moving)
+
+
+async def test_an_unconfirmed_stop_is_reported_even_when_ending_the_session_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        harness_session, user_session = await _connect_session(
+            harness, client, cloud, hello.public_key
+        )
+        await _moving_and_deaf(harness_session, user_session)
+        disconnecting = asyncio.create_task(client.disconnect())
+        request = await cloud.expect(DisconnectRobot)
+        await cloud.send(
+            Error(code=ErrorCode.SESSION_NOT_FOUND.value, message="gone", req_id=request.req_id)
+        )
+        assert await disconnecting is False  # the news that matters most reaches the caller
+        assert "gone" in caplog.text
+        assert client.session is None
+        await harness_session.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_failed_disconnect_request_is_raised_when_no_stop_is_in_doubt() -> None:
+    harness = MemberHarness(Role.USER)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        harness_session, _ = await _connect_session(harness, client, cloud, hello.public_key)
+        disconnecting = asyncio.create_task(client.disconnect())
+        request = await cloud.expect(DisconnectRobot)
+        await cloud.send(
+            Error(code=ErrorCode.SESSION_NOT_FOUND.value, message="gone", req_id=request.req_id)
+        )
+        with pytest.raises(CloudError, match="gone"):
+            await disconnecting
+        assert client.session is None
+        await harness_session.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_close_says_when_it_ends_a_session_without_a_confirmed_stop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        harness_session, user_session = await _connect_session(
+            harness, client, cloud, hello.public_key
+        )
+        await _moving_and_deaf(harness_session, user_session)
+        closing = asyncio.create_task(client.close())
+        request = await cloud.expect(DisconnectRobot)
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
+        await closing
+        assert "did not confirm the stop" in caplog.text
+        await harness_session.close()
     finally:
         await client.close()
         await harness.close()

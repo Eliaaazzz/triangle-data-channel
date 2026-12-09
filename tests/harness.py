@@ -118,12 +118,14 @@ class HarnessSession:
         command_ttl: float,
         peers: dict[Role, MeshSession],
         endpoint: str,
+        endpoints: dict[Role, str] | None = None,
     ) -> None:
         self.session_id = session_id
         self.robot_id = robot_id
         self.command_ttl = command_ttl
         self.peers = peers
         self.endpoint = endpoint  # the endpoint announced by the entity under test
+        self.endpoints = endpoints or {}  # the endpoints of the two played members
         self.inbox = {role: Inbox(session) for role, session in peers.items()}
 
     @property
@@ -298,7 +300,9 @@ class MemberHarness:
         ready = await cloud.expect(SessionReady)
         assert ready.session_id == session_id
         validate_tcp_endpoint(ready.endpoint)
-        session = HarnessSession(session_id, self.robot_id, self.command_ttl, peers, ready.endpoint)
+        session = HarnessSession(
+            session_id, self.robot_id, self.command_ttl, peers, ready.endpoint, endpoints
+        )
         self.sessions.append(session)
         await self._connect_peers(cloud, session_id, peers, keys, endpoints, ready.endpoint)
         mesh_ready = await cloud.expect(MeshReady)
