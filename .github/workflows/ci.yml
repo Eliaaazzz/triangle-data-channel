@@ -38,6 +38,10 @@ jobs:
         # The oldest supported version and the newest. asyncio behaves differently at both
         # ends: see docs/DESIGN.md section 9.1.
         python: ["3.10", "3.14"]
+        include:
+          # Nobody developed this on a Mac. This job is the check that it runs there.
+          - os: macos-latest
+            python: "3.14"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
