@@ -131,6 +131,76 @@ def test_oversized_messages_are_rejected() -> None:
         decode(raw)
 
 
+def _session_failed_text(reason: str) -> str:
+    return '{"type":"session_failed","session_id":"s","reason":"' + reason + '"}'
+
+
+def test_the_size_limit_counts_utf8_bytes_of_a_text() -> None:
+    # 60 000 characters are under the limit as characters and 180 000 bytes on the wire.
+    raw = _session_failed_text("中" * 60_000)
+    assert len(raw) < protocol.MAX_MESSAGE_BYTES < len(raw.encode("utf-8"))
+    with pytest.raises(ProtocolError, match="exceeds"):
+        decode(raw)
+    with pytest.raises(ProtocolError, match="exceeds"):
+        decode(raw.encode("utf-8"))
+
+
+def test_a_text_just_under_the_byte_limit_is_accepted() -> None:
+    room = protocol.MAX_MESSAGE_BYTES - len(_session_failed_text("").encode("utf-8"))
+    # Two bytes per character, filled up to the last byte that is allowed.
+    reason = "é" * (room // 2) + "x" * (room % 2)
+    raw = _session_failed_text(reason)
+    assert len(raw.encode("utf-8")) == protocol.MAX_MESSAGE_BYTES
+    assert isinstance(decode(raw), protocol.SessionFailed)
+    with pytest.raises(ProtocolError, match="exceeds"):
+        decode(_session_failed_text(reason + "x"))
+
+
+def test_a_text_with_a_lone_surrogate_is_measured_without_an_encode_error() -> None:
+    raw = '{"type":"session_failed","session_id":"s","reason":"\ud800"}'
+    assert isinstance(decode(raw), protocol.SessionFailed)
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        "9" * 400,  # an int too large for a float
+        "-" + "9" * 400,
+        "1e999",  # the parser turns it into infinity
+        "NaN",
+        "Infinity",
+        "-Infinity",
+    ],
+)
+def test_a_float_that_is_not_finite_is_a_protocol_error(number: str) -> None:
+    raw = (
+        '{"type":"registered","robot_id":"r1","heartbeat_interval":'
+        + number
+        + ',"heartbeat_timeout":3}'
+    )
+    with pytest.raises(ProtocolError, match="heartbeat_interval"):
+        decode(raw)
+
+
+def test_a_float_in_a_nested_value_is_checked_too() -> None:
+    raw = (
+        '{"type":"robot_list","req_id":"1","robots":[{"robot_id":"r","status":"online",'
+        '"busy":false,"operator":null,"last_seen_age":NaN}]}'
+    )
+    with pytest.raises(ProtocolError, match="last_seen_age"):
+        decode(raw)
+
+
+def test_the_largest_finite_float_is_accepted() -> None:
+    raw = (
+        '{"type":"registered","robot_id":"r","heartbeat_interval":1.7976931348623157e308,'
+        '"heartbeat_timeout":3}'
+    )
+    message = decode(raw)
+    assert isinstance(message, protocol.Registered)
+    assert message.heartbeat_interval == 1.7976931348623157e308
+
+
 def test_decoded_nested_values_are_typed() -> None:
     offer = decode(SAMPLES[12].encode())
     assert isinstance(offer, SessionOffer)
@@ -185,6 +255,9 @@ def test_valid_endpoints(endpoint: str) -> None:
         "tcp://224.0.0.1:5000",
         "tcp://240.0.0.1:5000",
         "tcp://255.255.255.255:5000",
+        # The whole 0.0.0.0/8 block stands for "this host" or "no address".
+        "tcp://0.0.0.1:5000",
+        "tcp://0.255.255.255:5000",
     ],
 )
 def test_disguised_and_shared_addresses_are_refused(endpoint: str) -> None:
@@ -200,13 +273,21 @@ def test_disguised_and_shared_addresses_are_refused(endpoint: str) -> None:
         "tcp://localhost:5000",
         "tcp://LOCALHOST:5000",
         "tcp://169.254.10.1:5000",
+        # Names under .localhost resolve to loopback (RFC 6761).
+        "tcp://evil.localhost:5000",
+        "tcp://a.b.LocalHost:5000",
     ],
 )
 def test_a_member_on_another_machine_cannot_advertise_its_own_loopback(endpoint: str) -> None:
     assert validate_tcp_endpoint(endpoint) == endpoint  # fine for a member on this machine
     with pytest.raises(ProtocolError, match="own host"):
         validate_tcp_endpoint(endpoint, allow_loopback=False)
-    for routable in ("tcp://10.0.0.2:5000", "tcp://robot-7.local:5000"):
+    for routable in (
+        "tcp://10.0.0.2:5000",
+        "tcp://robot-7.local:5000",
+        "tcp://notlocalhost:5000",
+        "tcp://localhost.example.com:5000",
+    ):
         assert validate_tcp_endpoint(routable, allow_loopback=False) == routable
 
 
@@ -223,6 +304,8 @@ def test_a_member_on_another_machine_cannot_advertise_its_own_loopback(endpoint:
         "tcp://127.0.0.1:70000",
         "tcp://127.0.0.1",
         "tcp://127.0.0.1:5000/path",
+        "tcp://localhost.:5000",  # a trailing dot is no part of a host in this format
+        "tcp://evil.localhost.:5000",
         "tcp://host:5000;tcp://other:1",
         "http://127.0.0.1:5000",
         "tcp://" + "a" * 400 + ":5000",

@@ -27,12 +27,22 @@ def single_line(text: str) -> str:
 
 
 def clip(text: str, limit: int = MAX_REMOTE_TEXT) -> str:
-    """Shorten ``text`` to at most ``limit`` characters."""
+    """Shorten ``text`` to at most ``limit`` characters (``limit`` is 0 or more).
+
+    A cut text ends in an ellipsis. A limit shorter than the ellipsis leaves no room for it,
+    so the result is the start of the text.
+    """
     if len(text) <= limit:
         return text
+    if limit < len(_ELLIPSIS):
+        return text[:limit]
     return text[: limit - len(_ELLIPSIS)] + _ELLIPSIS
 
 
 def remote_text(text: str, limit: int = MAX_REMOTE_TEXT) -> str:
-    """``text`` made safe to log, print and relay: bounded first, then on one line."""
-    return single_line(clip(text, limit))
+    """``text`` made safe to log, print and relay: on one line and at most ``limit`` long.
+
+    The first clip bounds the work for a very long text. Escaping then turns one control
+    character into up to ten characters, so the result is clipped again.
+    """
+    return clip(single_line(clip(text, limit)), limit)

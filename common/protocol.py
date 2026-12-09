@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import ipaddress
 import json
+import math
 import re
 import types
 from dataclasses import dataclass, field
@@ -254,7 +255,14 @@ class Error(Message):
 def decode(raw: str | bytes) -> Message:
     """Parse and validate one wire message. Raise ``ProtocolError`` on any problem."""
     if len(raw) > MAX_MESSAGE_BYTES:
-        raise ProtocolError(f"message of {len(raw)} bytes exceeds {MAX_MESSAGE_BYTES}")
+        # A text with more characters than the limit has more bytes in any encoding.
+        unit = "characters" if isinstance(raw, str) else "bytes"
+        raise ProtocolError(f"message of {len(raw)} {unit} exceeds {MAX_MESSAGE_BYTES} bytes")
+    if isinstance(raw, str):
+        # Lone surrogates cannot be encoded strictly. They count as three bytes each.
+        size = len(raw.encode("utf-8", errors="surrogatepass"))
+        if size > MAX_MESSAGE_BYTES:
+            raise ProtocolError(f"message of {size} bytes exceeds {MAX_MESSAGE_BYTES} bytes")
     try:
         data = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
@@ -290,6 +298,17 @@ def _build(cls: type[Any], data: dict[str, Any], path: str) -> Any:
     return cls(**kwargs)
 
 
+def _finite_float(value: int | float, path: str) -> float:
+    """``value`` as a float. No float of the protocol has a use for NaN or an infinity."""
+    try:
+        number = float(value)
+    except OverflowError:  # an integer with hundreds of digits
+        number = math.inf
+    if not math.isfinite(number):  # NaN, Infinity and 1e999 all pass the JSON parser
+        raise ProtocolError(f"{path}: expected a finite number")
+    return number
+
+
 def _coerce(value: Any, expected: Any, path: str) -> Any:
     origin = get_origin(expected)
     if origin in (Union, types.UnionType):
@@ -317,7 +336,7 @@ def _coerce(value: Any, expected: Any, path: str) -> Any:
     if expected is float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ProtocolError(f"{path}: expected number")
-        return float(value)
+        return _finite_float(value, path)
     if origin is dict:
         if not isinstance(value, dict):
             raise ProtocolError(f"{path}: expected object")
@@ -349,7 +368,7 @@ _TCP_ENDPOINT = re.compile(rf"^tcp://(?P<host>{_HOST}):(?P<port>[0-9]{{1,5}})$")
 # A host whose last label is a number is an address, in one of the many spellings that C
 # libraries accept: "0", "127.1", "0x7f.0.0.1". Only the plain dotted form is allowed.
 _NUMERIC_HOST = re.compile(r"(^|\.)(0[xX][0-9A-Fa-f]*|[0-9]+)$")
-_LOCAL_NAMES = {"localhost"}
+_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")  # "this host" or "no address" (RFC 1122)
 
 
 def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> str:
@@ -361,7 +380,9 @@ def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> s
 
     ``allow_loopback=False`` also refuses loopback and link local addresses. The cloud
     service passes it for a member whose control connection comes from another machine:
-    such an address would point that member's peers at a port on their own hosts.
+    such an address would point that member's peers at a port on their own hosts. The names
+    ``localhost`` and ``*.localhost`` count as loopback. Other host names are not resolved, so
+    the check covers literal addresses and these reserved names only.
     """
     if not isinstance(endpoint, str) or len(endpoint) > 300:
         raise ProtocolError("endpoint must be a short string")
@@ -371,13 +392,14 @@ def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> s
     if not 1 <= int(match["port"]) <= 65535:
         raise ProtocolError(f"endpoint {endpoint!r} has an invalid port")
     host = match["host"]
-    local = host.lower() in _LOCAL_NAMES
+    name = host.lower().rstrip(".")  # _HOST allows no trailing dot, and DNS would ignore one
+    local = name == "localhost" or name.endswith(".localhost")
     if _NUMERIC_HOST.search(host):
         try:
             address = ipaddress.IPv4Address(host)
         except ValueError:
             raise ProtocolError(f"endpoint {endpoint!r} has a malformed address") from None
-        if address.is_unspecified or address.is_multicast or address.is_reserved:
+        if address in _THIS_NETWORK or address.is_multicast or address.is_reserved:
             raise ProtocolError(f"endpoint {endpoint!r} is no address of one host")
         local = address.is_loopback or address.is_link_local
     if local and not allow_loopback:

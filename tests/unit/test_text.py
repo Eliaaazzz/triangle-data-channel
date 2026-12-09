@@ -50,11 +50,32 @@ def test_clip_bounds_the_length() -> None:
     assert len(remote_text("y" * 5000)) == MAX_REMOTE_TEXT
 
 
-def test_remote_text_clips_before_it_escapes() -> None:
-    # Escaping first would let a long run of control characters grow past the limit.
-    cleaned = remote_text(NEWLINE * 5000, 40)
-    assert NEWLINE not in cleaned
-    assert len(cleaned) <= 2 * 40
+def test_remote_text_never_exceeds_its_limit_after_escaping() -> None:
+    # Each control character becomes several characters, so the escaped text is clipped again.
+    for text in (NEWLINE * 5000, ESC * 300, RIGHT_TO_LEFT_OVERRIDE * 300):
+        cleaned = remote_text(text, 40)
+        assert len(cleaned) <= 40
+        assert cleaned.isprintable()
+        assert cleaned.endswith("...")
+    assert len(remote_text(ESC * 300)) <= MAX_REMOTE_TEXT
+
+
+def test_remote_text_that_fits_after_escaping_is_complete() -> None:
+    assert remote_text(f"a{NEWLINE}b", 10) == "a\\nb"
+    assert remote_text("plain", 5) == "plain"
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 4])
+def test_clip_never_returns_more_than_the_limit(limit: int) -> None:
+    assert len(clip("abcdef", limit)) <= limit
+    assert len(remote_text(ESC * 10, limit)) <= limit
+
+
+def test_clip_with_a_limit_below_the_ellipsis_keeps_the_start_of_the_text() -> None:
+    assert clip("abcdef", 2) == "ab"
+    assert clip("abcdef", 0) == ""
+    assert clip("abcdef", 3) == "..."
+    assert clip("abcdef", 4) == "a..."
 
 
 def test_the_log_formatter_keeps_every_record_on_one_line() -> None:
