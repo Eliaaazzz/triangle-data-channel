@@ -11,9 +11,17 @@ from pathlib import Path
 
 import pytest
 
+from common.limits import raise_open_file_limit
 from common.pubsub.memory import MemoryNetwork
 
 _TESTS_ROOT = Path(__file__).parent
+# The integration tests keep several pub/sub nodes open in this process. macOS starts a
+# process with a limit of 256 open files, which is close to what they need.
+OPEN_FILES = 1024
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    raise_open_file_limit(OPEN_FILES)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

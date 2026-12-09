@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import logging
 import os
 import threading
 
 import pytest
 
+from cloud_service import __main__ as cloud_main
 from cloud_service import tokens
-from cloud_service.config import CloudConfig
+from cloud_service.config import CloudConfig, build_parser
+from cloud_service.player import PLAYER_SETTINGS_ENV
 from cloud_service.player.__main__ import EXIT_FORCED, watch_lifeline
-from common.auth import MIN_SECRET_CHARS, derive_token
+from common.auth import MIN_SECRET_CHARS, SECRET_ENV, derive_token
 from common.config import is_loopback
 from common.errors import ConfigError
 from common.topics import Role
@@ -60,6 +63,45 @@ def test_a_secret_that_can_be_guessed_is_refused() -> None:
 
 def test_the_secret_never_shows_up_in_a_repr() -> None:
     assert SECRET not in repr(CloudConfig(auth_secret=SECRET))
+
+
+def test_the_help_names_every_setting_that_has_no_flag() -> None:
+    text = build_parser().format_help()
+    for name in (SECRET_ENV, *PLAYER_SETTINGS_ENV):
+        assert name in text
+
+
+def test_the_open_files_a_server_needs_grow_with_its_capacity() -> None:
+    small = CloudConfig(dev=True, max_connections=10, max_sessions=1)
+    more_connections = CloudConfig(dev=True, max_connections=1000, max_sessions=1)
+    more_sessions = CloudConfig(dev=True, max_connections=10, max_sessions=100)
+    assert more_connections.open_files_needed - small.open_files_needed == 990
+    assert more_sessions.open_files_needed > small.open_files_needed
+    # The default capacity passes the 256 open files macOS gives a process.
+    assert CloudConfig(dev=True).open_files_needed > 256
+
+
+def test_a_limit_on_open_files_below_the_capacity_is_reported_at_start(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = CloudConfig(dev=True)
+    asked: list[int] = []
+
+    def short_by_a_lot(needed: int) -> int | None:
+        asked.append(needed)
+        return 100
+
+    monkeypatch.setattr(cloud_main, "open_file_shortfall", short_by_a_lot)
+    with caplog.at_level(logging.WARNING, logger="cloud"):
+        cloud_main.check_open_files(config)
+    assert asked == [config.open_files_needed]
+    assert "may open 100 files" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setattr(cloud_main, "open_file_shortfall", lambda needed: None)
+    with caplog.at_level(logging.WARNING, logger="cloud"):
+        cloud_main.check_open_files(config)
+    assert not caplog.records
 
 
 def test_a_public_listen_address_needs_tls_or_an_explicit_override() -> None:

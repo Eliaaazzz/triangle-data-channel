@@ -5,14 +5,20 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from typing import cast
+from unittest.mock import Mock
 
+import pytest
+
+from benchmarks import latency
 from benchmarks.latency import (
     MIN_SAMPLES_P95,
     MIN_SAMPLES_P99,
     NS_PER_MS,
+    OPEN_FILES_BASE,
     PipelineProbe,
     ProbeSensor,
     counted,
+    open_files_needed,
     summarize,
 )
 from common.mesh import MeshMessage
@@ -113,3 +119,24 @@ def test_the_probe_counts_what_the_robot_sent_inside_its_window() -> None:
     assert probe.sent == 4
     assert len(probe.samples) == 2  # samples 4 and 6 got no answer, so they count as lost
     assert all(sample >= 0 for sample in probe.samples)
+
+
+def test_the_open_files_a_run_needs_follow_its_largest_scenario() -> None:
+    assert open_files_needed([1, 4, 8]) == open_files_needed([8])
+    assert open_files_needed([8]) > open_files_needed([1])
+    assert open_files_needed([]) == OPEN_FILES_BASE
+    # Eight sessions held 368 open files on Linux. The estimate has to stay above that.
+    assert open_files_needed([8]) > 368
+
+
+def test_a_run_that_may_not_open_enough_files_says_so_and_does_not_start(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # libzmq aborts the process when it cannot open a file. The run must refuse first.
+    monkeypatch.setattr(latency, "open_file_shortfall", lambda needed: 256)
+    monkeypatch.setattr(latency, "run", Mock(side_effect=AssertionError("the run started")))
+    assert latency.main(["--sessions", "1", "8"]) == latency.EXIT_CONFIG
+    message = capsys.readouterr().err
+    assert "8 sessions" in message
+    assert "may open 256" in message
+    assert f"ulimit -n {open_files_needed([8])}" in message

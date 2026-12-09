@@ -44,6 +44,7 @@ from cloud_service.player.processing import Thresholds, process
 from common import teleop
 from common.config import ClientNetworkConfig
 from common.control import websocket_connector
+from common.limits import open_file_shortfall
 from common.logging_utils import setup_logging
 from common.mesh import MeshMessage, MeshSession, MeshTimings
 from common.pubsub.zmq_node import ZmqOptions, ZmqTransport
@@ -70,6 +71,15 @@ READY_TIMEOUT = 15.0
 # With fewer samples the percentile is the maximum under another name.
 MIN_SAMPLES_P95 = 20
 MIN_SAMPLES_P99 = 100
+EXIT_OK = 0
+EXIT_CONFIG = 2
+# Open files of this process before any session of the scale scenario exists.
+OPEN_FILES_BASE = 128
+# Open files one session of the scale scenario adds here: a robot node, a user node, five
+# ends of control connections and the Player's lifeline. Measured on Linux: 368 open files
+# with 8 sessions, 144 of them the eventfds libzmq wakes its threads with. macOS uses a pair
+# of sockets for each of those, so the estimate leaves room for it.
+OPEN_FILES_PER_SESSION = 80
 
 Publish = Callable[[int], Awaitable[None]]
 
@@ -528,8 +538,23 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def open_files_needed(sessions: Sequence[int]) -> int:
+    """Open files the largest scale scenario of a run needs in this process."""
+    return OPEN_FILES_BASE + OPEN_FILES_PER_SESSION * max(sessions, default=0)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
+    needed = open_files_needed(args.sessions)
+    limit = open_file_shortfall(needed)
+    if limit is not None:
+        # libzmq aborts the process when it cannot open a descriptor. Say so before it does.
+        sys.stderr.write(
+            f"{max(args.sessions)} sessions side by side need about {needed} open files, and "
+            f"this process may open {limit}. Raise the limit (ulimit -n {needed}) or pass "
+            "smaller numbers to --sessions.\n"
+        )
+        return EXIT_CONFIG
     setup_logging(args.log_level)
     logging.getLogger("jetbot").setLevel(logging.WARNING)
     results = asyncio.run(run(args))
@@ -542,7 +567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 handle,
                 indent=2,
             )
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

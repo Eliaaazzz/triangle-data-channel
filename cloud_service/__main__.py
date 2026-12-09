@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from cloud_service.app import serve
 from cloud_service.config import CloudConfig
 from common.errors import ConfigError
+from common.limits import open_file_shortfall
 from common.logging_utils import setup_logging
 from common.signals import interrupt_on_break
 
@@ -37,6 +38,20 @@ async def _run(config: CloudConfig) -> None:
         await stop.wait()
 
 
+def check_open_files(config: CloudConfig) -> None:
+    """Raise the limit on open files to what the configured capacity needs."""
+    limit = open_file_shortfall(config.open_files_needed)
+    if limit is not None:
+        _logger.warning(
+            "this process may open %d files, and %d connections with %d sessions need "
+            "about %d: raise the limit with ulimit -n, or lower --max-connections",
+            limit,
+            config.max_connections,
+            config.max_sessions,
+            config.open_files_needed,
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = CloudConfig.from_args(argv)
@@ -46,6 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG
     setup_logging(config.log_level)
     interrupt_on_break()
+    check_open_files(config)
     try:
         # On Ctrl+C asyncio cancels _run, which leaves the ``async with`` block: sessions
         # end, Players stop and sockets close before the process exits.

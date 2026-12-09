@@ -10,6 +10,10 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from cloud_service.player.processing import (
+    DEFAULT_CRITICAL_THRESHOLD,
+    DEFAULT_WARNING_THRESHOLD,
+)
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV
 from common.config import (
     DEFAULT_BIND_HOST,
@@ -21,6 +25,7 @@ from common.config import (
     env_float,
     env_int,
     env_str,
+    environment_help,
     is_loopback,
     require_positive,
     require_private_transport,
@@ -28,6 +33,12 @@ from common.config import (
 from common.errors import ConfigError
 
 _WILDCARD_HOSTS = {"0.0.0.0", "::", ""}
+# Open files this process holds besides its connections: the listening socket, the event
+# loop, the standard streams.
+_OPEN_FILES_BASE = 64
+# Open files one Player process costs this process: its lifeline pipe and the handle that
+# waits for its exit.
+_OPEN_FILES_PER_PLAYER = 4
 
 
 @dataclass(frozen=True)
@@ -146,6 +157,12 @@ class CloudConfig:
     def auth_enabled(self) -> bool:
         return not self.dev
 
+    @property
+    def open_files_needed(self) -> int:
+        """Open files of this process at full capacity (see ``common.limits``)."""
+        players = _OPEN_FILES_PER_PLAYER * self.max_sessions
+        return _OPEN_FILES_BASE + self.max_connections + players
+
     def local_url(self, port: int) -> str:
         """URL that reaches the control plane on ``port`` from this machine."""
         scheme = "wss" if self.tls_enabled else "ws"
@@ -171,12 +188,26 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m cloud_service",
         description="Control plane: robot registry, session setup and Player supervision. "
         f"Every flag also reads the environment variable {ENV_PREFIX}<FLAG_NAME>.",
+        epilog=environment_help(ENVIRONMENT_ONLY),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_listen_arguments(parser, defaults)
     _add_security_arguments(parser)
     _add_timing_arguments(parser, defaults)
     _add_player_arguments(parser, defaults)
     return parser
+
+
+# The settings of this program that have no flag. The last three are passed on to every Player.
+ENVIRONMENT_ONLY = {
+    SECRET_ENV: "the secret every token is derived from",
+    f"{ENV_PREFIX}PLAYER_WARNING_THRESHOLD": "a Player reports readings at or above this value "
+    f"as warning (default {DEFAULT_WARNING_THRESHOLD:g})",
+    f"{ENV_PREFIX}PLAYER_CRITICAL_THRESHOLD": "a Player reports readings at or above this value "
+    f"as critical (default {DEFAULT_CRITICAL_THRESHOLD:g})",
+    f"{ENV_PREFIX}QUIET_HEARTBEATS": "1 keeps the periodic status heartbeats out of the "
+    "output of the Players",
+}
 
 
 def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
