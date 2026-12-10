@@ -251,11 +251,16 @@ class SessionManager:
         session.player_joined.set()
         return session
 
-    def on_member_message(self, connection: Connection, message: Message) -> None:
-        """Handle ``session_ready``, ``mesh_ready`` or ``session_failed`` from a member."""
-        session = self._sessions.get(connection.session_id or "")
+    def on_member_message(
+        self, connection: Connection, message: SessionReady | MeshReady | SessionFailed
+    ) -> None:
+        """Handle ``session_ready``, ``mesh_ready`` or ``session_failed`` from a member.
+
+        A report counts for the session it names, and only if its sender is a member of it.
+        """
+        session = self._sessions.get(message.session_id)
         member = session.member_for(connection) if session else None
-        if session is None or member is None or message.session_id != session.session_id:
+        if session is None or member is None:
             _logger.debug("%s: ignoring stale %s", connection.label, message.TYPE)
             return
         role = member.role.value
@@ -263,7 +268,7 @@ class SessionManager:
             self._on_session_ready(session, member, message)
         elif isinstance(message, MeshReady):
             self._on_mesh_ready(session, member)
-        elif isinstance(message, SessionFailed):
+        else:
             # The member chose this text, and it travels on to the user and into the log.
             reason = remote_text(message.reason)
             if session.state is SessionState.SETUP:

@@ -7,6 +7,7 @@ accepts one only when every member of the session connects from the cloud servic
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 
 import pytest
@@ -18,6 +19,7 @@ from common.protocol import (
     MeshReady,
     PeerDescriptor,
     SessionActive,
+    SessionFailed,
     SessionOffer,
     SessionPeers,
     SessionReady,
@@ -98,6 +100,35 @@ async def test_a_second_ready_report_of_a_member_is_ignored_with_a_warning(
     peers = (await player.expect(SessionPeers)).peers
     assert peers["robot"] == PeerDescriptor(ROBOT_KEY, ROBOT_ENDPOINT)  # the first report stands
     assert len(out_of_order(caplog)) == 1
+
+
+async def test_a_member_cannot_fail_a_session_it_does_not_belong_to(
+    cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="cloud.sessions")
+    robot, alice = await scripted_robot(cloud), await scripted_user(cloud)
+    _, first = await scripted_session(cloud, robot, alice)
+    other_robot = await scripted_robot(cloud, "jetbot-02", instance="instance-2")
+    bob = await scripted_user(cloud, "bob")
+    await bob.send(ConnectRobot(req_id="connect-2", robot_id="jetbot-02"))
+    player, spec = await scripted_player(cloud)
+    await player.expect(SessionOffer)
+
+    # Alice is in the first session and reports a failure in the name of the second one.
+    await alice.send(SessionFailed(session_id=spec.session_id, reason="forged"))
+
+    def ignored() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "ignoring stale" in r.getMessage()]
+
+    await eventually(lambda: bool(ignored()), what="the report ignored")
+    assert ignored()[0].startswith("user:alice#")
+    members = {Role.PLAYER: player, Role.ROBOT: other_robot, Role.USER: bob}
+    await report(members, spec.session_id, ROUTABLE)
+    await finish_setup(members, spec.session_id)  # the second session became active
+    session = cloud.server.sessions.get(first)
+    assert session is not None
+    assert session.state is SessionState.ACTIVE  # and the first one is untouched
+    assert alice.pending() == []
 
 
 # ------------------------------------------------------------------ where an endpoint points
