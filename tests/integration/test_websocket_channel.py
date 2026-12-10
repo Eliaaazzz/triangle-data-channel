@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import socket
 import ssl
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -180,6 +183,46 @@ async def test_a_server_that_is_not_a_websocket_raises_control_connect_error() -
         with pytest.raises(ControlConnectError):
             await connect_websocket(f"ws://127.0.0.1:{port}", open_timeout=2.0)
     finally:
+        server.close()
+        await server.wait_closed()
+
+
+# What closing one control connection may take at most. The library's default is 10 s.
+CLOSE_BUDGET = 3.0
+_WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+async def test_closing_a_websocket_whose_peer_stopped_reading_takes_a_bounded_time() -> None:
+    release = asyncio.Event()
+
+    async def frozen_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Answers the opening handshake, then never reads and never answers again."""
+        request = await reader.readuntil(b"\r\n\r\n")
+        key = next(
+            line.split(b":", 1)[1].strip()
+            for line in request.split(b"\r\n")
+            if line.lower().startswith(b"sec-websocket-key")
+        )
+        accept = base64.b64encode(hashlib.sha1(key + _WEBSOCKET_GUID).digest())
+        writer.write(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+        )
+        await writer.drain()
+        await release.wait()
+        writer.close()
+
+    server = await asyncio.start_server(frozen_peer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        channel = await connect_websocket(f"ws://127.0.0.1:{port}")
+        started = time.monotonic()
+        await channel.close()
+        # A shutting down robot spends this before its motors are confirmed stopped, and a
+        # service manager gives the whole process about 10 s.
+        assert time.monotonic() - started < CLOSE_BUDGET
+    finally:
+        release.set()
         server.close()
         await server.wait_closed()
 

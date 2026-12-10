@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import logging
-import time
 
 import pytest
 
@@ -14,7 +11,6 @@ from common.control import (
     ControlChannel,
     ControlClient,
     MemoryChannel,
-    connect_websocket,
     websocket_connector,
 )
 from common.errors import ChannelClosed, CloudError, ConfigError, ProtocolError
@@ -73,8 +69,11 @@ async def test_a_blocked_receiver_wakes_when_the_peer_closes() -> None:
 async def test_messages_sent_before_the_close_are_still_delivered() -> None:
     client, server = MemoryChannel.pair()
     await client.send(Heartbeat(seq=1))
-    server_task = asyncio.create_task(server.receive())
-    assert await server_task == Heartbeat(seq=1)
+    await client.close()
+    assert await server.receive() == Heartbeat(seq=1)
+    with pytest.raises(ChannelClosed):
+        await server.receive()  # the closure comes after the message
+    await server.close()
 
 
 async def test_malformed_frame_raises_and_the_channel_stays_usable() -> None:
@@ -327,42 +326,3 @@ def test_a_ca_bundle_for_a_ws_url_is_a_configuration_error() -> None:
     with pytest.raises(ConfigError, match="wss://"):
         websocket_connector("ws://127.0.0.1:8765", tls_ca="ca.pem")
     assert callable(websocket_connector("ws://127.0.0.1:8765"))
-
-
-# What closing one control connection may take at most. The library's default is 10 s.
-CLOSE_BUDGET = 3.0
-_WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-
-async def test_closing_a_websocket_whose_peer_stopped_reading_takes_a_bounded_time() -> None:
-    release = asyncio.Event()
-
-    async def frozen_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Answers the opening handshake, then never reads and never answers again."""
-        request = await reader.readuntil(b"\r\n\r\n")
-        key = next(
-            line.split(b":", 1)[1].strip()
-            for line in request.split(b"\r\n")
-            if line.lower().startswith(b"sec-websocket-key")
-        )
-        accept = base64.b64encode(hashlib.sha1(key + _WEBSOCKET_GUID).digest())
-        writer.write(
-            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
-        )
-        await writer.drain()
-        await release.wait()
-        writer.close()
-
-    server = await asyncio.start_server(frozen_peer, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    try:
-        channel = await connect_websocket(f"ws://127.0.0.1:{port}")
-        started = time.monotonic()
-        await channel.close()
-        # A shutting down robot spends this before its motors are confirmed stopped, and a
-        # service manager gives the whole process about 10 s.
-        assert time.monotonic() - started < CLOSE_BUDGET
-    finally:
-        release.set()
-        server.close()
