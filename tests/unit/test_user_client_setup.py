@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from common import tasks
 from common.errors import CloudError, ErrorCode
 from common.protocol import (
     ConnectRobot,
@@ -28,7 +29,19 @@ CONNECT_TIMEOUT = 1.0
 PROMPT = 3.0
 
 
-async def test_a_session_that_ends_right_after_its_activation_is_still_returned() -> None:
+def _wait_for_as_before_python_3_12(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give ``wait_for`` the extra loop turns it takes before Python 3.12, on every version.
+
+    In those turns a session_closed that follows session_active at once is handled before
+    connect_robot reads the reply.
+    """
+    monkeypatch.setattr(tasks, "_WAIT_FOR_IS_SAFE", False)
+
+
+async def test_a_session_that_ends_right_after_its_activation_is_still_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _wait_for_as_before_python_3_12(monkeypatch)
     harness = MemberHarness(Role.USER)
     client, cloud, hello = await _start_client(harness)
     try:
@@ -37,8 +50,8 @@ async def test_a_session_that_ends_right_after_its_activation_is_still_returned(
         hs = await harness.open_session(
             cloud, public_key=hello.public_key, activate=False, req_id=request.req_id
         )
-        # The robot drops at the moment of activation, so the two messages arrive together.
-        # Before Python 3.12 the end is handled before connect_robot reads the reply.
+        # The robot drops at the moment of activation, so the two messages arrive together,
+        # and the end is handled before connect_robot reads the reply.
         await cloud.send(SessionActive(session_id=hs.session_id, req_id=request.req_id))
         await cloud.send(
             SessionClosed(session_id=hs.session_id, reason="robot_disconnected", detail="dropped")

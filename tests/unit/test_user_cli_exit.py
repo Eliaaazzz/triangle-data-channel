@@ -24,6 +24,7 @@ from common.topics import Role, Topic
 from tests.harness import MemberHarness
 from tests.helpers import ROBOT_ID, eventually
 from tests.unit.test_user_cli import _make_session, _RecordingConsole, _RobotState
+from tests.unit.test_user_client_setup import _wait_for_as_before_python_3_12
 from user import cli
 from user.cli import (
     EXIT_CONNECTION_LOST,
@@ -169,7 +170,10 @@ async def test_a_session_the_cloud_service_ends_while_the_operator_leaves_is_a_c
     await harness.close()
 
 
-async def test_a_session_that_ends_as_it_becomes_active_is_a_lost_connection() -> None:
+async def test_a_session_that_ends_as_it_becomes_active_is_a_lost_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _wait_for_as_before_python_3_12(monkeypatch)  # the end overtakes the reply
     harness = MemberHarness(Role.USER, command_ttl=0.3)
     console = _RecordingConsole()
     args = build_parser().parse_args(["connect", ROBOT_ID, "--quiet", "--script", "status"])
