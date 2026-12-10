@@ -82,14 +82,17 @@ def topic_name(robot_id: str, topic: Topic) -> str:
 
 
 def parse_topic(name: str) -> tuple[str, Topic]:
-    """Split a full topic name into ``(robot_id, topic)``. Raise ``ProtocolError`` if malformed."""
+    """Split a full topic name into ``(robot_id, topic)``. Raise ``ProtocolError`` if malformed.
+
+    The publishing peer chooses the name, so a message quotes only its start.
+    """
     parts = name.split("/")
     if len(parts) != 3 or parts[0] != TOPIC_PREFIX:
-        raise ProtocolError(f"malformed topic {name!r}")
+        raise ProtocolError(f"malformed topic {_shown(name)}")
     try:
         return parts[1], Topic(parts[2])
     except ValueError as exc:
-        raise ProtocolError(f"unknown topic {name!r}") from exc
+        raise ProtocolError(f"unknown topic {_shown(name)}") from exc
 
 
 def can_publish(role: Role, topic: Topic) -> bool:

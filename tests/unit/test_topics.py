@@ -93,6 +93,21 @@ def test_parse_topic_rejects_malformed_names(name: str) -> None:
         parse_topic(name)
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["robot/r1/sensor" + "\U000e0001" * 16_000, "robot/r1/sensor/" + "x" * 65_000],
+    ids=["unknown topic", "malformed topic"],
+)
+def test_a_bad_topic_name_is_quoted_in_a_few_dozen_characters(name: str) -> None:
+    # The publishing peer chooses the topic frame, and a frame passes the subscription filter
+    # when it starts with a subscribed topic.
+    with pytest.raises(ProtocolError) as info:
+        parse_topic(name)
+    text = str(info.value)
+    assert text.isprintable()
+    assert len(text) <= MAX_SHOWN_CHARS + 120
+
+
 @pytest.mark.parametrize("value", ["jetbot-01", "a", "Robot_7.b", "0abc", "x" * 64])
 def test_validate_id_accepts_safe_identifiers(value: str) -> None:
     assert validate_id(value, "robot id") == value
