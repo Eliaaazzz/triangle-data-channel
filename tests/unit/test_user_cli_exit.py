@@ -134,7 +134,10 @@ async def test_leaving_a_session_that_ended_after_a_confirmed_stop_is_a_clean_ex
         await harness.close()
 
 
-async def test_a_session_the_cloud_service_ends_while_the_operator_leaves_is_a_clean_exit() -> None:
+@pytest.mark.parametrize("first", ["push", "answer"])
+async def test_a_session_the_cloud_service_ends_while_the_operator_leaves_is_a_clean_exit(
+    first: str,
+) -> None:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
     console = _RecordingConsole()
     args = build_parser().parse_args(["connect", ROBOT_ID, "--quiet", "--script", "quit"])
@@ -148,15 +151,16 @@ async def test_a_session_the_cloud_service_ends_while_the_operator_leaves_is_a_c
     hs = await harness.open_session(cloud, public_key=hello.public_key, req_id=request.req_id)
     leaving = await cloud.expect(DisconnectRobot)
     # The robot dropped while the request was on its way. The cloud service pushes the end of
-    # the session first and then answers the request it can no longer match to a session.
-    await cloud.send(SessionClosed(session_id=hs.session_id, reason="robot_disconnected"))
-    await cloud.send(
-        Error(
-            code=ErrorCode.SESSION_NOT_FOUND.value,
-            message=f"this connection has no session {hs.session_id!r}",
-            req_id=leaving.req_id,
-        )
+    # the session and answers the request it can no longer match to a session, in either
+    # order: it forgets the session one turn of its loop before the push goes out.
+    ended = SessionClosed(session_id=hs.session_id, reason="robot_disconnected")
+    answer = Error(
+        code=ErrorCode.SESSION_NOT_FOUND.value,
+        message=f"this connection has no session {hs.session_id!r}",
+        req_id=leaving.req_id,
     )
+    for message in (ended, answer) if first == "push" else (answer, ended):
+        await cloud.send(message)
     # The same exit as for a session that ended a moment before the operator left: no stop
     # was owed, so the operator's last line ended the run as asked.
     assert await running == EXIT_OK

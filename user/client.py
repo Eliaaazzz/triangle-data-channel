@@ -6,6 +6,7 @@ Reference: docs/DESIGN.md sections 4, 5 and 8.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable
 
@@ -41,6 +42,9 @@ from user.config import UserConfig
 from user.session import UserSession
 
 CONTROL_LOST_REASON = "control_lost"
+# How long an answer that the session is unknown waits for the push of the session's end.
+# The cloud service forgets a session one turn of its loop before it sends that push.
+SESSION_END_GRACE = 1.0
 
 
 class UserClient:
@@ -335,10 +339,10 @@ class UserClient:
                     "disconnect_robot",
                 )
         except CloudError as exc:
-            if exc.code != ErrorCode.SESSION_NOT_FOUND.value or not session.closed:
+            if exc.code != ErrorCode.SESSION_NOT_FOUND.value or not await _ends_soon(session):
                 raise
-            # The cloud service ended the session by itself and pushed that end before it
-            # read the request. The session is over, which is what the request asked for.
+            # The cloud service ended the session by itself before it read the request. The
+            # session is over, which is what the request asked for.
             self._logger.debug("session %s had already ended: %s", session_id, exc.message)
         finally:
             if (
@@ -411,3 +415,11 @@ class UserClient:
         if not self.connected or self._control is None:
             raise ChannelClosed("control channel is not connected")
         return self._control
+
+
+async def _ends_soon(session: UserSession) -> bool:
+    """True if ``session`` has closed, or closes within ``SESSION_END_GRACE``."""
+    if not session.closed:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await wait_for(session.wait_closed(), SESSION_END_GRACE)
+    return session.closed

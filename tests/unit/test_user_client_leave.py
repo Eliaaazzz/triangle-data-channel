@@ -88,9 +88,10 @@ async def test_a_close_remembers_whether_it_left_a_stop_unconfirmed(moving: bool
         await harness.close()
 
 
+@pytest.mark.parametrize("first", ["push", "answer"])
 @pytest.mark.parametrize("leave", ["disconnect", "close"])
 async def test_a_session_the_cloud_service_ended_before_it_read_the_disconnect_is_over(
-    leave: str, caplog: pytest.LogCaptureFixture
+    leave: str, first: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     harness = MemberHarness(Role.USER, command_ttl=0.3)
     client, cloud, hello = await _start_client(harness)
@@ -98,15 +99,16 @@ async def test_a_session_the_cloud_service_ended_before_it_read_the_disconnect_i
         hs, session = await _connect_session(harness, client, cloud, hello.public_key)
         leaving = asyncio.create_task(getattr(client, leave)())
         request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
-        # The order of the real cloud service: the push of its own close, then the answer.
-        await cloud.send(SessionClosed(session_id=hs.session_id, reason="robot_disconnected"))
-        await cloud.send(
-            Error(
-                code=ErrorCode.SESSION_NOT_FOUND.value,
-                message=f"this connection has no session {hs.session_id!r}",
-                req_id=request.req_id,
-            )
+        ended = SessionClosed(session_id=hs.session_id, reason="robot_disconnected")
+        answer = Error(
+            code=ErrorCode.SESSION_NOT_FOUND.value,
+            message=f"this connection has no session {hs.session_id!r}",
+            req_id=request.req_id,
         )
+        # The real cloud service forgets the session one turn of its loop before it pushes
+        # the end, so the answer to a request read in that turn goes out first.
+        for message in (ended, answer) if first == "push" else (answer, ended):
+            await cloud.send(message)
         # disconnect() reports that no stop is in doubt. close() returns nothing.
         assert await leaving is (True if leave == "disconnect" else None)
         assert session.close_reason == "robot_disconnected"
