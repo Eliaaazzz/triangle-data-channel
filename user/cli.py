@@ -119,7 +119,7 @@ def stop_unconfirmed_text(session: UserSession) -> str:
 class Outcome:
     """What a run learned that its exit code must report, also when it was interrupted.
 
-    ``run`` fills it in while it ends, so ``main`` can read it after ``asyncio.run`` raised.
+    ``run`` fills it in while it ends, so ``main`` can read it after the event loop raised.
     """
 
     stop_unconfirmed: bool = False
