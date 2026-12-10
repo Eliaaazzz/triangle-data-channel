@@ -219,6 +219,17 @@ def test_config_rejects_invalid_values(name: str, value: Any) -> None:
         RobotConfig(**settings)
 
 
+@pytest.mark.parametrize("interval", ["1e-320", "1e-9", "0.009"])
+def test_a_sensor_interval_below_the_minimum_is_refused(interval: str) -> None:
+    # 1e-320 made the sampler divide by it and overflow, 1e-9 made it spin.
+    def config(value: str) -> RobotConfig:
+        return RobotConfig.from_args(["--robot-id", ROBOT_ID, "--sensor-interval", value])
+
+    with pytest.raises(ConfigError, match=r"sensor_interval must be at least 0\.01 s"):
+        config(interval)
+    assert config("0.01").sensor_interval == 0.01
+
+
 def test_backoff_grows_and_stays_capped_through_long_outages() -> None:
     rng = random.Random(2)
     policy = BackoffPolicy(initial=0.5, maximum=2.0, jitter=0)

@@ -33,6 +33,9 @@ ENVIRONMENT_ONLY = {
 # The longest motion lease this robot accepts from a session offer, in seconds. The cloud
 # service proposes the lease. The robot is the one that moves, so it has the last word.
 DEFAULT_MAX_COMMAND_TTL = 10.0
+# The shortest time between two sensor samples, in seconds. A shorter one makes the sampler
+# spin, and one close to zero overflows its schedule arithmetic.
+MIN_SENSOR_INTERVAL = 0.01
 
 
 def positive(name: str, value: float) -> float:
@@ -95,6 +98,11 @@ class RobotConfig:
             "max_command_ttl",
         ):
             positive(name, getattr(self, name))
+        if self.sensor_interval < MIN_SENSOR_INTERVAL:
+            raise ConfigError(
+                f"sensor_interval must be at least {MIN_SENSOR_INTERVAL:g} s, "
+                f"got {self.sensor_interval}"
+            )
         self.network.require_private_transport(self.token)
         if not 0 < self.default_speed <= FULL_SPEED:
             raise ConfigError("default_speed must be in (0, 1]")
@@ -125,7 +133,7 @@ class RobotConfig:
 
 # The numeric settings that have a flag, with the text ``--help`` shows for each.
 _SETTING_HELP = {
-    "sensor_interval": "seconds between sensor samples",
+    "sensor_interval": f"seconds between sensor samples, at least {MIN_SENSOR_INTERVAL:g}",
     "sensor_value": "the reading the simulated sensor reports",
     "sensor_noise": "largest random offset added to each reading",
     "default_speed": "motor speed for commands that carry none, in (0, 1]",
