@@ -209,7 +209,8 @@ def test_each_entity_shows_the_first_status_from_each_peer_and_no_later_heartbea
 
 
 def test_all_shows_every_status_heartbeat() -> None:
-    # The session outlasts one status interval, so every link carries several heartbeats.
+    # A status repeats every 0.1 s until the mesh is ready, then every second. The session
+    # outlasts one second, so every link carries several heartbeats either way.
     result = run_demo("--all", "--script", "sleep 1.5; quit")
     assert result.returncode == 0, result.stdout + result.stderr
     shown = heartbeats_shown(result.stdout)
@@ -352,6 +353,43 @@ def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
     assert "cloud" not in error
 
 
+@pytest.mark.parametrize(
+    ("listing", "error"),
+    [
+        (3, "python -m user list exited with code 3"),
+        (None, "python -m user list ran longer than"),
+    ],
+)
+def test_the_operator_does_not_connect_when_the_robot_listing_fails(
+    listing: int | None,
+    error: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    connects: list[str] = []
+
+    class Listing(FakeProgram):
+        """The listing ends with code ``listing``, or runs on when that is None."""
+
+        def __init__(self, label: str, module: str, arguments: Sequence[str], **_: object) -> None:
+            super().__init__(label, module, arguments)
+            self.lists = "list" in arguments
+            if "connect" in arguments:
+                connects.append(label)
+
+        def wait(self, timeout: float | None = None) -> int:
+            if not self.lists:
+                return 0
+            if listing is None:
+                raise subprocess.TimeoutExpired("python -m user list", timeout or 0.0)
+            return listing
+
+    monkeypatch.setattr(demo, "ManagedProcess", Listing)
+    assert demo.main(["--script", "quit"]) == 1
+    assert error in capsys.readouterr().err
+    assert connects == []
+
+
 def test_killing_the_operator_while_the_robot_drives_makes_the_robot_stop_by_itself() -> None:
     result = run_demo("--kill-operator")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -365,7 +403,7 @@ def test_killing_the_operator_while_the_robot_drives_makes_the_robot_stop_by_its
     # The cloud service closes the session because the operator's connection dropped.
     assert has_line(after, " cloud | ", ": closed (user_disconnected")
     assert has_line(after, "  demo | ", "the robot stopped by itself")
-    # The operator said no goodbye.
+    # The operator died before its script could disconnect in order.
     assert not has_line(lines, "  user | ", "Disconnecting.")
 
 
