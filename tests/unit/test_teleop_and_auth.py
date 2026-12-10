@@ -219,6 +219,12 @@ def test_require_positive() -> None:
         config.require_positive("interval", 0)
 
 
+def test_true_is_refused_where_a_positive_number_belongs() -> None:
+    # Python counts True as the integer 1, so a flag in a number's place looked valid.
+    with pytest.raises(ConfigError, match="interval"):
+        config.require_positive("interval", True)
+
+
 def test_network_arguments_default_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
 

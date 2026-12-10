@@ -90,8 +90,11 @@ def environment_help(settings: Mapping[str, str]) -> str:
 
 
 def require_positive(name: str, value: float) -> float:
-    """Reject zero, negative, infinite and NaN settings early, with the setting's name."""
-    if not math.isfinite(value) or value <= 0:
+    """Reject zero, negative, infinite and NaN settings early, with the setting's name.
+
+    A bool is refused too: Python counts ``True`` as the integer 1.
+    """
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
         raise ConfigError(f"{name} must be a finite number greater than zero, got {value}")
     return value
 
