@@ -349,15 +349,13 @@ class UserClient:
             # session is over, which is what the request asked for.
             self._logger.debug("session %s had already ended: %s", session_id, exc.message)
         finally:
+            # The participant's on_end hook forgets the session and closes it.
             if (
                 self._participant is not None
                 and self._participant.session is not None
                 and self._participant.session.session_id == session_id
             ):
                 await self._participant.close(CloseReason.USER_REQUESTED.value)
-            if self._session is session:
-                self._session = None
-                await session.close(CloseReason.USER_REQUESTED.value)
 
     # ------------------------------------------------------------------ control push & hooks
 
@@ -397,20 +395,20 @@ class UserClient:
 
     async def _watch_control(self) -> None:
         assert self._control is not None
+        assert self._participant is not None  # start() creates it before it starts this task
         await self._control.wait_closed()
         welcome = self._welcome_future
         if welcome is not None and not welcome.done():
             welcome.set_exception(ChannelClosed("control channel closed before welcome"))
-        if self._participant is not None:
-            await self._participant.close(CONTROL_LOST_REASON)
-        session, self._session = self._session, None
-        if session is not None:
-            await session.close(CONTROL_LOST_REASON)
+        # The participant's on_end hook forgets the session and closes it with this reason.
+        await self._participant.close(CONTROL_LOST_REASON)
         self._closed_event.set()
 
     async def _cleanup_failed_session(self, reason: str) -> None:
-        if self._participant is not None:
-            await self._participant.close(reason)
+        assert self._participant is not None  # connect_robot needs a started client
+        await self._participant.close(reason)
+        # The on_end hook closed the session that this close ended. A session the cloud
+        # service offered right after that close belongs to no request, so it ends as well.
         session, self._session = self._session, None
         if session is not None:
             await session.close(reason)
