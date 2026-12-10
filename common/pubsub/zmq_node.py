@@ -70,6 +70,8 @@ _INBOUND_LIMIT_ON_PUB = 1024
 # A Curve25519 public key is 32 bytes, written as 40 characters of Z85.
 _CURVE_KEY_CHARS = 40
 _CURVE_KEY_BYTES = 32
+# Seconds the ZAP authenticator thread may take to start, as in pyzmq.
+AUTH_START_TIMEOUT = 10.0
 
 
 def _check_curve_key(key: object) -> None:
@@ -211,7 +213,8 @@ class _Authenticator(ThreadAuthenticator):
     """``ThreadAuthenticator`` with ``_AuthenticationThread`` as its thread."""
 
     def start(self) -> None:
-        # The body of pyzmq's start() (pyzmq 26 and 27), with the thread class replaced.
+        # The body of pyzmq's start() (pyzmq 26 and 27), with the thread class replaced and
+        # the start timeout in AUTH_START_TIMEOUT.
         Authenticator.start(self)
         self.pipe = self.context.socket(zmq.PAIR, socket_class=zmq.Socket)
         self.pipe.linger = 1
@@ -221,7 +224,7 @@ class _Authenticator(ThreadAuthenticator):
         thread_pipe.connect(self.pipe_endpoint)
         self.thread = _AuthenticationThread(authenticator=self, pipe=thread_pipe)
         self.thread.start()
-        if not self.thread.started.wait(timeout=10):
+        if not self.thread.started.wait(timeout=AUTH_START_TIMEOUT):
             raise RuntimeError("Authenticator thread failed to start")
 
 
