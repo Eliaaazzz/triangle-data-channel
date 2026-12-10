@@ -112,10 +112,6 @@ class MemoryPubSubNode(PubSubNode):
         self._started = False
         self._closed = False
 
-    @property
-    def endpoint(self) -> str | None:
-        return self._endpoint
-
     async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
         if self._started or self._closed:
             raise RuntimeError("node was already started")
