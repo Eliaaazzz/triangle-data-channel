@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. On Windows the programs run asyncio's selector loop, which pyzmq needs. The benchmark keeps asyncio's default loop there and needs a third package, `tornado`, which `requirements.txt` installs on Windows.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 1149 tests with 96% coverage, branches included. The whole suite takes about 70 s, and most failure cases run without a socket.
+- 1253 tests with 100% coverage of lines and branches. CI adds up the coverage of its Windows, Linux and macOS jobs and fails below 100%. The whole suite takes about 80 s, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
@@ -521,6 +521,8 @@ Three layers:
 Warnings that hide bugs are errors in this test suite: a coroutine that was never awaited, or an exception lost in a thread or a finalizer, fails the test that caused it.
 
 CI runs `ruff` and the full suite on Linux, Windows and macOS: [.github/workflows/ci.yml](.github/workflows/ci.yml). I developed on Windows and Linux. macOS is covered by CI only.
+
+Coverage counts lines and branches, including the programs the tests start as processes. Some lines run on one platform only, so CI combines the data of all its test jobs and fails below 100%. A run on one machine reports its own share: `python -m pytest --cov` gives 100% on Windows with Python 3.13, and 99.5% on Linux, which skips the 30 lines that run only on Windows. Three `pragma: no cover` comments mark code that runs only on Linux and macOS or only on Python 3.10, and each names its platform.
 
 ## Configuration
 
