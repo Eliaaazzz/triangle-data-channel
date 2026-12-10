@@ -52,6 +52,8 @@ async def test_closing_one_end_closes_both() -> None:
     with pytest.raises(ChannelClosed):
         await server.send(Heartbeat(seq=2))
     with pytest.raises(ChannelClosed):
+        await server.send_raw("{}")  # the raw frames that tests send are refused as well
+    with pytest.raises(ChannelClosed):
         await client.receive()
 
 
@@ -218,6 +220,63 @@ async def test_send_passes_straight_through() -> None:
     await cloud.client.close()
 
 
+def readers() -> list[asyncio.Task]:
+    return [task for task in asyncio.all_tasks() if task.get_name() == "control-reader"]
+
+
+async def test_starting_a_client_twice_keeps_one_reader() -> None:
+    cloud = FakeCloud()  # started once already
+    cloud.client.start()
+    assert len(readers()) == 1
+    await cloud.channel.send(HeartbeatAck(seq=1))
+    await eventually(lambda: cloud.pushes == [HeartbeatAck(seq=1)])
+    await cloud.client.close()
+    assert readers() == []
+
+
+async def test_a_client_without_a_push_handler_still_gets_its_replies() -> None:
+    client_channel, server = MemoryChannel.pair()
+    client = ControlClient(client_channel)
+    client.start()
+    request = asyncio.create_task(client.request(ListRobots, timeout=WAIT))
+    sent = await server.receive()
+    await server.send(SessionClosed(session_id="s", reason="server_shutdown"))  # nobody takes it
+    await server.send(RobotList(req_id=sent.req_id))
+    assert await asyncio.wait_for(request, WAIT) == RobotList(req_id=sent.req_id)
+    await client.close()
+
+
+async def test_a_push_handler_that_finds_the_channel_closed_ends_the_reader() -> None:
+    # The handler of a push answers on the channel, and the answer finds it closed.
+    client_channel, server = MemoryChannel.pair()
+
+    async def on_push(message: Message) -> None:
+        raise ChannelClosed("the answer to the push could not be sent")
+
+    client = ControlClient(client_channel, on_push=on_push)
+    client.start()
+    request = asyncio.create_task(client.request(ListRobots, timeout=WAIT))
+    await server.receive()
+    await server.send(SessionClosed(session_id="s", reason="server_shutdown"))
+    with pytest.raises(ChannelClosed, match="could not be sent"):
+        await asyncio.wait_for(request, WAIT)
+    await asyncio.wait_for(client.wait_closed(), WAIT)
+    assert readers() == []
+    await client.close()
+
+
+async def test_a_reply_that_arrives_just_before_the_close_still_answers_its_request() -> None:
+    cloud = FakeCloud()
+    request = asyncio.create_task(cloud.client.request(ListRobots, timeout=WAIT))
+    sent = await cloud.channel.receive()
+    await cloud.channel.send(RobotList(req_id=sent.req_id))
+    # The reader takes the reply and the closure in one turn, before the request resumes.
+    await cloud.channel.close()
+    assert await asyncio.wait_for(request, WAIT) == RobotList(req_id=sent.req_id)
+    await asyncio.wait_for(cloud.client.wait_closed(), WAIT)
+    await cloud.client.close()
+
+
 async def test_memory_channel_delivers_what_was_sent_before_a_remote_close() -> None:
     client, server = MemoryChannel.pair()
     await server.send(Error(code="UNAUTHORIZED", message="no"))
@@ -319,6 +378,14 @@ async def test_close_releases_the_reader_and_the_requests_on_every_path(
         assert result is None
     else:
         assert isinstance(result, outcome)  # the cancellation reaches the caller after the release
+
+
+async def test_a_channel_that_does_not_know_its_peer_names_it_unknown() -> None:
+    # The cloud service puts this name into its log lines about the connection. The wrapper
+    # keeps the ``remote`` of ``ControlChannel``, so it cannot pass on the name inside.
+    inner, _server = MemoryChannel.pair()
+    assert BrokenCloseChannel(inner, None).remote == "unknown"
+    assert inner.remote == "memory:server"
 
 
 def test_a_ca_bundle_for_a_ws_url_is_a_configuration_error() -> None:
