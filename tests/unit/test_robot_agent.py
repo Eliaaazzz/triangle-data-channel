@@ -35,6 +35,7 @@ from robot.agent import DuplicateGrace, RegistrationRejected, RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
 from robot.safety import WATCHDOG_NAME
+from robot.sensor import Sensor
 from tests.harness import CloudEnd, HarnessSession, MemberHarness
 from tests.helpers import FAST, ROBOT_ID, eventually
 
@@ -110,6 +111,7 @@ class Rig:
         backoff: BackoffPolicy | None = None,
         close_gate: asyncio.Event | None = None,
         stall: type[Message] | None = None,
+        sensor: Sensor | None = None,
         **settings: Any,
     ) -> None:
         self.harness = MemberHarness(Role.ROBOT, command_ttl=TTL)
@@ -139,6 +141,7 @@ class Rig:
             transport=self.harness.transport,
             connect=self.connect,
             driver=self.driver,
+            sensor=sensor,
             clock=lambda: self.now,
         )
         self.run = asyncio.create_task(self.agent.run())
@@ -458,6 +461,42 @@ async def test_sensor_and_armed_status_reach_both_peers_only_after_activation(ri
         assert all(msg.payload == {"state": 25.5} for msg in samples)
         before_sample = box.messages[: box.messages.index(samples[0])]
         assert any(m.sender is Role.ROBOT and m.payload.get("armed") for m in before_sample)
+
+
+class FlakySensor:
+    """A sensor whose reads raise while ``broken`` is set."""
+
+    def __init__(self) -> None:
+        self.broken = False
+
+    def read(self) -> float:
+        if self.broken:
+            raise OSError("sensor bus fault")
+        return 25.5
+
+
+async def test_a_sensor_read_that_fails_publishes_null_and_sampling_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sensor = FlakySensor()
+    async with running(sensor=sensor) as rig:
+        await rig.register()
+        session = await rig.session()
+
+        def states() -> list[Any]:
+            return [p["state"] for p in session.inbox[Role.PLAYER].payloads(Topic.SENSOR)]
+
+        await eventually(lambda: 25.5 in states(), what="a first sample")
+        with caplog.at_level(logging.INFO, logger="robot.agent"):
+            sensor.broken = True
+            await eventually(lambda: states().count(None) >= 3, timeout=WAIT, what="null samples")
+            sensor.broken = False
+            await eventually(lambda: states()[-1] == 25.5, timeout=WAIT, what="valid samples")
+        records = [r for r in caplog.records if r.name == "robot.agent"]
+        # One line when the failures start, with the traceback, and one when reads work again.
+        assert [r.levelno for r in records] == [logging.ERROR, logging.WARNING]
+        assert records[0].exc_info is not None
+        assert session.player.stats.gaps[(Role.ROBOT, Topic.SENSOR)] == 0
 
 
 async def test_forward_executes_and_stop_without_epoch_stops(rig: Rig) -> None:

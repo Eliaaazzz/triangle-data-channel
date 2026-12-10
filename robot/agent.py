@@ -414,8 +414,22 @@ class RobotAgent:
         loop = asyncio.get_running_loop()
         interval = self._config.sensor_interval
         deadline = loop.time()
+        failures = 0  # reads that failed in a row
         while True:
-            await session.publish(Topic.SENSOR, {"state": self._sensor.read()})
+            state: float | None = None
+            try:
+                state = self._sensor.read()
+            except Exception:
+                # The sample goes out with a null state, which the Player classifies as
+                # invalid. The peers see that the sensor failed and the robot is still there.
+                if failures == 0:
+                    _LOG.error("sensor read failed, publishing null samples", exc_info=True)
+                failures += 1
+            else:
+                if failures:
+                    _LOG.warning("sensor read succeeded again after %d failed reads", failures)
+                failures = 0
+            await session.publish(Topic.SENSOR, {"state": state})
             # Skip missed samples after a stall and keep the original sampling phase.
             deadline += max(1, math.floor((loop.time() - deadline) / interval) + 1) * interval
             await asyncio.sleep(max(0.0, deadline - loop.time()))
