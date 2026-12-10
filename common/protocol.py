@@ -352,10 +352,9 @@ def _coerce(value: Any, expected: Any, path: str) -> Any:
     origin = get_origin(expected)
     if origin in (Union, types.UnionType):
         options = get_args(expected)
-        if value is None:
-            if type(None) in options:
-                return None
-            raise ProtocolError(f"{path}: must not be null")
+        if value is None and type(None) in options:
+            return None
+        # A null for a union without None fails in the call below, as for any other type.
         inner = next(o for o in options if o is not type(None))
         return _coerce(value, inner, path)
     if value is None:
