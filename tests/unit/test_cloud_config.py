@@ -10,15 +10,19 @@ import logging
 import os
 import threading
 import types
+from pathlib import Path
 
 import pytest
+import trustme
 
 from benchmarks.latency import open_files_message
 from cloud_service import __main__ as cloud_main
 from cloud_service import tokens
+from cloud_service.app import subprocess_launcher
 from cloud_service.config import CloudConfig, build_parser
 from cloud_service.player import PLAYER_SETTINGS_ENV
 from cloud_service.player.__main__ import EXIT_FORCED, watch_lifeline
+from cloud_service.supervisor import PlayerSpec, SubprocessPlayerLauncher
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV, derive_token
 from common.config import environment_help, is_loopback
 from common.control import WebSocketChannel
@@ -302,6 +306,95 @@ def test_the_secret_has_no_flag_and_dev_mode_is_explicit(monkeypatch: pytest.Mon
     monkeypatch.setenv("MESH_PORT", "not-a-number")
     with pytest.raises(ConfigError, match="MESH_PORT"):
         CloudConfig.from_args([])
+
+
+# ------------------------------------------------------- Player settings, checked at start
+
+
+def start(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> tuple[int, bool]:
+    """Run ``main`` with ``argv``. Return its exit code and whether it went on to serve."""
+    served: list[CloudConfig] = []
+
+    async def serve(config: CloudConfig) -> None:
+        served.append(config)
+
+    monkeypatch.setattr(cloud_main, "setup_logging", lambda level=None: None)
+    monkeypatch.setattr(cloud_main, "interrupt_on_break", lambda: None)
+    monkeypatch.setattr(cloud_main, "ensure_open_files", lambda config: None)
+    monkeypatch.setattr(cloud_main, "_run", serve)
+    return cloud_main.main(argv), bool(served)
+
+
+def test_a_relative_ca_bundle_reaches_the_players_as_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Player starts in the project root, where the operator's relative path leads nowhere.
+    trustme.CA().cert_pem.write_to_path(str(tmp_path / "ca.pem"))
+    monkeypatch.chdir(tmp_path)
+    config = CloudConfig.from_args(["--dev", "--tls-ca", "ca.pem"])
+    assert config.tls_ca is not None
+    assert os.path.isabs(config.tls_ca)
+    assert os.path.samefile(config.tls_ca, tmp_path / "ca.pem")
+    launcher = subprocess_launcher(config, 8765)
+    assert isinstance(launcher, SubprocessPlayerLauncher)
+    player_environment = launcher._environment(PlayerSpec("session-1", "jetbot-01", "token"))
+    assert player_environment["MESH_TLS_CA"] == config.tls_ca
+
+
+@pytest.mark.parametrize("content", [None, "", "this is no certificate"])
+def test_a_ca_bundle_that_does_not_load_stops_the_server_at_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    content: str | None,
+) -> None:
+    path = tmp_path / "ca.pem"
+    if content is not None:
+        path.write_text(content)
+    assert start(monkeypatch, ["--dev", "--tls-ca", str(path)]) == (cloud_main.EXIT_CONFIG, False)
+    assert "cannot load the CA bundle" in caplog.text
+
+
+@pytest.mark.parametrize("bind_host", ["0.0.0.0", "*"])
+def test_a_wildcard_player_bind_host_without_an_advertise_host_stops_the_server_at_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bind_host: str
+) -> None:
+    argv = ["--dev", "--player-bind-host", bind_host]
+    assert start(monkeypatch, argv) == (cloud_main.EXIT_CONFIG, False)
+    assert "wildcard address" in caplog.text
+    assert "--player-advertise-host" in caplog.text
+    advertised = [*argv, "--player-advertise-host", "cloud.example"]
+    assert start(monkeypatch, advertised) == (cloud_main.EXIT_OK, True)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "explanation"),
+    [
+        ("MESH_PLAYER_WARNING_THRESHOLD", "warm", "MESH_PLAYER_WARNING_THRESHOLD must be a number"),
+        ("MESH_PLAYER_CRITICAL_THRESHOLD", "nan", "thresholds must be finite numbers"),
+        ("MESH_PLAYER_WARNING_THRESHOLD", "45", "must be below the critical threshold"),
+        ("MESH_QUIET_HEARTBEATS", "sometimes", "MESH_QUIET_HEARTBEATS must be a boolean"),
+    ],
+)
+def test_a_player_setting_that_every_player_refuses_stops_the_server_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    value: str,
+    explanation: str,
+) -> None:
+    monkeypatch.setenv(name, value)
+    assert start(monkeypatch, ["--dev"]) == (cloud_main.EXIT_CONFIG, False)
+    assert explanation in caplog.text
+
+
+def test_player_settings_that_a_player_accepts_let_the_server_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MESH_PLAYER_WARNING_THRESHOLD", "35")
+    monkeypatch.setenv("MESH_PLAYER_CRITICAL_THRESHOLD", "45.5")
+    monkeypatch.setenv("MESH_QUIET_HEARTBEATS", "1")
+    assert start(monkeypatch, ["--dev"]) == (cloud_main.EXIT_OK, True)
 
 
 # ---------------------------------------------------------------------------- token helper

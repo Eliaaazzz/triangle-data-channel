@@ -7,12 +7,15 @@ The auth secret is read from the environment only.
 from __future__ import annotations
 
 import argparse
+import os
+import ssl
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from cloud_service.player.processing import (
     DEFAULT_CRITICAL_THRESHOLD,
     DEFAULT_WARNING_THRESHOLD,
+    Thresholds,
 )
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV
 from common.config import (
@@ -31,6 +34,7 @@ from common.config import (
     require_private_transport,
 )
 from common.errors import ConfigError
+from common.pubsub.zmq_node import ZmqOptions
 
 # The loopback address that reaches a listener on a wildcard address. asyncio sets IPV6_V6ONLY
 # on an IPv6 listener, so one on "::" takes IPv6 clients only. "" listens on both families.
@@ -122,11 +126,31 @@ class CloudConfig:
                 f"refusing to listen on {self.host or 'all interfaces'} without TLS: "
                 "pass --tls-cert and --tls-key, or --allow-insecure on a trusted network"
             )
+        self._check_player_settings()
+
+    def _check_player_settings(self) -> None:
+        """Check the settings that every Player gets, and make the CA path absolute for them.
+
+        A setting that a Player refuses would fail every session with ``PLAYER_SPAWN_FAILED``.
+        """
         if self.player_cloud_url:
             # The Player presents its one time token to this URL.
             require_private_transport(
                 self.player_cloud_url, self.allow_insecure, "the Player token"
             )
+        if self.tls_ca:
+            # A Player starts in the project root, so it needs a path that works from there.
+            object.__setattr__(self, "tls_ca", _load_ca_bundle(self.tls_ca))
+        try:
+            # The rule that a Robot and a User apply to their own bind host.
+            ZmqOptions(
+                bind_host=self.player_bind_host, advertise_host=self.player_advertise_host
+            ).advertised_host()
+        except ConfigError as exc:
+            raise ConfigError(
+                f"--player-bind-host {self.player_bind_host!r} is a wildcard address: set "
+                "--player-advertise-host to an address robots and users can reach"
+            ) from exc
 
     def _check_authentication(self) -> None:
         """Authentication is on unless the operator asked for dev mode on this machine only."""
@@ -180,7 +204,35 @@ class CloudConfig:
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> CloudConfig:
         args = build_parser().parse_args(argv)
-        return cls(auth_secret=env_str("AUTH_SECRET"), **vars(args))
+        config = cls(auth_secret=env_str("AUTH_SECRET"), **vars(args))
+        _check_player_environment()
+        return config
+
+
+def _load_ca_bundle(path: str) -> str:
+    """Return ``path`` made absolute, once it loads as a CA bundle. Raise ``ConfigError`` if not."""
+    absolute = os.path.abspath(path)
+    try:
+        ssl.create_default_context(cafile=absolute)
+    except (OSError, ssl.SSLError) as exc:
+        raise ConfigError(f"cannot load the CA bundle {path!r}: {exc}") from exc
+    return absolute
+
+
+def _check_player_environment() -> None:
+    """Read the settings that pass to every Player, with the calls of ``PlayerConfig.from_env``.
+
+    A value that a Player refuses would end every session with ``PLAYER_SPAWN_FAILED``. The
+    service refuses it at startup.
+    """
+    try:
+        Thresholds(
+            warning=env_float("PLAYER_WARNING_THRESHOLD", DEFAULT_WARNING_THRESHOLD),
+            critical=env_float("PLAYER_CRITICAL_THRESHOLD", DEFAULT_CRITICAL_THRESHOLD),
+        )
+        env_bool("QUIET_HEARTBEATS", False)
+    except ConfigError as exc:
+        raise ConfigError(f"every Player would refuse its settings: {exc}") from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -292,7 +344,8 @@ def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
     group.add_argument(
         "--player-advertise-host",
         default=env_str("PLAYER_ADVERTISE_HOST"),
-        help="address robots and users dial to reach a Player, default: the bind host",
+        help="address robots and users dial to reach a Player, required with a wildcard "
+        "bind host, default: the bind host",
     )
     group.add_argument(
         "--player-cloud-url",
