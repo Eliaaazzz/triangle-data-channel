@@ -73,6 +73,19 @@ def test_the_same_process_may_register_again_and_replaces_its_connection(
     assert result.record.session_id is None  # a fresh registration carries no session
 
 
+def test_a_registration_again_on_the_same_connection_replaces_no_connection(
+    registry: RobotRegistry,
+) -> None:
+    connection = object()
+    registry.register("jetbot-01", "inst-a", "key-a", connection)
+    registry.reserve("jetbot-01", "session-1", "alice")
+    result = registry.register("jetbot-01", "inst-a", "key-a2", connection)
+    assert result.replaced_connection is None  # the caller must not close its own connection
+    assert result.orphaned_session == "session-1"  # the session still ends
+    assert result.record.connection is connection
+    assert result.record.public_key == "key-a2"
+
+
 def test_a_new_process_takes_over_an_id_whose_owner_stopped_heartbeating(
     registry: RobotRegistry, clock: Clock
 ) -> None:
