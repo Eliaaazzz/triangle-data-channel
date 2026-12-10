@@ -183,6 +183,17 @@ def test_non_positive_or_non_finite_timeout_raises_config_error(
         UserConfig(**{field_name: bad_value})
 
 
+@pytest.mark.parametrize(
+    ("bad_value", "shown"), [("5", "'5'"), (True, "True"), (None, "None")], ids=str
+)
+def test_a_timeout_that_a_program_passes_as_text_or_a_flag_is_refused_by_name(
+    bad_value: object, shown: str
+) -> None:
+    # Python counts True as 1, so without this check it would wait one second.
+    with pytest.raises(ConfigError, match=f"^stop_confirm_timeout must be a number, got {shown}$"):
+        UserConfig(stop_confirm_timeout=bad_value)  # type: ignore[arg-type]
+
+
 def test_invalid_environment_number_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_env(monkeypatch)
     monkeypatch.setenv("MESH_REQUEST_TIMEOUT", "not-a-number")
