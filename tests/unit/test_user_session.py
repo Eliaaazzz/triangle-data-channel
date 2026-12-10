@@ -535,6 +535,38 @@ async def test_a_stop_that_overtakes_a_waiting_drive_wins() -> None:
         await _shut(harness, client, cloud, hs)
 
 
+class _OldestFirst(dict):  # type: ignore[type-arg]
+    """Status waiters that wake in the order they began to wait. A set has no fixed order."""
+
+    def add(self, waiter: asyncio.Event) -> None:
+        self[waiter] = None
+
+    def discard(self, waiter: asyncio.Event) -> None:
+        self.pop(waiter, None)
+
+
+async def test_the_latest_of_two_drives_that_wait_for_the_robot_to_arm_wins() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(armed=False)
+    try:
+        session._status_waiters = _OldestFirst()  # type: ignore[assignment]
+        older = asyncio.create_task(session.drive("forward"))
+        await eventually(lambda: len(session._status_waiters) == 1)
+        newer = asyncio.create_task(session.drive("left"))
+        await eventually(lambda: len(session._status_waiters) == 2)
+        state.armed = True
+        await hs.robot.publish_status()  # wakes the older call first
+        with pytest.raises(SessionNotReady, match="replaced this one"):
+            await older
+        await newer
+        assert session.intent is not None
+        assert session.intent.name == "left"
+        await eventually(lambda: hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) != [])
+        commands = [p["command"] for p in hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)]
+        assert "forward" not in commands  # the robot never hears the request that lost
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
 async def test_a_lease_length_that_cannot_work_is_refused() -> None:
     harness, client, cloud, hs, _session, _state = await _open_active_session()
     try:

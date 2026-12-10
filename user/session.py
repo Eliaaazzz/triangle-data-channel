@@ -221,14 +221,17 @@ class UserSession:
     async def drive(self, name: str, speed: float | None = None) -> None:
         """Validate, arm check, publish a motion command, and start lease renewal.
 
-        The latest request wins. A ``stop()`` or another ``drive()`` that arrives while this
-        call still waits for the robot to arm ends it with ``SessionNotReady``, and nothing
-        is published. The same error ends a call whose motion was cancelled while the
-        command was on its way: the command may have reached the robot, nothing renews it,
-        and ``stop_owed`` stays true.
+        The latest request wins. A call ends the motion of an earlier one at once. A
+        ``stop()`` or another ``drive()`` that arrives while this call still waits for the
+        robot to arm ends it with ``SessionNotReady``, and nothing is published. The same
+        error ends a call whose motion was cancelled while the command was on its way: the
+        command may have reached the robot, nothing renews it, and ``stop_owed`` stays true.
         """
         validated = _validate_motion_command(name, speed)
         self._require_ready_for_drive()
+        # A new intent id for this request, before it waits: two calls that wait for the
+        # robot to arm must not share one, or the one that wakes first wins.
+        self._clear_intent()
         requested_at = self._intent_id
         await self._wait_until_armed()
         if self._intent_id != requested_at:
