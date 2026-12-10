@@ -173,6 +173,25 @@ def test_windows_without_tornado_is_refused_at_startup(monkeypatch: pytest.Monke
     assert ZmqTransport().options.bind_host == "127.0.0.1"
 
 
+async def test_windows_without_tornado_accepts_the_selector_loop_it_runs_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # tornado bridges only a Proactor loop. A selector loop has add_reader of its own.
+    assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+    monkeypatch.setattr(zmq_node, "_tornado_installed", lambda: False)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(sys, "platform", "win32")
+        transport = ZmqTransport()
+    publisher, subscriber = Endpoint(transport), Endpoint(transport)
+    try:
+        await publisher.start(subscriber)
+        await subscriber.start(publisher)
+        await subscriber.subscribe(publisher)
+        await link_up(publisher, subscriber)
+    finally:
+        await asyncio.gather(publisher.node.close(), subscriber.node.close())
+
+
 @pytest.fixture
 def default_loop_policy() -> Iterator[None]:
     """asyncio's default loop policy, which the programs keep: Proactor loops on Windows."""
