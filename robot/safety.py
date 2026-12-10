@@ -108,7 +108,7 @@ class MotionGuard:
         self._epoch = 0
         self._pending_stop = False
         self._deadline: float | None = None
-        # The last motion the driver accepted. It reads stop once the driver confirmed a stop.
+        # The last motion sent to the driver. It reads stop once the driver confirmed a stop.
         self._command = teleop.STOP
         self._speed = 0.0
 
@@ -207,8 +207,9 @@ class MotionGuard:
         return True
 
     def _safety_stop_locked(self, reason: str) -> SafetyStop:
-        # A stop the driver has not confirmed leaves the wheels possibly turning.
-        moving = self._deadline is not None or self._pending_stop
+        # The wheels may turn from the moment a motion reaches the driver, lease or not, until
+        # the driver confirms a stop.
+        moving = self._command != teleop.STOP or self._pending_stop
         self._stop_locked()
         self._epoch += 1
         # Stopping a moving robot deserves attention. Fencing an idle one is routine.
@@ -287,10 +288,11 @@ class MotionGuard:
         speed = self._default_speed if command.speed is None else command.speed
         renewed = self._command == command.name and self._speed == speed
         deadline = self._clock() + self._ttl
+        # Recorded before the call: a driver call that raises may have started the wheels.
+        self._command, self._speed = command.name, speed
         if not renewed:
             self._drive(command.name, speed)
         self._deadline = deadline
-        self._command, self._speed = command.name, speed
         return CommandResult(command.name, speed, self._epoch, renewed)
 
     def _drive(self, name: str, speed: float) -> None:

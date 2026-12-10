@@ -245,6 +245,25 @@ def test_a_pending_stop_reports_the_wheels_as_last_driven(
     assert rig.guard.snapshot() == GuardState(True, 0, False, t.STOP, 0, 0, 0, None)
 
 
+def test_a_motion_the_driver_failed_counts_as_moving_until_a_stop_is_confirmed(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.guard.arm()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.driver, "forward", Mock(side_effect=OSError("bus fault")))
+        patch.setattr(rig.driver, "stop", Mock(side_effect=OSError("bus fault")))
+        with pytest.raises(CommandRejected) as error:
+            rig.guard.execute(t.Command(t.FORWARD, epoch=0))
+        assert error.value.reason == t.REJECT_DRIVER_ERROR
+        # The call that raised may have started the wheels before it failed.
+        state = rig.guard.snapshot()
+        assert (state.moving, state.stop_failed) == (True, True)
+        assert (state.command, state.left, state.right) == (t.FORWARD, SPEED, SPEED)
+    assert rig.events == [SafetyStop(t.STOP_DRIVER_ERROR, 1, True)]
+    rig.guard.check()  # the driver answers again
+    assert rig.guard.snapshot() == GuardState(True, 1, False, t.STOP, 0, 0, 0, None)
+
+
 def test_a_safety_stop_while_a_stop_is_pending_stops_a_moving_robot(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
