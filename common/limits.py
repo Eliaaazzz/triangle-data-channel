@@ -13,7 +13,7 @@ import sys
 
 if sys.platform == "win32":
     resource = None  # Windows has no such limit
-else:
+else:  # pragma: no cover (runs on Linux, macOS and the other Unix systems)
     import resource
 
 # The most the kernel of macOS accepts as a soft limit, whatever the hard limit says
