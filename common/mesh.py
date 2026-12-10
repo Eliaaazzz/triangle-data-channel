@@ -465,8 +465,11 @@ class MeshSession:
                 await wait_for(self._kick.wait(), interval)
 
     async def _liveness_loop(self) -> None:
+        # The loop ends when its task is cancelled. Its only wait is asyncio.sleep, which
+        # never loses a cancellation, and ``_shut_down`` cancels the task right after it sets
+        # the closed flag, so a check of the flag here would never see it set.
         interval = max(min(self.timings.peer_timeout / 4, 0.25), 0.01)
-        while not self._closed:
+        while True:
             await asyncio.sleep(interval)
             self.check_liveness()
 
