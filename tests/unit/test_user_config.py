@@ -128,10 +128,10 @@ def test_cli_flags_override_environment(monkeypatch: pytest.MonkeyPatch) -> None
 def test_root_level_flags_also_work_before_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_env(monkeypatch)
     parser = build_parser()
-    args = parser.parse_args(["--user-id", "root-user", "--cloud-url", "ws://x:1234", "list"])
+    args = parser.parse_args(["--user-id", "root-user", "--cloud-url", "wss://x:1234", "list"])
     config = UserConfig.from_args(args)
     assert config.user_id == "root-user"
-    assert config.network.cloud_url == "ws://x:1234"
+    assert config.network.cloud_url == "wss://x:1234"
 
 
 def test_a_token_needs_tls_or_an_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:

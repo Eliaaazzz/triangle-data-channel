@@ -109,10 +109,13 @@ class WebSocketChannel(ControlChannel):
 def client_tls_context(url: str, tls_ca: str | None = None) -> ssl.SSLContext | None:
     """TLS settings for ``url``: none for ``ws://``, verified TLS for ``wss://``.
 
-    Raise ``ConfigError`` for a URL or a CA bundle that can never work.
+    Raise ``ConfigError`` for a URL or a CA bundle that can never work, and for a CA bundle
+    with a ``ws://`` URL: that connection verifies nothing, whatever the bundle says.
     """
     scheme, _ = parse_cloud_url(url)
     if scheme != "wss":
+        if tls_ca:
+            raise ConfigError(f"--tls-ca needs a wss:// cloud URL, got {url}")
         return None
     try:
         return ssl.create_default_context(cafile=tls_ca)

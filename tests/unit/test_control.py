@@ -15,8 +15,9 @@ from common.control import (
     ControlClient,
     MemoryChannel,
     connect_websocket,
+    websocket_connector,
 )
-from common.errors import ChannelClosed, CloudError, ProtocolError
+from common.errors import ChannelClosed, CloudError, ConfigError, ProtocolError
 from common.protocol import (
     ConnectRobot,
     Error,
@@ -319,6 +320,13 @@ async def test_close_releases_the_reader_and_the_requests_on_every_path(
         assert result is None
     else:
         assert isinstance(result, outcome)  # the cancellation reaches the caller after the release
+
+
+def test_a_ca_bundle_for_a_ws_url_is_a_configuration_error() -> None:
+    # Nothing on a ws:// connection is verified, so the bundle would give a false assurance.
+    with pytest.raises(ConfigError, match="wss://"):
+        websocket_connector("ws://127.0.0.1:8765", tls_ca="ca.pem")
+    assert callable(websocket_connector("ws://127.0.0.1:8765"))
 
 
 # What closing one control connection may take at most. The library's default is 10 s.

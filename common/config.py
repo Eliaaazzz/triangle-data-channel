@@ -135,18 +135,26 @@ def parse_cloud_url(url: str) -> tuple[str, str]:
     return scheme, host
 
 
+_TLS_ADVICE = "use a wss:// URL, or pass --allow-insecure on a trusted network"
+
+
+def _clear_text_host(url: str, allow_insecure: bool) -> str | None:
+    """The host of ``url`` if it is ``ws://`` to another machine and nobody allowed that."""
+    scheme, host = parse_cloud_url(url)
+    if scheme == "ws" and not is_loopback(host) and not allow_insecure:
+        return host
+    return None
+
+
 def require_private_transport(url: str, allow_insecure: bool, what: str = "a token") -> None:
     """Refuse to send a secret in clear text to another machine.
 
     ``ws://`` to a loopback address stays on this machine. Anything else needs ``wss://``,
     or the operator's explicit word that the network is trusted.
     """
-    scheme, host = parse_cloud_url(url)
-    if scheme == "ws" and not is_loopback(host) and not allow_insecure:
-        raise ConfigError(
-            f"refusing to send {what} to {host} without TLS: "
-            "use a wss:// URL, or pass --allow-insecure on a trusted network"
-        )
+    host = _clear_text_host(url, allow_insecure)
+    if host is not None:
+        raise ConfigError(f"refusing to send {what} to {host} without TLS: {_TLS_ADVICE}")
 
 
 @dataclass(frozen=True)
@@ -158,16 +166,26 @@ class ClientNetworkConfig:
     advertise_host: str | None = None
     tls_ca: str | None = None
     log_level: str = DEFAULT_LOG_LEVEL
-    # Allows a token to travel over ws:// to another machine. For trusted networks only.
+    # Allows ws:// to another machine, with or without a token. For trusted networks only.
     allow_insecure: bool = False
 
     def __post_init__(self) -> None:
         parse_cloud_url(self.cloud_url)
 
     def require_private_transport(self, secret: str | None) -> None:
-        """Raise ``ConfigError`` if ``secret`` would cross the network in clear text."""
+        """Raise ``ConfigError`` for ``ws://`` to another machine, with a token or without.
+
+        The cloud service tells each member which keys to trust, so whoever answers on such a
+        URL can introduce keys of its own and drive the motors. With ``secret`` the message
+        names the token, which would also cross the network in clear text.
+        """
         if secret:
             require_private_transport(self.cloud_url, self.allow_insecure)
+        host = _clear_text_host(self.cloud_url, self.allow_insecure)
+        if host is not None:
+            raise ConfigError(
+                f"refusing to take session keys from {host} without TLS: {_TLS_ADVICE}"
+            )
 
     @classmethod
     def from_env(cls) -> ClientNetworkConfig:
@@ -211,7 +229,7 @@ def add_network_arguments(parser: argparse.ArgumentParser) -> None:
         "--allow-insecure",
         action="store_true",
         default=env.allow_insecure,
-        help="allow the token to travel over ws:// to another machine, for trusted networks "
+        help="allow ws:// to another machine, with or without a token, for trusted networks "
         f"(env {ENV_PREFIX}ALLOW_INSECURE)",
     )
     group.add_argument(

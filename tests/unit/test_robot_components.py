@@ -159,21 +159,27 @@ def test_config_reads_flags_environment_and_token(monkeypatch: pytest.MonkeyPatc
     assert (cfg.robot_id, cfg.sensor_interval) == ("from-flag", 0.2)
 
 
-def test_a_token_only_travels_in_clear_text_to_this_machine_or_on_request(
+def test_ws_to_another_machine_needs_allow_insecure_with_or_without_a_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MESH_TOKEN", "secret")
     remote = ["--robot-id", ROBOT_ID, "--cloud-url", "ws://cloud.example:8765"]
+    loopback = ["--robot-id", ROBOT_ID, "--cloud-url", "ws://127.0.0.1:1"]
     with pytest.raises(ConfigError, match="without TLS"):
         RobotConfig.from_args(remote)
     assert RobotConfig.from_args([*remote, "--allow-insecure"]).network.allow_insecure
     monkeypatch.setenv("MESH_ALLOW_INSECURE", "1")
     assert RobotConfig.from_args(remote).token == "secret"
     monkeypatch.delenv("MESH_ALLOW_INSECURE")
-    # Loopback never leaves the machine, and without a token there is nothing to protect.
-    assert RobotConfig.from_args(["--robot-id", ROBOT_ID, "--cloud-url", "ws://127.0.0.1:1"])
+    # Loopback never leaves the machine.
+    assert RobotConfig.from_args(loopback).token == "secret"
+    # Without a token the cloud service still introduces the keys of the data plane, so
+    # whoever answers on that URL could drive the motors.
     monkeypatch.delenv("MESH_TOKEN")
-    assert RobotConfig.from_args(remote).token is None
+    with pytest.raises(ConfigError, match="without TLS"):
+        RobotConfig.from_args(remote)
+    assert RobotConfig.from_args([*remote, "--allow-insecure"]).token is None
+    assert RobotConfig.from_args(loopback).token is None
 
 
 @pytest.mark.parametrize(
