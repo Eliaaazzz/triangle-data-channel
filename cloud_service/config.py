@@ -20,19 +20,26 @@ from cloud_service.player.processing import (
 )
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV
 from common.config import (
+    BOOLEAN,
+    CLOUD_URL,
     DEFAULT_BIND_HOST,
     DEFAULT_CLOUD_HOST,
     DEFAULT_CLOUD_PORT,
     DEFAULT_LOG_LEVEL,
     ENV_PREFIX,
+    INTEGER,
+    NUMBER,
+    TEXT,
+    FromEnv,
+    Switch,
     env_bool,
     env_float,
-    env_int,
     env_str,
     environment_help,
     is_loopback,
     require_positive,
     require_private_transport,
+    resolve_environment,
 )
 from common.errors import ConfigError
 from common.pubsub.hosts import advertised_host
@@ -210,7 +217,7 @@ class CloudConfig:
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> CloudConfig:
-        args = build_parser().parse_args(argv)
+        args = resolve_environment(build_parser().parse_args(argv))
         config = cls(auth_secret=env_str("AUTH_SECRET"), **vars(args))
         _check_player_environment()
         return config
@@ -273,26 +280,26 @@ ENVIRONMENT_ONLY = {
 
 def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
     group = parser.add_argument_group("listen")
-    group.add_argument("--host", default=env_str("HOST", d.host), help="default %(default)s")
+    group.add_argument("--host", default=FromEnv("HOST", TEXT, d.host), help="default %(default)s")
     group.add_argument(
-        "--port", type=int, default=env_int("PORT", d.port), help="default %(default)s"
+        "--port", type=int, default=FromEnv("PORT", INTEGER, d.port), help="default %(default)s"
     )
     group.add_argument(
         "--log-level",
-        default=env_str("LOG_LEVEL", d.log_level),
+        default=FromEnv("LOG_LEVEL", TEXT, d.log_level),
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="default %(default)s",
     )
     group.add_argument(
         "--max-connections",
         type=int,
-        default=env_int("MAX_CONNECTIONS", d.max_connections),
+        default=FromEnv("MAX_CONNECTIONS", INTEGER, d.max_connections),
         help="robots and users connected at once, default %(default)s",
     )
     group.add_argument(
         "--max-sessions",
         type=int,
-        default=env_int("MAX_SESSIONS", d.max_sessions),
+        default=FromEnv("MAX_SESSIONS", INTEGER, d.max_sessions),
         help="sessions, and so Player processes, alive at once, default %(default)s",
     )
 
@@ -303,21 +310,21 @@ def _add_security_arguments(parser: argparse.ArgumentParser) -> None:
     )
     group.add_argument(
         "--dev",
-        action="store_true",
-        default=env_bool("DEV", False),
-        help="run without authentication, for local development on a loopback address",
+        action=Switch,
+        default=FromEnv("DEV", BOOLEAN, False),
+        help="run without authentication, for local development on a loopback address, default off",
     )
     group.add_argument(
         "--allow-insecure",
-        action="store_true",
-        default=env_bool("ALLOW_INSECURE", False),
-        help="allow a non loopback listen address without TLS",
+        action=Switch,
+        default=FromEnv("ALLOW_INSECURE", BOOLEAN, False),
+        help="allow a non loopback listen address without TLS, default off",
     )
-    group.add_argument("--tls-cert", default=env_str("TLS_CERT"), help="server certificate (PEM)")
-    group.add_argument("--tls-key", default=env_str("TLS_KEY"), help="server private key (PEM)")
+    group.add_argument("--tls-cert", default=FromEnv("TLS_CERT"), help="server certificate (PEM)")
+    group.add_argument("--tls-key", default=FromEnv("TLS_KEY"), help="server private key (PEM)")
     group.add_argument(
         "--tls-ca",
-        default=env_str("TLS_CA"),
+        default=FromEnv("TLS_CA"),
         help="CA bundle the Player uses to verify this server, for private CAs",
     )
 
@@ -337,7 +344,7 @@ def _add_timing_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
         ("--peer-timeout", "peer_timeout"),
         ("--command-ttl", "command_ttl"),
     ):
-        default = env_float(name.upper(), getattr(d, name))
+        default = FromEnv(name.upper(), NUMBER, getattr(d, name))
         group.add_argument(flag, type=float, default=default, help="default %(default)s")
 
 
@@ -345,17 +352,17 @@ def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
     group = parser.add_argument_group("player processes")
     group.add_argument(
         "--player-bind-host",
-        default=env_str("PLAYER_BIND_HOST", d.player_bind_host),
+        default=FromEnv("PLAYER_BIND_HOST", TEXT, d.player_bind_host),
         help="interface each Player's pub/sub server binds, default %(default)s",
     )
     group.add_argument(
         "--player-advertise-host",
-        default=env_str("PLAYER_ADVERTISE_HOST"),
+        default=FromEnv("PLAYER_ADVERTISE_HOST"),
         help="address robots and users dial to reach a Player, required with a wildcard "
         "bind host, default: the bind host",
     )
     group.add_argument(
         "--player-cloud-url",
-        default=env_str("PLAYER_CLOUD_URL"),
+        default=FromEnv("PLAYER_CLOUD_URL", CLOUD_URL),
         help="URL Players use to dial back to this server, default: this server on loopback",
     )

@@ -430,6 +430,83 @@ def test_player_settings_that_a_player_accepts_let_the_server_start(
     assert start(monkeypatch, ["--dev"]) == (cloud_main.EXIT_OK, True)
 
 
+# ----------------------------------------------------------------- flags and their variables
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "argv", "setting", "expected"),
+    [
+        ("MESH_PORT", "abc", ["--dev", "--port", "9100"], "port", 9100),
+        ("MESH_COMMAND_TTL", "soon", ["--dev", "--command-ttl", "1.5"], "command_ttl", 1.5),
+        ("MESH_DEV", "sometimes", ["--dev"], "dev", True),
+        ("MESH_ALLOW_INSECURE", "maybe", ["--dev", "--no-allow-insecure"], "allow_insecure", False),
+    ],
+)
+def test_a_flag_wins_over_a_malformed_variable(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    value: str,
+    argv: list[str],
+    setting: str,
+    expected: object,
+) -> None:
+    monkeypatch.setenv(variable, value)
+    assert getattr(CloudConfig.from_args(argv), setting) == expected
+
+
+def test_the_help_works_whatever_the_environment_holds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("PORT", "COMMAND_TTL", "DEV", "ALLOW_INSECURE", "PLAYER_CLOUD_URL"):
+        monkeypatch.setenv(f"MESH_{name}", "nonsense")
+    with pytest.raises(SystemExit) as exc_info:
+        cloud_main.main(["--help"])
+    assert exc_info.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    # Each flag reads MESH_<FLAG_NAME>, and the help shows the default the program has.
+    assert "the environment variable MESH_<FLAG_NAME>" in text
+    assert "--port PORT default 8765" in text
+    assert "--command-ttl COMMAND_TTL default 3.0" in text
+    assert "--dev, --no-dev run without authentication" in text
+    assert "--allow-insecure, --no-allow-insecure allow a non loopback" in text
+    assert "(default:" not in text  # Python 3.10 appends it to a BooleanOptionalAction
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "argv"),
+    [
+        ("MESH_PORT", "abc", ["--dev"]),
+        ("MESH_DEV", "sometimes", []),
+        ("MESH_PLAYER_CLOUD_URL", "nonsense", ["--dev"]),
+    ],
+)
+def test_a_malformed_variable_without_its_flag_stops_the_server_and_is_named(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    variable: str,
+    value: str,
+    argv: list[str],
+) -> None:
+    monkeypatch.setenv(variable, value)
+    assert start(monkeypatch, argv) == (cloud_main.EXIT_CONFIG, False)
+    assert variable in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("variable", "flag", "setting"),
+    [
+        ("MESH_DEV", "--no-dev", "dev"),
+        ("MESH_ALLOW_INSECURE", "--no-allow-insecure", "allow_insecure"),
+    ],
+)
+def test_a_no_flag_turns_off_what_its_variable_turns_on(
+    monkeypatch: pytest.MonkeyPatch, variable: str, flag: str, setting: str
+) -> None:
+    monkeypatch.setenv(variable, "1")
+    monkeypatch.setenv(SECRET_ENV, SECRET)  # the server needs it once --no-dev is given
+    assert getattr(CloudConfig.from_args([flag]), setting) is False
+
+
 # ---------------------------------------------------------------------------- token helper
 
 
