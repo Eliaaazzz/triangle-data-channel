@@ -277,7 +277,7 @@ def decode(raw: str | bytes) -> Message:
         raise ProtocolError(f"invalid JSON: {exc}") from exc
     except RecursionError as exc:  # thousands of nested brackets fit into one message
         raise ProtocolError("invalid JSON: nested too deeply") from exc
-    if _depth(data) > MAX_JSON_DEPTH:
+    if json_depth(data) > MAX_JSON_DEPTH:
         raise ProtocolError("invalid JSON: nested too deeply")
     if not isinstance(data, dict):
         raise ProtocolError("message must be a JSON object")
@@ -290,7 +290,7 @@ def decode(raw: str | bytes) -> Message:
     return _build(cls, data, type_name)
 
 
-def _depth(data: object) -> int:
+def json_depth(data: object) -> int:
     """How deeply ``data`` nests, found without recursion."""
     deepest, stack = 0, [(data, 1)]
     while stack:

@@ -29,6 +29,7 @@ from typing import Any
 
 from common.errors import MeshError, MessageTooLarge, ProtocolError, TopicPermissionError
 from common.logging_utils import entity_logger
+from common.protocol import MAX_JSON_DEPTH, json_depth
 from common.pubsub.base import PubSubNode
 from common.tasks import TaskSet, Teardown, wait_for
 from common.teleop import STATE_OFFLINE, STATE_ONLINE
@@ -479,6 +480,9 @@ def _json_object(raw: bytes, what: str) -> dict[str, Any]:
         value = json.loads(raw)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise ProtocolError(f"{what} is not valid JSON") from exc
+    if json_depth(value) > MAX_JSON_DEPTH:
+        # The control plane's rule, so that no platform's parser limit decides.
+        raise ProtocolError(f"{what} nests deeper than {MAX_JSON_DEPTH} levels")
     if not isinstance(value, dict):
         raise ProtocolError(f"{what} must be a JSON object")
     return value

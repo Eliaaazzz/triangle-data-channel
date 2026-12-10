@@ -208,6 +208,22 @@ async def test_invalid_frames_never_reach_a_handler(
     assert all(m.topic is Topic.STATUS for m in seen)  # only real heartbeats, if any
 
 
+async def test_a_payload_may_nest_32_levels_and_no_deeper(trio: Trio) -> None:
+    # The control plane's rule. Without it the parser's own limit decides, which differs
+    # between platforms (docs/DESIGN.md section 5).
+    robot = trio.robot
+    seen: list[MeshMessage] = []
+    robot.on(Topic.COMMAND, seen.append)
+    name = topic_name(ROBOT_ID, Topic.COMMAND)
+    deepest = b'{"command":"stop","x":' + b"[" * 31 + b"]" * 31 + b"}"
+    too_deep = b'{"command":"stop","x":' + b"[" * 32 + b"]" * 32 + b"}"
+    before = robot.stats.dropped
+    await robot._on_frames("user", name, header("user", seq=1), deepest)
+    await robot._on_frames("user", name, header("user", seq=2), too_deep)
+    assert robot.stats.dropped == before + 1
+    assert [m.seq for m in seen] == [1]
+
+
 @pytest.mark.parametrize(
     "name", ["robot/other-robot/command", "robot/jetbot-01/unknown", "garbage", "a/b/c"]
 )
