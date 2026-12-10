@@ -3,10 +3,12 @@
     python demo.py
     python demo.py --all                      # also print the periodic status heartbeats
     python demo.py --script "forward; sleep 2; stop; quit"
+    python demo.py --kill-operator            # kill the operator while the robot drives
 
 Every entity is a real, separate program, started the same way the README starts them by
 hand. Their output is relayed here with a prefix, so one terminal shows what each entity
-receives. The Player is spawned by the cloud service when the operator connects.
+receives. The Player is spawned by the cloud service when the operator connects. Before
+that, ``python -m user list`` shows the robots the cloud service knows.
 
 Each entity receives a status heartbeat from each of its two peers once a second. The demo
 shows the first status message on each of these six links and hides the later heartbeats.
@@ -52,6 +54,16 @@ AUTH_ENV = ("MESH_AUTH_SECRET", "MESH_TOKEN", "MESH_DEV")
 WINDOWS = os.name == "nt"
 # Windows: each program gets its own process group, so it can be sent Ctrl+Break alone.
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+# What the robot logs when its motors start to drive forward, and when they stop.
+DRIVING_FORWARD = "forward(speed="
+MOTORS_STOPPED = "stop() -> motors left=+0.00 right=+0.00"
+SAFETY_STOP = "safety stop reason="
+# What the cloud service logs when it closes a session, and when the session's Player exits.
+SESSION_CLOSED = ": closed ("
+PLAYER_EXITED = "exited with code"
+# A robot must stop by itself this soon after its operator dies. Without the operator's
+# renewals its motion lease ends within 3 s, the default command_ttl of the cloud service.
+SELF_STOP_LIMIT = 5.0
 # How an entity logs a status message it received (``common.mesh.MeshSession``):
 # "<time> <level> [<entity>] RECV robot/<robot id>/status from=<peer> seq=<n> <json body>".
 RECEIVED_STATUS = re.compile(
@@ -63,7 +75,11 @@ RECEIVED_STATUS = re.compile(
 LineFilter = Callable[[str], bool]
 
 
-class ProcessExited(RuntimeError):
+class DemoFailed(RuntimeError):
+    """The demo could not show what it set out to show."""
+
+
+class ProcessExited(DemoFailed):
     """A process the demo started has exited while the demo still needed it."""
 
 
@@ -72,6 +88,12 @@ def free_port(host: str = DEFAULT_HOST) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind((host, 0))
         return int(probe.getsockname()[1])
+
+
+def print_line(label: str, text: str) -> None:
+    """Print one line of output under ``label``, in the column of the relayed output."""
+    sys.stdout.write(f"{label:>6} | {text}\n")
+    sys.stdout.flush()
 
 
 def is_heartbeat(body: str) -> bool:
@@ -167,17 +189,23 @@ class ManagedProcess:
         """True once every process that held this output stream has exited."""
         return self._finished
 
+    @property
+    def line_count(self) -> int:
+        """The number of output lines read so far. ``wait_for_line`` can skip them."""
+        with self._changed:
+            return len(self.lines)
+
     def _relay(self) -> None:
         assert self._process.stdout is not None
         for raw in self._process.stdout:
             line = raw.rstrip("\n")
+            # Echoed first: whoever waits for this line prints after it.
+            if self._echo and (self._show is None or self._show(line)):
+                label = "player" if self._spawns_player and PLAYER_MARK in line else self.label
+                print_line(label, line)
             with self._changed:
                 self.lines.append(line)
                 self._changed.notify_all()
-            if self._echo and (self._show is None or self._show(line)):
-                label = "player" if self._spawns_player and PLAYER_MARK in line else self.label
-                sys.stdout.write(f"{label:>6} | {line}\n")
-                sys.stdout.flush()
         with self._changed:
             self._finished = True
             self._changed.notify_all()
@@ -188,14 +216,15 @@ class ManagedProcess:
         timeout: float = START_TIMEOUT,
         *,
         watch: Sequence[ManagedProcess] = (),
+        since: int = 0,
     ) -> str:
-        """Return the first output line that contains ``fragment``.
+        """Return the first output line that contains ``fragment``, skipping ``since`` lines.
 
         Raise ``TimeoutError`` on timeout or when this process ends. Raise ``ProcessExited``
         as soon as a process in ``watch`` has exited: the line may never come then.
         """
         deadline = time.monotonic() + timeout
-        seen = 0
+        seen = since
         with self._changed:
             while True:
                 for line in self.lines[seen:]:
@@ -303,6 +332,13 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         default=DEFAULT_TIME_LIMIT,
         help="give up when the operator script has not finished after this many seconds",
     )
+    parser.add_argument(
+        "--kill-operator",
+        action="store_true",
+        help="kill the operator without a goodbye once the robot drives forward, and show "
+        f"that the robot stops by itself. Exit code 0 means it stopped within "
+        f"{SELF_STOP_LIMIT:g} s",
+    )
     args = parser.parse_args(argv)
     problem = host_problem(args.host)
     if problem is not None:
@@ -354,6 +390,39 @@ def list_robots(launcher: Launcher, operator: Sequence[str]) -> None:
         raise ProcessExited(f"python -m user list exited with code {code}")
 
 
+def kill_operator(
+    cloud: ManagedProcess, robot: ManagedProcess, user: ManagedProcess, time_limit: float
+) -> int:
+    """Kill the operator while the robot drives, and show that the robot stops by itself.
+
+    The kill is ``Popen.kill``: the operator sends no stop and no goodbye. Return 0 once the
+    robot has stopped within ``SELF_STOP_LIMIT`` seconds and the session has closed. Raise
+    ``DemoFailed`` or ``TimeoutError`` when that does not happen.
+    """
+    robot.wait_for_line(DRIVING_FORWARD, time_limit, watch=[user, cloud])
+    robot_seen, cloud_seen = robot.line_count, cloud.line_count
+    news = f"the robot drives forward: killing the operator, pid {user.pid}, with no goodbye"
+    print_line("demo", news)
+    killed = time.monotonic()
+    user.kill()
+    try:
+        robot.wait_for_line(MOTORS_STOPPED, SELF_STOP_LIMIT, since=robot_seen)
+    except TimeoutError:
+        raise DemoFailed(
+            f"the robot did not stop within {SELF_STOP_LIMIT:g} s after its operator died"
+        ) from None
+    stopped = time.monotonic() - killed
+    reason = robot.wait_for_line(SAFETY_STOP, STOP_TIMEOUT, since=robot_seen)
+    if "was_moving=True" not in reason:
+        raise DemoFailed("the robot was not driving when its operator died")
+    cloud.wait_for_line(SESSION_CLOSED, START_TIMEOUT, since=cloud_seen)
+    # The Player of the session exits next. The wait only keeps that line before the verdict.
+    with contextlib.suppress(TimeoutError):
+        cloud.wait_for_line(PLAYER_EXITED, STOP_TIMEOUT, since=cloud_seen)
+    print_line("demo", f"the robot stopped by itself {stopped * 1000:.0f} ms after the kill")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
     port = args.port or free_port(args.host)
@@ -374,11 +443,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         user = launcher.start(
             "user", "user", [*operator, "connect", args.robot_id, "--script", args.script]
         )
+        if args.kill_operator:
+            return kill_operator(cloud, robot, user, args.time_limit)
         return user.wait(args.time_limit)
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"demo failed: the operator script ran longer than {args.time_limit} s\n")
         return 1
-    except (TimeoutError, ProcessExited) as exc:
+    except (TimeoutError, DemoFailed) as exc:
         sys.stderr.write(f"demo failed: {exc}\n")
         return 1
     except KeyboardInterrupt:

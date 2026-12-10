@@ -105,6 +105,30 @@ class NoProgram:
         raise AssertionError(f"the demo started the {label} program")
 
 
+class FakeProgram:
+    """Stands in for ``demo.ManagedProcess`` in tests of the demo's own steps. Nothing runs.
+
+    Every line a step waits for is there at once, and every program ends with code 0.
+    """
+
+    def __init__(self, label: str, module: str, arguments: Sequence[str], **_: object) -> None:
+        self.label = label
+        self.pid = 4242
+        self.line_count = 0
+
+    def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+        return fragment
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def stop(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+
 def heartbeats_shown(output: str) -> dict[tuple[str, str], int]:
     """How many status heartbeats each receiver shows per sender. A note or an event is news."""
     shown: Counter[tuple[str, str]] = Counter()
@@ -116,6 +140,11 @@ def heartbeats_shown(output: str) -> dict[tuple[str, str], int]:
         if not {"event", "note"} & body.keys() and body.get("state") != "offline":
             shown[(match["receiver"], match["sender"])] += 1
     return dict(shown)
+
+
+def has_line(lines: Sequence[str], *fragments: str) -> bool:
+    """True if a line contains every fragment."""
+    return any(all(fragment in line for fragment in fragments) for line in lines)
 
 
 def first_line(lines: Sequence[str], *fragments: str) -> int:
@@ -304,16 +333,7 @@ def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
 ) -> None:
     stops: list[str] = []
 
-    class FakeProcess:
-        def __init__(self, label: str, module: str, arguments: Sequence[str], **_: object) -> None:
-            self.label = label
-
-        def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
-            return fragment
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
+    class FakeProcess(FakeProgram):
         def stop(self) -> int:
             stops.append(self.label)
             if self.label in ("robot", "user"):
@@ -329,6 +349,57 @@ def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
     assert "could not stop user" in error
     assert "could not stop robot" in error
     assert "cloud" not in error
+
+
+def test_killing_the_operator_while_the_robot_drives_makes_the_robot_stop_by_itself() -> None:
+    result = run_demo("--kill-operator")
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    killed = first_line(lines, "  demo | ", "killing the operator")
+    assert first_line(lines, " robot | ", "forward(speed=0.50)") < killed
+    after = lines[killed + 1 :]
+    # The robot stops its motors through the JetBot style API and says why.
+    assert has_line(after, " robot | ", "stop() -> motors left=+0.00 right=+0.00")
+    assert has_line(after, " robot | ", "safety stop reason=session_closed", "was_moving=True")
+    # The cloud service closes the session because the operator's connection dropped.
+    assert has_line(after, " cloud | ", ": closed (user_disconnected")
+    assert has_line(after, "  demo | ", "the robot stopped by itself")
+    # The operator said no goodbye.
+    assert not has_line(lines, "  user | ", "Disconnecting.")
+
+
+def test_the_kill_scenario_fails_when_the_robot_does_not_stop_by_itself(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kills: list[str] = []
+
+    class RobotThatDrivesOn(FakeProgram):
+        def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+            if self.label == "robot" and "stop" in fragment:
+                raise TimeoutError(f"robot: no output containing {fragment!r} (timeout)")
+            return fragment
+
+        def kill(self) -> None:
+            kills.append(self.label)
+
+    monkeypatch.setattr(demo, "ManagedProcess", RobotThatDrivesOn)
+    assert demo.main(["--kill-operator"]) == 1
+    assert kills == ["user"]
+    assert f"the robot did not stop within {demo.SELF_STOP_LIMIT:g} s" in capsys.readouterr().err
+
+
+def test_the_kill_scenario_fails_when_the_robot_was_not_driving(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class RobotThatStoppedEarlier(FakeProgram):
+        def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+            if self.label == "robot" and "safety stop" in fragment:
+                return "safety stop reason=session_closed epoch=1 was_moving=False"
+            return fragment
+
+    monkeypatch.setattr(demo, "ManagedProcess", RobotThatStoppedEarlier)
+    assert demo.main(["--kill-operator"]) == 1
+    assert "the robot was not driving when its operator died" in capsys.readouterr().err
 
 
 def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
@@ -391,6 +462,16 @@ def test_the_demo_runs_on_a_loopback_host_name() -> None:
     result = run_demo("--host", "localhost", "--script", "quit")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "cloud service listening on ws://localhost:" in result.stdout
+
+
+def test_a_wait_for_a_line_can_skip_the_lines_read_before() -> None:
+    process = ManagedProcess("robot", "robot", ["--robot-id", "bad/id"], echo=False)
+    try:
+        process.wait_for_line("invalid robot id", WAIT)
+        with pytest.raises(TimeoutError, match=r"robot: .*exited with code 2"):
+            process.wait_for_line("invalid robot id", WAIT, since=process.line_count)
+    finally:
+        process.kill()
 
 
 def test_a_process_that_exits_before_its_line_is_reported_with_its_exit_code() -> None:
