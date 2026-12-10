@@ -275,7 +275,13 @@ class MotionGuard:
                         event = self._safety_stop_locked(teleop.STOP_DRIVER_ERROR)
                         raise CommandRejected(teleop.REJECT_DRIVER_ERROR, str(exc)) from exc
                 # Renewals arrive several times per lease. One line per new motion is enough.
-                _LOG.log(logging.DEBUG if result.renewed else logging.INFO, "accepted %s", result)
+                _LOG.log(
+                    logging.DEBUG if result.renewed else logging.INFO,
+                    "accepted %s speed=%.2f epoch=%d",
+                    result.command,
+                    result.speed,
+                    result.epoch,
+                )
                 return result
         except CommandRejected as exc:
             _LOG.warning("rejected %s: %s", command.name, exc)
