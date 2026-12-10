@@ -150,18 +150,18 @@ class SubprocessPlayerLauncher(PlayerLauncher):
 
 
 def _exit_code_of(process: subprocess.Popen[bytes]) -> asyncio.Future[int]:
-    """A future of the exit code of ``process``, set by a thread that waits for it."""
+    """A future of the exit code of ``process``, set by a thread that waits for it.
+
+    The thread sets the future once, and nobody cancels it: callers await it through
+    ``asyncio.shield``.
+    """
     loop = asyncio.get_running_loop()
     exit_code: asyncio.Future[int] = loop.create_future()
-
-    def settle(code: int) -> None:
-        if not exit_code.done():
-            exit_code.set_result(code)
 
     def wait() -> None:
         code = process.wait()
         with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits any more
-            loop.call_soon_threadsafe(settle, code)
+            loop.call_soon_threadsafe(exit_code.set_result, code)
 
     threading.Thread(target=wait, name=f"player-{process.pid}-wait", daemon=True).start()
     return exit_code
@@ -223,11 +223,13 @@ class SubprocessPlayerHandle(PlayerHandle):
                 await self.wait()
 
     def _close_lifeline(self) -> None:
+        # The launcher opens stdin as a pipe. The teardown runs this once, and closing a
+        # closed file does nothing.
         stdin = self._process.stdin
-        if stdin is not None and not stdin.closed:
-            # The pipe may already be broken if the Player died first.
-            with contextlib.suppress(OSError):
-                stdin.close()
+        assert stdin is not None
+        # The pipe may already be broken if the Player died first.
+        with contextlib.suppress(OSError):
+            stdin.close()
 
     async def _exited_within(self, timeout: float) -> bool:
         try:
