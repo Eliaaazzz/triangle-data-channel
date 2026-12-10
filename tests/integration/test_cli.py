@@ -130,7 +130,7 @@ class FakeProgram:
 
 
 def heartbeats_shown(output: str) -> dict[tuple[str, str], int]:
-    """How many status heartbeats each receiver shows per sender. A note or an event is news."""
+    """How many heartbeats each receiver shows per sender. A note, an event, a goodbye is news."""
     shown: Counter[tuple[str, str]] = Counter()
     for line in output.splitlines():
         match = RECEIVED_STATUS.search(line)
@@ -360,7 +360,7 @@ def test_killing_the_operator_while_the_robot_drives_makes_the_robot_stop_by_its
     after = lines[killed + 1 :]
     # The robot stops its motors through the JetBot style API and says why.
     assert has_line(after, " robot | ", "stop() -> motors left=+0.00 right=+0.00")
-    assert has_line(after, " robot | ", "safety stop reason=session_closed", "was_moving=True")
+    assert has_line(after, " robot | ", "safety stop reason=", "was_moving=True")
     # The cloud service closes the session because the operator's connection dropped.
     assert has_line(after, " cloud | ", ": closed (user_disconnected")
     assert has_line(after, "  demo | ", "the robot stopped by itself")

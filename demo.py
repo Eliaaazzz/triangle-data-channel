@@ -387,7 +387,7 @@ def list_robots(launcher: Launcher, operator: Sequence[str]) -> None:
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"python -m user list ran longer than {START_TIMEOUT:g} s") from None
     if code != 0:
-        raise ProcessExited(f"python -m user list exited with code {code}")
+        raise DemoFailed(f"python -m user list exited with code {code}")
 
 
 def kill_operator(
