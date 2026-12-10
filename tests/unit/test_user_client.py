@@ -596,9 +596,22 @@ async def test_a_request_the_cloud_never_answers_is_a_cloud_error() -> None:
         await harness.close()
 
 
+async def _refuse_disconnect_during_setup(cloud: CloudEnd) -> None:
+    """Answer a ``disconnect_robot`` the way the cloud service does while it sets a session up."""
+    request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
+    await cloud.send(
+        Error(
+            code=ErrorCode.BAD_REQUEST.value,
+            message="the session is still being set up",
+            req_id=request.req_id,
+        )
+    )
+
+
 async def test_cancelling_a_connect_closes_the_client_and_leaves_nothing_half_built() -> None:
     harness = MemberHarness(Role.USER)
     client, cloud, hello = await _start_client(harness)
+    refusing: asyncio.Task[None] | None = None
     try:
         connecting = asyncio.create_task(client.connect_robot(ROBOT_ID))
         request = await cloud.expect(ConnectRobot)
@@ -607,18 +620,21 @@ async def test_cancelling_a_connect_closes_the_client_and_leaves_nothing_half_bu
             cloud, public_key=hello.public_key, activate=False, req_id=request.req_id
         )
         assert harness.network.node_count == 3
+        refusing = asyncio.create_task(_refuse_disconnect_during_setup(cloud))
         connecting.cancel()
-        request = await cloud.expect(DisconnectRobot)
-        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
         with pytest.raises(asyncio.CancelledError):
             await connecting
-        # Closing the control connection is what makes the cloud service drop its half.
+        # Closing the control connection is what makes the cloud service drop its half. A
+        # request to end a session in setup would only be refused.
         await asyncio.wait_for(cloud.closed.wait(), 2.0)
+        assert not refusing.done(), "the client asked to end a session that is still in setup"
         assert not client.connected
         assert client.session is None
         await harness_session.close()
         assert harness.network.node_count == 0
     finally:
+        if refusing is not None:
+            refusing.cancel()
         await client.close()
         await harness.close()
 

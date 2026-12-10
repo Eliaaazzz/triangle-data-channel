@@ -179,6 +179,11 @@ class UserClient:
         if self._control is None or self._control.is_closed:
             self._stop_unconfirmed = session.stop_owed
             return
+        if not session.active and not session.closed:
+            # Still in setup, so no motion command went out. The cloud service refuses
+            # disconnect_robot until the session is active (docs/DESIGN.md section 4): closing
+            # the control connection, which comes next, is what cancels the setup.
+            return
         try:
             stopped = await self.disconnect()
         except Exception as exc:
