@@ -14,7 +14,7 @@ import logging
 import ssl
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 import websockets
 from websockets.exceptions import ConnectionClosed, WebSocketException
@@ -120,6 +120,19 @@ def client_tls_context(url: str, tls_ca: str | None = None) -> ssl.SSLContext | 
         raise ConfigError(f"cannot load the CA bundle {tls_ca!r}: {exc}") from exc
 
 
+def _proxy_setting(url: str) -> Literal[True] | None:
+    """The ``proxy`` argument of ``websockets.connect`` for ``url``.
+
+    From version 15 on, websockets dials through the proxy that the environment names
+    (``HTTP_PROXY``, ``HTTPS_PROXY`` and the like), or on Windows the system settings. A proxy
+    on another host cannot reach this machine's loopback address, so a loopback URL goes
+    direct (``None``). Other hosts keep the library's default (``True``), which also honours
+    ``NO_PROXY``.
+    """
+    _, host = parse_cloud_url(url)
+    return None if is_loopback(host) else True
+
+
 async def connect_websocket(
     url: str,
     *,
@@ -141,6 +154,7 @@ async def connect_websocket(
         connection = await websockets.connect(
             url,
             ssl=ssl_context,
+            proxy=_proxy_setting(url),
             open_timeout=open_timeout,
             ping_interval=ping_interval,
             ping_timeout=ping_timeout,

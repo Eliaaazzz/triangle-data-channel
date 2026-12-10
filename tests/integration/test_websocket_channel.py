@@ -125,6 +125,48 @@ async def test_unreachable_server_raises_control_connect_error() -> None:
         await connect_websocket(f"ws://127.0.0.1:{port}", open_timeout=2.0)
 
 
+async def test_a_proxy_from_the_environment_serves_other_hosts_and_never_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[bytes] = []
+
+    async def refusing_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Notes the request line of every client and refuses the request."""
+        try:
+            requests.append(await reader.readline())
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    proxy = await asyncio.start_server(refusing_proxy, "127.0.0.1", 0)
+    # Only HTTP_PROXY is set, and NO_PROXY is not: the setup that broke every session.
+    for scheme in ("http", "https", "ws", "wss", "socks", "all", "no"):
+        for name in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.sockets[0].getsockname()[1]}")
+    try:
+        # A proxy on another host cannot reach this machine's loopback address. The demo and
+        # every Player dial a loopback URL, so routing them through the proxy breaks them.
+        async with serve(acknowledge) as url:
+            channel = await connect_websocket(url)
+            try:
+                await channel.send(Heartbeat(seq=1))
+                assert await channel.receive() == HeartbeatAck(seq=1)
+            finally:
+                await channel.close()
+        assert requests == []
+        # Another host keeps the library's default, which honours the environment.
+        with pytest.raises(ControlConnectError):
+            await connect_websocket("ws://cloud.example:8765", open_timeout=2.0)
+        assert [line.split(b" ")[:2] for line in requests] == [[b"CONNECT", b"cloud.example:8765"]]
+    finally:
+        proxy.close()
+        await proxy.wait_closed()
+
+
 async def test_a_server_that_is_not_a_websocket_raises_control_connect_error() -> None:
     async def not_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await reader.read(100)
