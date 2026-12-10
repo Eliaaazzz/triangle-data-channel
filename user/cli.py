@@ -471,16 +471,28 @@ async def run(
 
 
 async def _run_list(client: UserClient, console: Console, *, as_json: bool) -> int:
-    robots = await client.list_robots()
+    reply = await client.robot_list()
+    robots = reply.robots
+    # The cloud service cuts a list that does not fit one message and counts what it left out.
+    note = _omitted_note(reply.omitted) if reply.omitted else None
     if as_json:
         console.write(json.dumps([dataclasses.asdict(robot) for robot in robots]))
+        if note:
+            _LOG.warning("%s", note)  # stdout stays one JSON document
         return EXIT_OK
-    if not robots:
+    if not robots and not note:
         console.write("No robots connected.")
         return EXIT_OK
     for robot in robots:
         console.write(format_robot_row(robot))
+    if note:
+        console.write(note)
     return EXIT_OK
+
+
+def _omitted_note(count: int) -> str:
+    noun = "robot is" if count == 1 else "robots are"
+    return f"{count} more {noun} not shown: the list fits one 64 KiB message."
 
 
 async def _run_connect(

@@ -241,11 +241,15 @@ class UserClient:
 
     async def list_robots(self) -> list[RobotInfo]:
         """Request the current robot directory from the cloud service."""
+        return list((await self.robot_list()).robots)
+
+    async def robot_list(self) -> RobotList:
+        """Request the robot directory: the rows that fit one reply, and how many did not."""
         control = self._require_control()
         reply = await self._request(control, lambda rid: ListRobots(req_id=rid), "list_robots")
         if not isinstance(reply, RobotList):
             raise ProtocolError(f"unexpected reply {reply.TYPE!r} to list_robots")
-        return list(reply.robots)
+        return reply
 
     async def connect_robot(self, robot_id: str) -> UserSession:
         """Start a mesh session with ``robot_id`` and return its ``UserSession``.

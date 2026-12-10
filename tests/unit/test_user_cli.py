@@ -200,7 +200,9 @@ def _sample_robots() -> list[RobotInfo]:
     ]
 
 
-async def _run_list(argv: list[str], robots: list[RobotInfo]) -> tuple[int, list[str]]:
+async def _run_list(
+    argv: list[str], robots: list[RobotInfo], *, omitted: int = 0
+) -> tuple[int, list[str]]:
     harness = MemberHarness(Role.USER)
     console = _RecordingConsole()
     args = build_parser().parse_args(argv)
@@ -211,7 +213,7 @@ async def _run_list(argv: list[str], robots: list[RobotInfo]) -> tuple[int, list
     hello = await cloud.expect(Hello)
     await cloud.send(Welcome(user_id=hello.user_id))
     req = await cloud.expect(ListRobots)
-    await cloud.send(RobotList(req_id=req.req_id, robots=robots))
+    await cloud.send(RobotList(req_id=req.req_id, robots=robots, omitted=omitted))
     code = await task
     await harness.close()
     return code, console.lines
@@ -395,6 +397,20 @@ async def test_run_list_prints_robots_as_json() -> None:
     assert code == EXIT_OK
     parsed = json.loads(lines[0])
     assert [row["robot_id"] for row in parsed] == ["jetbot-01", "jetbot-02"]
+
+
+async def test_a_list_the_cloud_cut_to_fit_one_message_says_how_many_robots_it_left_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    code, lines = await _run_list(["list"], _sample_robots(), omitted=3)
+    assert code == EXIT_OK
+    assert len(lines) == 3
+    assert lines[2] == "3 more robots are not shown: the list fits one 64 KiB message."
+    # JSON output stays a list of robots, and the note goes to the log.
+    code, lines = await _run_list(["list", "--json"], _sample_robots(), omitted=1)
+    assert code == EXIT_OK
+    assert len(json.loads(lines[0])) == 2
+    assert "1 more robot is not shown" in caplog.text
 
 
 async def test_run_list_returns_connection_lost_when_cloud_is_unreachable() -> None:
