@@ -56,7 +56,11 @@ def free_port(host: str = DEFAULT_HOST) -> int:
 
 
 class ManagedProcess:
-    """A child Python module whose output is relayed line by line with a prefix."""
+    """A child Python module whose output is relayed line by line with a prefix.
+
+    ``spawns_player`` marks the cloud service: the Players it spawns write to its output, so
+    their lines are relayed under the label ``player``.
+    """
 
     def __init__(
         self,
@@ -66,10 +70,12 @@ class ManagedProcess:
         *,
         env: Mapping[str, str] | None = None,
         echo: bool = True,
+        spawns_player: bool = False,
     ) -> None:
         self.label = label
         self.lines: list[str] = []
         self._echo = echo
+        self._spawns_player = spawns_player
         self._changed = threading.Condition()
         self._finished = False
         self._process = subprocess.Popen(
@@ -108,8 +114,7 @@ class ManagedProcess:
                 self.lines.append(line)
                 self._changed.notify_all()
             if self._echo:
-                # The Player writes to the stream of the cloud service that spawned it.
-                label = "player" if PLAYER_MARK in line else self.label
+                label = "player" if self._spawns_player and PLAYER_MARK in line else self.label
                 sys.stdout.write(f"{label:>6} | {line}\n")
                 sys.stdout.flush()
         with self._changed:
@@ -239,7 +244,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     started: list[ManagedProcess] = []
     try:
         cloud = ManagedProcess(
-            "cloud", "cloud_service", ["--dev", "--host", args.host, "--port", str(port)], env=env
+            "cloud",
+            "cloud_service",
+            ["--dev", "--host", args.host, "--port", str(port)],
+            env=env,
+            spawns_player=True,
         )
         started.append(cloud)
         cloud.wait_for_line("cloud service listening")

@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 
 import pytest
 
@@ -198,15 +198,7 @@ def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
     stops: list[str] = []
 
     class FakeProcess:
-        def __init__(
-            self,
-            label: str,
-            module: str,
-            arguments: Sequence[str],
-            *,
-            env: Mapping[str, str] | None = None,
-            echo: bool = True,
-        ) -> None:
+        def __init__(self, label: str, module: str, arguments: Sequence[str], **_: object) -> None:
             self.label = label
 
         def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
@@ -243,6 +235,18 @@ def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
     error = capsys.readouterr().err
     assert "demo failed" in error
     assert "robot exited with code 2" in error
+
+
+def test_only_the_cloud_service_relays_lines_under_the_player_label(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The robot quotes the id it refuses. Only a Player line may carry the Player label.
+    assert demo.main(["--robot-id", "[player:x]", "--script", "quit"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    refusal = [line for line in lines if "invalid robot id '[player:x]'" in line]
+    assert refusal, lines
+    assert all(line.startswith(" robot | ") for line in refusal)
+    assert not any(line.startswith("player | ") for line in lines)
 
 
 def test_a_process_that_exits_before_its_line_is_reported_with_its_exit_code() -> None:
