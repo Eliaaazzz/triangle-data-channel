@@ -54,12 +54,23 @@ class Motor:
 class RobotDriver(Protocol):
     """The part of the JetBot ``Robot`` API this project calls. Calls must return promptly."""
 
-    def set_motors(self, left_speed: float, right_speed: float) -> None: ...
-    def forward(self, speed: float = FULL_SPEED) -> None: ...
-    def backward(self, speed: float = FULL_SPEED) -> None: ...
-    def left(self, speed: float = FULL_SPEED) -> None: ...
-    def right(self, speed: float = FULL_SPEED) -> None: ...
-    def stop(self) -> None: ...
+    def set_motors(self, left_speed: float, right_speed: float) -> None:
+        """Set each motor to its own speed in [-1, 1]."""
+
+    def forward(self, speed: float = FULL_SPEED) -> None:
+        """Turn both wheels forward at ``speed``."""
+
+    def backward(self, speed: float = FULL_SPEED) -> None:
+        """Turn both wheels backward at ``speed``."""
+
+    def left(self, speed: float = FULL_SPEED) -> None:
+        """Turn on the spot to the left: the left wheel backward, the right one forward."""
+
+    def right(self, speed: float = FULL_SPEED) -> None:
+        """Turn on the spot to the right: the left wheel forward, the right one backward."""
+
+    def stop(self) -> None:
+        """Stop both motors."""
 
 
 class FakeJetBot:

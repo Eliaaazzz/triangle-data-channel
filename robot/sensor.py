@@ -15,7 +15,8 @@ NOISE_PRECISION = 2
 
 
 class Sensor(Protocol):
-    def read(self) -> float: ...
+    def read(self) -> float:
+        """The current reading. May raise when the sensor fails."""
 
 
 class SimulatedSensor:
