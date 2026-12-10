@@ -354,19 +354,8 @@ async def test_a_peer_that_only_sends_garbage_is_disconnected(cloud: InProcessCl
     await asyncio.wait_for(user.closed.wait(), 2.0)
 
 
-# --------------------------------------------------------------------------------- capacity
-
-
-async def test_connections_beyond_the_limit_are_turned_away() -> None:
-    async with InProcessCloud(fast_cloud_config(max_connections=2, **PATIENT)) as cloud:
-        await scripted_robot(cloud)
-        user = await scripted_user(cloud)
-        extra = await cloud.scripted()
-        await refused(extra, ErrorCode.CAPACITY_EXCEEDED)
-        assert await listed(user) == [(ROBOT_ID, "online", False)]
-        await user.close()
-        await eventually(lambda: cloud.server.connection_count == 1, what="slot freed")
-        await scripted_user(cloud, "bob")  # the freed slot is usable
+# --------------------------------------------------------------------------------- shutdown
+# The limits on connections are tested in test_cloud_capacity.py.
 
 
 async def test_a_stopping_server_turns_new_connections_away(cloud: InProcessCloud) -> None:

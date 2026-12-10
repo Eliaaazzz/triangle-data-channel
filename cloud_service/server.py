@@ -58,6 +58,8 @@ MAX_CONSECUTIVE_BAD_MESSAGES = 8
 SWEEPS_PER_INTERVAL = 2
 
 _MEMBER_MESSAGES = (SessionReady, SessionFailed, MeshReady)
+# The connections that ``max_connections`` counts. A Player is bounded by its session.
+_COUNTED_KINDS = (Role.ROBOT, Role.USER)
 _logger = logging.getLogger("cloud")
 
 
@@ -128,7 +130,9 @@ class CloudServer:
         if self._closing:
             await self._reject(connection, ErrorCode.SERVER_SHUTDOWN, "the server is stopping")
             return
-        if len(self._connections) >= self._config.max_connections:
+        # Who a connection is shows only after its introduction. Until then the room includes
+        # one Player per session, so robots and users at their limit cannot lock Players out.
+        if len(self._connections) >= self._config.max_connections + self._config.max_sessions:
             await self._reject(
                 connection, ErrorCode.CAPACITY_EXCEEDED, "too many connections", CLOSE_TRY_LATER
             )
@@ -176,7 +180,10 @@ class CloudServer:
             await self._reject(connection, ErrorCode.BAD_REQUEST, str(exc))
             return False
         except CloudError as exc:
-            await self._reject(connection, exc.code, exc.message)
+            full = exc.code == ErrorCode.CAPACITY_EXCEEDED.value
+            await self._reject(
+                connection, exc.code, exc.message, CLOSE_TRY_LATER if full else CLOSE_POLICY
+            )
             return False
         return True
 
@@ -186,6 +193,7 @@ class CloudServer:
         validate_id(message.instance_id, "instance id")
         _check_key(message.public_key)
         self._check_token(Role.ROBOT, robot_id, message.token)
+        self._check_capacity()
         registration = self.registry.register(
             robot_id, message.instance_id, message.public_key, connection
         )
@@ -236,6 +244,7 @@ class CloudServer:
         user_id = validate_id(message.user_id, "user id")
         _check_key(message.public_key)
         self._check_token(Role.USER, user_id, message.token)
+        self._check_capacity()
         connection.kind, connection.identity = Role.USER, user_id
         connection.public_key = message.public_key
         await connection.send(Welcome(user_id=user_id))
@@ -248,6 +257,19 @@ class CloudServer:
         connection.kind, connection.identity = Role.PLAYER, session.session_id
         connection.public_key = message.public_key
         _logger.info("session %s: player connected", session.session_id)
+
+    def _check_capacity(self) -> None:
+        """Refuse a robot or a user beyond ``max_connections``.
+
+        No ``await`` lies between this check and the moment the caller sets the connection's
+        kind, so two introductions at once cannot both take the last place.
+        """
+        admitted = sum(1 for c in self._connections if c.kind in _COUNTED_KINDS)
+        if admitted >= self._config.max_connections:
+            raise CloudError(
+                ErrorCode.CAPACITY_EXCEEDED,
+                f"the limit of {self._config.max_connections} robots and users is reached",
+            )
 
     def _check_token(self, role: Role, identity: str, token: str | None) -> None:
         if not self._config.auth_enabled:

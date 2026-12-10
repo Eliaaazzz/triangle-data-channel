@@ -186,8 +186,10 @@ class CloudConfig:
     @property
     def open_files_needed(self) -> int:
         """Open files of this process at full capacity (see ``common.limits``)."""
+        # Robots and users, and the control connection of one Player per session.
+        connections = self.max_connections + self.max_sessions
         players = _OPEN_FILES_PER_PLAYER * self.max_sessions
-        return _OPEN_FILES_BASE + self.max_connections + players
+        return _OPEN_FILES_BASE + connections + players
 
     def local_url(self, port: int) -> str:
         """URL that reaches the control plane on ``port`` from this machine."""
@@ -280,7 +282,7 @@ def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
         "--max-connections",
         type=int,
         default=env_int("MAX_CONNECTIONS", d.max_connections),
-        help="control connections served at once, default %(default)s",
+        help="robots and users connected at once, default %(default)s",
     )
     group.add_argument(
         "--max-sessions",

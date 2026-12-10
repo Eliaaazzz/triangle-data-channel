@@ -89,6 +89,13 @@ def test_the_open_files_a_server_needs_grow_with_its_capacity() -> None:
     assert CloudConfig(dev=True).open_files_needed > 256
 
 
+def test_the_open_files_cover_the_control_connection_of_every_player() -> None:
+    one = CloudConfig(dev=True, max_connections=10, max_sessions=1)
+    two = CloudConfig(dev=True, max_connections=10, max_sessions=2)
+    # One more session: four files for the Player process, one for its control connection.
+    assert two.open_files_needed - one.open_files_needed == 4 + 1
+
+
 def test_the_help_fits_a_terminal_of_80_columns() -> None:
     # The parser prints the description and the settings as written, so they wrap themselves.
     for line in build_parser().format_help().splitlines():
