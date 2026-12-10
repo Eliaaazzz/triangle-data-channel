@@ -17,28 +17,76 @@ Each entity runs its own pub/sub server. The three servers connect pairwise. A m
 
 ```mermaid
 flowchart LR
-    subgraph Cloud host
-        CS[Cloud Service<br/>registry, sessions, supervisor]
-        P[Player process<br/>pub/sub server]
-        P -. WebSocket control .- CS
+    subgraph CP["Control plane: WebSocket + JSON, sets sessions up"]
+        direction LR
+        R1(["<b>Robot</b>"]):::robot -- "register<br/>heartbeat" --> CS["<b>Cloud Service</b><br/>registry · sessions<br/>Player supervisor"]:::cloud
+        U1(["<b>User CLI</b>"]):::user -- "list_robots<br/>connect_robot" --> CS
+        CS -- "spawns one<br/>per session" --> P1(["<b>Player</b>"]):::player
     end
-    R[Robot<br/>pub/sub server]
-    U[User CLI<br/>pub/sub server]
-    R -. WebSocket control .- CS
-    U -. WebSocket control .- CS
-    R <== ZeroMQ CURVE ==> P
-    U <== ZeroMQ CURVE ==> P
-    R <== ZeroMQ CURVE ==> U
+    subgraph DP["Data plane: ZeroMQ + CURVE, direct links"]
+        direction LR
+        R2(["<b>Robot</b>"]):::robot <==> P2(["<b>Player</b>"]):::player
+        P2 <==> U2(["<b>User CLI</b>"]):::user
+        R2 <==> U2
+    end
+    CP ~~~ DP
+    classDef cloud fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef robot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef user fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef player fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    style CP fill:transparent,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:6 4
+    style DP fill:transparent,stroke:#0ea5e9,stroke-width:2px
+    linkStyle 0,1,2 stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:4 4
+    linkStyle 3,4,5 stroke:#0ea5e9,stroke-width:3px
 ```
 
-- **Control plane** (dotted): low rate, request and response plus server push. Robot, User and Player each hold one WebSocket to the Cloud Service and speak the same JSON protocol.
-- **Data plane** (solid): the triangle. Every edge is two TCP connections, one per direction, each encrypted and mutually authenticated with CurveZMQ.
+- **Control plane** (dashed gray): low rate, request and response plus server push. Robot, User and Player each hold one WebSocket to the Cloud Service and speak the same JSON protocol.
+- **Data plane** (solid blue): the triangle. Every edge is two TCP connections, one per direction, each encrypted and mutually authenticated with CurveZMQ.
 
 Session setup can be slow, auditable and firewall friendly. Topic traffic stays on the shortest path with no broker in the middle, and data volume never loads the control plane.
 
 The control plane is the authority on session membership. If a member loses its control connection, its session ends and the robot stops (section 7). Sessions that survive a control plane restart are listed as future work.
 
 ## 3. Components
+
+The packages and their dependencies. Robot, User and Player share the session side of the mesh through `participant`. The Cloud Service imports no data plane module, so topic data cannot pass through it.
+
+```mermaid
+flowchart TB
+    subgraph PROGRAMS["Programs"]
+        direction LR
+        robot["<b>robot/</b><br/>agent · safety · jetbot"]:::robot
+        user["<b>user/</b><br/>cli · client · session"]:::user
+        player["<b>cloud_service/player/</b><br/>runtime · processing"]:::player
+        cloud["<b>cloud_service/</b><br/>server · sessions<br/>registry · supervisor"]:::cloud
+    end
+    subgraph COMMON["common/"]
+        participant["<b>participant</b><br/>joins a session"]:::all
+        mesh["<b>mesh</b><br/>topic rules · heartbeats · liveness"]:::all
+        topics["<b>topics</b><br/>publish and subscribe matrix"]:::all
+        pubsub["<b>pubsub</b><br/>PubSubNode interface"]:::all
+        memory["<b>memory</b><br/>in process, for tests"]:::all
+        zmq["<b>zmq_node</b><br/>ZeroMQ + CURVE"]:::all
+        control["<b>control</b><br/>WebSocket channel"]:::all
+        protocol["<b>protocol</b><br/>typed JSON messages"]:::all
+    end
+    robot & user & player --> participant
+    participant --> mesh
+    mesh --> topics
+    mesh --> pubsub
+    pubsub --> memory
+    pubsub --> zmq
+    participant --> control
+    cloud --> control
+    control --> protocol
+    classDef cloud fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef robot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef user fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef player fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef all fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#0f172a
+    style PROGRAMS fill:transparent,stroke:#cbd5e1
+    style COMMON fill:transparent,stroke:#cbd5e1
+```
 
 ### 3.1 Shared library: `common/`
 
@@ -106,40 +154,60 @@ Identity keys last for the life of the process. Each TCP connection still negoti
 
 ```mermaid
 sequenceDiagram
-    participant U as User
-    participant C as Cloud Service
-    participant P as Player
+    autonumber
     participant R as Robot
-    R->>C: register {robot_id, public_key}
-    C->>R: registered
-    loop every heartbeat_interval
-        R->>C: heartbeat
-        C->>R: heartbeat_ack
+    box transparent Cloud host
+        participant C as Cloud Service
+        participant P as Player
     end
-    U->>C: hello {user_id, public_key}
-    U->>C: connect_robot {robot_id}
-    Note over C,P: Cloud Service spawns the Player process
-    P->>C: player_hello {session_id, one time token, public_key}
-    C->>P: session_offer {robot key, user key}
-    P->>C: session_ready {endpoint_P}
-    Note over P: cloud pub/sub server is up
-    par
-        C->>R: session_offer {player endpoint and key, user key}
-        R->>C: session_ready {endpoint_R}
-    and
-        C->>U: session_offer {player endpoint and key, robot key}
-        U->>C: session_ready {endpoint_U}
+    participant U as User
+    rect rgba(22, 163, 74, 0.12)
+        Note over R,C: The robot starts
+        R->>C: register (robot_id, public key)
+        C-->>R: registered
+        loop every second
+            R->>C: heartbeat
+            C-->>R: heartbeat_ack
+        end
     end
-    C->>P: session_peers {robot endpoint, user endpoint}
-    C->>R: session_peers {user endpoint}
-    C->>U: session_peers {robot endpoint}
-    Note over U,R: status heartbeats converge on all six directed links
-    P->>C: mesh_ready
-    R->>C: mesh_ready
-    U->>C: mesh_ready
-    C->>P: session_active
-    C->>R: session_active
-    C->>U: session_active
+    rect rgba(37, 99, 235, 0.12)
+        Note over C,U: The operator picks a robot
+        U->>C: hello (user_id, public key)
+        C-->>U: welcome
+        U->>C: list_robots
+        C-->>U: robot_list
+        U->>C: connect_robot (robot_id)
+    end
+    rect rgba(124, 58, 237, 0.12)
+        Note over C,P: The cloud pub/sub server comes up first
+        C->>P: spawn the process
+        P->>C: player_hello (one time token)
+        C->>P: session_offer (Robot and User keys)
+        P->>C: session_ready (Player endpoint)
+    end
+    rect rgba(217, 119, 6, 0.12)
+        Note over R,U: Robot and User start theirs, and the triangle closes
+        par
+            C->>R: session_offer (Player endpoint, keys)
+            R->>C: session_ready (Robot endpoint)
+        and
+            C->>U: session_offer (Player endpoint, keys)
+            U->>C: session_ready (User endpoint)
+        end
+        C->>P: session_peers (Robot and User endpoints)
+        C->>R: session_peers (User endpoint)
+        C->>U: session_peers (Robot endpoint)
+    end
+    rect rgba(100, 116, 139, 0.12)
+        Note over R,U: Status heartbeats prove all six directed links
+        R->>C: mesh_ready
+        P->>C: mesh_ready
+        U->>C: mesh_ready
+        C->>R: session_active (the robot arms its motors)
+        C->>P: session_active
+        C->>U: session_active
+    end
+    Note over R,U: From here on, topic data goes straight between the three members
 ```
 
 This follows the brief step by step. The cloud side pub/sub server comes up first. After it succeeds, the Robot and the User are directed to start theirs and are given the cloud server's endpoint and key. The last step exchanges the Robot and User endpoints, which closes the triangle.
@@ -259,6 +327,28 @@ Players dial back to the control plane on loopback by default. `--player-cloud-u
 - `robot/{robot_id}/processed`: published by Player. Subscribed by User.
 - `robot/{robot_id}/status`: published by all three. Subscribed by all three.
 
+```mermaid
+flowchart LR
+    RP(["<b>Robot</b>"]):::robot --> S["<b>sensor</b><br/><i>state: 25.5</i>"]:::topic
+    UP(["<b>User</b>"]):::user --> C["<b>command</b><br/><i>command: forward</i>"]:::topic
+    PP(["<b>Player</b>"]):::player --> PR["<b>processed</b><br/><i>state: 25.5, status: normal</i>"]:::topic
+    AP(["<b>all three</b>"]):::all --> ST["<b>status</b><br/><i>heartbeats and events</i>"]:::topic
+    S --> PS(["<b>Player</b>"]):::player
+    S --> US(["<b>User</b>"]):::user
+    C --> RS(["<b>Robot</b>"]):::robot
+    PR --> US
+    ST --> AS(["<b>all three</b>"]):::all
+    classDef robot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef user fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef player fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef all fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#0f172a
+    classDef topic fill:#ffffff,stroke:#64748b,stroke-width:1.5px,color:#0f172a
+    linkStyle 0,4,5 stroke:#16a34a,stroke-width:2.5px
+    linkStyle 1,6 stroke:#2563eb,stroke-width:2.5px
+    linkStyle 2,7 stroke:#7c3aed,stroke-width:2.5px
+    linkStyle 3,8 stroke:#64748b,stroke-width:2.5px
+```
+
 The matrix lives in `common/topics.py` as data. Three places read it:
 
 - Subscribe: a node subscribes on each peer link only to the topics that peer may publish to it.
@@ -315,6 +405,33 @@ Every entity logs each message it receives. Three entities that each send one he
 
 The stated pain point of the product is a robot that keeps moving after the link to its controller degrades. Pub/sub can drop a `stop`, and buffers can deliver a `forward` late. The Robot therefore never trusts a single message to keep it safe.
 
+`MotionGuard` holds the motors in one of these states. A stop that the driver does not confirm stays pending in any of them (section 7.3).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Disarmed
+    Disarmed --> Armed: session_active
+    state Armed {
+        [*] --> Idle
+        Idle --> Moving: motion command<br/>with the current epoch
+        Moving --> Idle: stop command
+        Moving --> Idle: safety stop, epoch + 1<br/>lease expired, User lost<br/>or driver error
+    }
+    Armed --> Disarmed: disarm, epoch + 1<br/>session closed or control lost
+    Disarmed: Disarmed
+    Disarmed: refuses every motion command
+    Idle: Idle
+    Idle: motion needs the current epoch
+    Moving: Moving
+    Moving: each renewal restarts the lease
+    classDef off fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef safe fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef moving fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    class Disarmed off
+    class Idle safe
+    class Moving moving
+```
+
 ### 7.1 Motion lease
 
 A motion command grants motion for `command_ttl` seconds (3 s in the demo). The User's client renews the lease by resending the command every `command_ttl / 3` while the operator wants motion. When renewals stop for any reason, the lease expires and the Robot stops.
@@ -334,6 +451,42 @@ The Robot keeps an `epoch` counter and publishes it in every status message. A m
 A `forward` that was buffered before a safety stop carries the old epoch and is rejected when it finally arrives. After a safety stop the client clears the operator's intent and waits for a new command. The Robot never resumes motion by itself.
 
 Fencing tokens solve the same problem for distributed locks: a holder that paused must not act on an expired lease.
+
+Lease, liveness and epoch together, when the operator's link drops while the robot drives. The lease and the User's liveness are checked independently, and each safety stop raises the epoch:
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant R as Robot
+    participant W as Watchdog thread
+    participant M as Motors
+    rect rgba(22, 163, 74, 0.12)
+        Note over U,M: Normal driving
+        U->>R: forward, epoch 3
+        R->>M: drive
+        loop every second while the operator holds forward
+            U->>R: forward, epoch 3 (renews the 3 s lease)
+        end
+    end
+    rect rgba(220, 38, 38, 0.12)
+        Note over U,M: The link drops. Two independent checks stop the motors
+        U-xR: forward, epoch 3 (lost)
+        W->>W: no renewal for 3 s, the lease expires
+        W->>M: stop
+        Note over R,W: safety stop lease_expired, epoch 4
+        R->>R: no status from the User for 3 s
+        R->>M: stop
+        Note over R,W: safety stop user_lost, epoch 5
+    end
+    rect rgba(100, 116, 139, 0.12)
+        Note over U,M: The link returns
+        U--)R: a forward from epoch 3, delayed in a buffer
+        R--)U: command_rejected: stale_epoch
+        R--)U: status: idle, epoch 5
+        U->>R: forward, epoch 5 (a new decision of the operator)
+        R->>M: drive
+    end
+```
 
 ### 7.3 Watchdog thread
 
@@ -383,6 +536,34 @@ Control plane errors returned to the caller:
 - `connect_robot` after shutdown began: `SERVER_SHUTDOWN`.
 - Malformed or unexpected messages: `BAD_REQUEST`, and the connection survives. Before authentication a malformed first message gets `BAD_REQUEST`, any other first message than `register`, `hello` or `player_hello` gets `UNAUTHORIZED`, and both close the connection with code 1008. A message over 64 KiB closes the WebSocket with code 1009 and gets no `error`.
 
+A session moves through four states. Setup failure and normal close end in the same teardown:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> SETUP: connect_robot accepted<br/>robot reserved
+    SETUP --> ACTIVE: all three members<br/>report mesh_ready
+    SETUP --> CLOSING: setup_failed
+    ACTIVE --> CLOSING: user_requested<br/>user_disconnected<br/>robot_disconnected<br/>robot_heartbeat_timeout<br/>player_exited<br/>server_shutdown
+    CLOSING --> CLOSED
+    CLOSED --> [*]
+    SETUP: SETUP
+    SETUP: Player spawned
+    SETUP: endpoints exchanged
+    CLOSING: CLOSING
+    CLOSING: robot released at once
+    CLOSING: members told session_closed
+    CLOSING: Player stopped in the background
+    classDef setup fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
+    classDef active fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef closing fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef closed fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    class SETUP setup
+    class ACTIVE active
+    class CLOSING closing
+    class CLOSED closed
+```
+
 Failures during a session:
 
 - User exits or its WebSocket drops: session closes, Robot stops, Player exits.
@@ -427,6 +608,32 @@ Ctrl+C differs between Python versions. From 3.11 on, the first Ctrl+C cancels o
 Shutdown of the Cloud Service: it stops accepting sessions, closes every session (each Robot stops, each Player exits), then closes the connections and the listener.
 
 ### 9.2 The Player process
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Running: the supervisor spawns it<br/>stdin is the lifeline pipe
+    state Running {
+        direction LR
+        Starting --> Joining: player_hello<br/>with a one time token
+        Joining --> Serving: session_active
+    }
+    Running --> Stopping: lifeline pipe closed<br/>also when the Cloud<br/>Service dies
+    Running --> [*]: exits on its own<br/>the session ends
+    Stopping --> [*]: exits within<br/>player_stop_timeout
+    Stopping --> Forced: still alive after<br/>player_stop_timeout
+    Forced --> [*]: terminate, and kill<br/>after 1 s more
+    state "Forced stop" as Forced
+    Serving: Serving
+    Serving: classifies sensor data
+    Serving: publishes processed
+    classDef run fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
+    classDef stop fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef kill fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+    class Starting,Joining,Serving run
+    class Stopping stop
+    class Forced kill
+```
 
 - Each Player holds a lifeline: its stdin is a pipe from the Cloud Service that carries no data. When the pipe closes, the Player shuts down, and a thread forces the exit if the event loop does not finish in time. Closing the pipe is also the graceful stop signal, which works the same on Windows and Linux. `terminate` and `kill` follow after timeouts. A Player that is still alive when the stop sequence ends for any reason, a cancellation included, is killed.
 - A stop request wins inside the Player: it ends a connect that is still under way without a `player_hello`, and it is handled before a control message that is ready at the same moment. A control connection that opened and is no longer needed is closed on every path, a cancellation included.

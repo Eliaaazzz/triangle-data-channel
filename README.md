@@ -91,35 +91,164 @@ Failure cases to try while a session is running:
 
 ```mermaid
 flowchart LR
-    subgraph Cloud host
-        CS[Cloud Service<br/>registry, sessions, supervisor]
-        P[Player process<br/>pub/sub server]
-        P -. WebSocket control .- CS
+    subgraph CP["Control plane: WebSocket + JSON, sets sessions up"]
+        direction LR
+        R1(["<b>Robot</b>"]):::robot -- "register<br/>heartbeat" --> CS["<b>Cloud Service</b><br/>registry · sessions<br/>Player supervisor"]:::cloud
+        U1(["<b>User CLI</b>"]):::user -- "list_robots<br/>connect_robot" --> CS
+        CS -- "spawns one<br/>per session" --> P1(["<b>Player</b>"]):::player
     end
-    R[Robot<br/>pub/sub server]
-    U[User CLI<br/>pub/sub server]
-    R -. WebSocket control .- CS
-    U -. WebSocket control .- CS
-    R <== ZeroMQ CURVE ==> P
-    U <== ZeroMQ CURVE ==> P
-    R <== ZeroMQ CURVE ==> U
+    subgraph DP["Data plane: ZeroMQ + CURVE, direct links"]
+        direction LR
+        R2(["<b>Robot</b>"]):::robot <==> P2(["<b>Player</b>"]):::player
+        P2 <==> U2(["<b>User CLI</b>"]):::user
+        R2 <==> U2
+    end
+    CP ~~~ DP
+    classDef cloud fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef robot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef user fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef player fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    style CP fill:transparent,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:6 4
+    style DP fill:transparent,stroke:#0ea5e9,stroke-width:2px
+    linkStyle 0,1,2 stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:4 4
+    linkStyle 3,4,5 stroke:#0ea5e9,stroke-width:3px
 ```
 
 Two planes:
 
-- **Control plane** (dotted): one WebSocket per robot, user and Player to the Cloud Service, with JSON messages. It carries registration, heartbeats, the robot list and the session handshake.
-- **Data plane** (solid): the triangle. Every entity runs its own pub/sub server, a ZeroMQ PUB socket, and subscribes to the other two. A message goes straight from its publisher to each subscriber. The Cloud Service process never carries topic data.
+- **Control plane** (dashed gray): one WebSocket per robot, user and Player to the Cloud Service, with JSON messages. It carries registration, heartbeats, the robot list and the session handshake.
+- **Data plane** (solid blue): the triangle. Every entity runs its own pub/sub server, a ZeroMQ PUB socket, and subscribes to the other two. A message goes straight from its publisher to each subscriber. The Cloud Service process never carries topic data.
+
+The data plane carries four topics, each named `robot/<robot_id>/<topic>`. Each row is one topic, with its publisher on the left and its subscribers on the right:
+
+```mermaid
+flowchart LR
+    RP(["<b>Robot</b>"]):::robot --> S["<b>sensor</b><br/><i>state: 25.5</i>"]:::topic
+    UP(["<b>User</b>"]):::user --> C["<b>command</b><br/><i>command: forward</i>"]:::topic
+    PP(["<b>Player</b>"]):::player --> PR["<b>processed</b><br/><i>state: 25.5, status: normal</i>"]:::topic
+    AP(["<b>all three</b>"]):::all --> ST["<b>status</b><br/><i>heartbeats and events</i>"]:::topic
+    S --> PS(["<b>Player</b>"]):::player
+    S --> US(["<b>User</b>"]):::user
+    C --> RS(["<b>Robot</b>"]):::robot
+    PR --> US
+    ST --> AS(["<b>all three</b>"]):::all
+    classDef robot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef user fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef player fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef all fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#0f172a
+    classDef topic fill:#ffffff,stroke:#64748b,stroke-width:1.5px,color:#0f172a
+    linkStyle 0,4,5 stroke:#16a34a,stroke-width:2.5px
+    linkStyle 1,6 stroke:#2563eb,stroke-width:2.5px
+    linkStyle 2,7 stroke:#7c3aed,stroke-width:2.5px
+    linkStyle 3,8 stroke:#64748b,stroke-width:2.5px
+```
 
 Session setup, which covers functional requirements 4 and 5:
 
-1. The User sends `connect_robot`. The Cloud Service reserves the robot and spawns a Player process.
-2. The Player dials back with a one time token, starts its pub/sub server and reports the endpoint. The cloud side pub/sub server is now up.
-3. The Cloud Service directs the Robot and the User to start their pub/sub servers. The offer carries the Player's endpoint and public key, and the public key of the third member.
-4. Robot and User report their endpoints. The Cloud Service passes each member the endpoints it is still missing, and the triangle closes.
-5. Every member proves its links with status heartbeats and reports `mesh_ready`. All six directed links are verified before the Cloud Service declares the session active.
-6. At `session_active` the Robot arms its motors and starts publishing sensor data.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Robot
+    box transparent Cloud host
+        participant C as Cloud Service
+        participant P as Player
+    end
+    participant U as User
+    rect rgba(22, 163, 74, 0.12)
+        Note over R,C: The robot starts
+        R->>C: register (robot_id, public key)
+        C-->>R: registered
+        loop every second
+            R->>C: heartbeat
+            C-->>R: heartbeat_ack
+        end
+    end
+    rect rgba(37, 99, 235, 0.12)
+        Note over C,U: The operator picks a robot
+        U->>C: hello (user_id, public key)
+        C-->>U: welcome
+        U->>C: list_robots
+        C-->>U: robot_list
+        U->>C: connect_robot (robot_id)
+    end
+    rect rgba(124, 58, 237, 0.12)
+        Note over C,P: The cloud pub/sub server comes up first
+        C->>P: spawn the process
+        P->>C: player_hello (one time token)
+        C->>P: session_offer (Robot and User keys)
+        P->>C: session_ready (Player endpoint)
+    end
+    rect rgba(217, 119, 6, 0.12)
+        Note over R,U: Robot and User start theirs, and the triangle closes
+        par
+            C->>R: session_offer (Player endpoint, keys)
+            R->>C: session_ready (Robot endpoint)
+        and
+            C->>U: session_offer (Player endpoint, keys)
+            U->>C: session_ready (User endpoint)
+        end
+        C->>P: session_peers (Robot and User endpoints)
+        C->>R: session_peers (User endpoint)
+        C->>U: session_peers (Robot endpoint)
+    end
+    rect rgba(100, 116, 139, 0.12)
+        Note over R,U: Status heartbeats prove all six directed links
+        R->>C: mesh_ready
+        P->>C: mesh_ready
+        U->>C: mesh_ready
+        C->>R: session_active (the robot arms its motors)
+        C->>P: session_active
+        C->>U: session_active
+    end
+    Note over R,U: From here on, topic data goes straight between the three members
+```
 
-The sequence diagram and the reason for each step are in [docs/DESIGN.md](docs/DESIGN.md) section 4.
+- **The robot starts**: it registers with its id and public key, then sends a heartbeat every second.
+- **The operator picks a robot**: the User says `hello`, lists the robots and sends `connect_robot`. The Cloud Service reserves the robot and spawns a Player process.
+- **The cloud pub/sub server comes up first**: the Player dials back with a one time token, starts its pub/sub server and reports the endpoint.
+- **The triangle closes**: the Cloud Service directs the Robot and the User to start their pub/sub servers. The offer carries the Player's endpoint and public key, and the public key of the third member. Robot and User report their endpoints, and each member receives the endpoints it is still missing.
+- **Every link is proven**: each member proves its links with status heartbeats and reports `mesh_ready`. All six directed links are verified before the Cloud Service declares the session active. At `session_active` the Robot arms its motors and starts publishing sensor data.
+
+The reason for each step is in [docs/DESIGN.md](docs/DESIGN.md) section 4.
+
+How the packages depend on each other. Robot, User and Player join a session through the same `participant` module. The Cloud Service imports no data plane module.
+
+```mermaid
+flowchart TB
+    subgraph PROGRAMS["Programs"]
+        direction LR
+        robot["<b>robot/</b><br/>agent · safety · jetbot"]:::robot
+        user["<b>user/</b><br/>cli · client · session"]:::user
+        player["<b>cloud_service/player/</b><br/>runtime · processing"]:::player
+        cloud["<b>cloud_service/</b><br/>server · sessions<br/>registry · supervisor"]:::cloud
+    end
+    subgraph COMMON["common/"]
+        participant["<b>participant</b><br/>joins a session"]:::all
+        mesh["<b>mesh</b><br/>topic rules · heartbeats · liveness"]:::all
+        topics["<b>topics</b><br/>publish and subscribe matrix"]:::all
+        pubsub["<b>pubsub</b><br/>PubSubNode interface"]:::all
+        memory["<b>memory</b><br/>in process, for tests"]:::all
+        zmq["<b>zmq_node</b><br/>ZeroMQ + CURVE"]:::all
+        control["<b>control</b><br/>WebSocket channel"]:::all
+        protocol["<b>protocol</b><br/>typed JSON messages"]:::all
+    end
+    robot & user & player --> participant
+    participant --> mesh
+    mesh --> topics
+    mesh --> pubsub
+    pubsub --> memory
+    pubsub --> zmq
+    participant --> control
+    cloud --> control
+    control --> protocol
+    classDef cloud fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f
+    classDef robot fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef user fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef player fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95
+    classDef all fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#0f172a
+    style PROGRAMS fill:transparent,stroke:#cbd5e1
+    style COMMON fill:transparent,stroke:#cbd5e1
+```
 
 Repository layout:
 
@@ -201,7 +330,41 @@ Each entry states the decision, the reason, and what it costs.
 
 ## Safety when the link drops
 
-The robot never trusts one message to keep it safe.
+The robot never trusts one message to keep it safe. This is what happens when the operator's link drops while the robot drives. Every safety stop raises the epoch, so this one raises it twice:
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant R as Robot
+    participant W as Watchdog thread
+    participant M as Motors
+    rect rgba(22, 163, 74, 0.12)
+        Note over U,M: Normal driving
+        U->>R: forward, epoch 3
+        R->>M: drive
+        loop every second while the operator holds forward
+            U->>R: forward, epoch 3 (renews the 3 s lease)
+        end
+    end
+    rect rgba(220, 38, 38, 0.12)
+        Note over U,M: The link drops. Two independent checks stop the motors
+        U-xR: forward, epoch 3 (lost)
+        W->>W: no renewal for 3 s, the lease expires
+        W->>M: stop
+        Note over R,W: safety stop lease_expired, epoch 4
+        R->>R: no status from the User for 3 s
+        R->>M: stop
+        Note over R,W: safety stop user_lost, epoch 5
+    end
+    rect rgba(100, 116, 139, 0.12)
+        Note over U,M: The link returns
+        U--)R: a forward from epoch 3, delayed in a buffer
+        R--)U: command_rejected: stale_epoch
+        R--)U: status: idle, epoch 5
+        U->>R: forward, epoch 5 (a new decision of the operator)
+        R->>M: drive
+    end
+```
 
 - **Motion lease**: a motion command grants motion for `command_ttl` (3 s). The operator's client renews it every second while the operator wants motion. When renewals stop for any reason, the lease expires and the motors stop.
 - **Fencing epoch**: the robot publishes an epoch and raises it on every safety stop. A motion command must carry the current epoch, so a `forward` that sat in a buffer during a stop is rejected when it arrives. The robot never resumes by itself.
