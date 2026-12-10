@@ -103,6 +103,7 @@ class UserSession:
         self._active = False
         self._closed = False
         self._close_reason: str | None = None
+        self._close_detail = ""
         self._closed_event = asyncio.Event()
         self._robot: RobotStatus | None = None
         # What the last status of the robot said. Unlike ``_robot`` it survives a loss of the
@@ -141,6 +142,11 @@ class UserSession:
     @property
     def close_reason(self) -> str | None:
         return self._close_reason
+
+    @property
+    def close_detail(self) -> str:
+        """The detail that came with the close reason, or an empty string."""
+        return self._close_detail
 
     @property
     def robot(self) -> RobotStatus | None:
@@ -184,6 +190,7 @@ class UserSession:
             self._closed = True
             self._active = False
             self._close_reason = reason
+            self._close_detail = detail
             self._cancel_intent(CANCEL_SESSION_CLOSED)
             self._closed_event.set()
             self._notify_status_waiters()

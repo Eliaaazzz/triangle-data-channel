@@ -64,6 +64,9 @@ class UserClient:
         self._control: ControlClient | None = None
         self._participant: MeshParticipant | None = None
         self._session: UserSession | None = None
+        # The session that the offer for the pending connect_robot built. It outlives the
+        # end of that session, which can come before the reply is read.
+        self._offered: UserSession | None = None
         self._welcome_future: asyncio.Future[Welcome] | None = None
         self._tasks = TaskSet(self._logger)
         self._teardown = Teardown(self._release, name=f"user-close-{config.user_id}")
@@ -236,7 +239,10 @@ class UserClient:
         return list(reply.robots)
 
     async def connect_robot(self, robot_id: str) -> UserSession:
-        """Start a mesh session with ``robot_id`` and return the active ``UserSession``.
+        """Start a mesh session with ``robot_id`` and return its ``UserSession``.
+
+        The session is active, unless it ended right after its activation: a robot can drop
+        at that moment. The session then reports that end like any other.
 
         Cancelling this call closes the client. The cloud service abandons a half built
         session only when the user's control connection closes, so that is the one way to
@@ -247,12 +253,15 @@ class UserClient:
         if self._session is not None or self._connecting:
             raise CloudError(ErrorCode.USER_BUSY.value, "user already has an active session")
         self._connecting = True
+        self._offered = None
         try:
             reply = await self._send_connect(control, robot_id)
             if not isinstance(reply, SessionActive):
                 await self._cleanup_failed_session(CloseReason.SETUP_FAILED.value)
                 raise ProtocolError(f"unexpected reply {reply.TYPE!r} to connect_robot")
-            session = self._session
+            # The session may have ended already: before Python 3.12 a session_closed that
+            # follows the reply at once is handled first. The caller then sees it closed.
+            session = self._offered
             if session is None or session.session_id != reply.session_id:
                 await self._cleanup_failed_session(CloseReason.SETUP_FAILED.value)
                 raise ProtocolError(f"session {reply.session_id!r} was not established locally")
@@ -262,6 +271,7 @@ class UserClient:
             raise
         finally:
             self._connecting = False
+            self._offered = None
 
     async def _send_connect(self, control: ControlClient, robot_id: str) -> Message:
         try:
@@ -353,7 +363,7 @@ class UserClient:
             self._logger.warning("unsolicited cloud error %s: %s", message.code, message.message)
 
     def _configure_session(self, mesh: MeshSession, offer: SessionOffer) -> None:
-        self._session = UserSession(
+        self._session = self._offered = UserSession(
             mesh,
             command_ttl=offer.command_ttl,
             arm_wait_timeout=self._config.arm_wait_timeout,

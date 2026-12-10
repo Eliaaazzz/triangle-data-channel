@@ -488,6 +488,10 @@ async def _run_connect(
     session.add_listener(lambda event: console.write(format_event(event)))
     console.write(f"Connected to {session.robot_id} (session {session.session_id}).")
     console.write(format_links(session.links()))
+    if session.closed:
+        # The end overtook the reply to connect_robot, so the listener came too late for it.
+        reason, detail = session.close_reason, session.close_detail
+        console.write(format_event(SessionEvent(kind=EVENT_CLOSED, detail=detail, reason=reason)))
 
     stdin_source: _StdinLineSource | None = None
     input_pending: InputPending | None = None

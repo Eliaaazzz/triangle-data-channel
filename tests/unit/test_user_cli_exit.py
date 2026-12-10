@@ -16,6 +16,7 @@ from common.protocol import (
     DisconnectRobot,
     Error,
     Hello,
+    SessionActive,
     SessionClosed,
     Welcome,
 )
@@ -135,6 +136,31 @@ async def test_a_session_the_cloud_service_ends_while_the_operator_leaves_is_a_c
     assert await running == EXIT_OK
     assert "[session] closed: robot_disconnected" in console.lines
     assert not any("SESSION_NOT_FOUND" in line for line in console.lines)
+    await harness.close()
+
+
+async def test_a_session_that_ends_as_it_becomes_active_is_a_lost_connection() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    console = _RecordingConsole()
+    args = build_parser().parse_args(["connect", ROBOT_ID, "--quiet", "--script", "status"])
+    running = asyncio.create_task(
+        run(args, transport=harness.transport, connect=harness.connect, console=console)
+    )
+    cloud = await harness.accept()
+    hello = await cloud.expect(Hello)
+    await cloud.send(Welcome(user_id=hello.user_id))
+    request = await cloud.expect(ConnectRobot)
+    hs = await harness.open_session(
+        cloud, public_key=hello.public_key, activate=False, req_id=request.req_id
+    )
+    await cloud.send(SessionActive(session_id=hs.session_id, req_id=request.req_id))
+    await cloud.send(
+        SessionClosed(session_id=hs.session_id, reason="robot_disconnected", detail="dropped")
+    )
+    assert await running == EXIT_CONNECTION_LOST
+    assert "[session] closed: robot_disconnected (dropped)" in console.lines
+    assert not any(line.startswith("Protocol error") for line in console.lines)
+    await hs.close()
     await harness.close()
 
 
