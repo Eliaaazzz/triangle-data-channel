@@ -72,6 +72,32 @@ async def test_a_session_that_ends_as_the_last_line_arrives_is_a_lost_connection
     assert code == EXIT_CONNECTION_LOST
 
 
+async def test_a_command_loop_that_is_cancelled_stops_waiting_for_the_next_line() -> None:
+    session = _SessionThatEnds()  # nothing sets closed here, so it stays open
+    released = asyncio.Event()
+
+    async def lines() -> AsyncIterator[str]:
+        try:
+            await asyncio.Event().wait()  # the operator types nothing
+            yield "never"
+        finally:
+            released.set()
+
+    def readers() -> list[asyncio.Task[object]]:
+        return [task for task in asyncio.all_tasks() if task.get_name() == "cli-next-line"]
+
+    looping = asyncio.create_task(
+        _process_session_lines(cast(UserSession, session), Console(io.StringIO()), lines())
+    )
+    await eventually(lambda: readers() != [], what="the wait for the next line")
+    # From Python 3.11 on, asyncio.run cancels the main task when the operator presses Ctrl+C.
+    looping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await looping
+    assert released.is_set()
+    assert readers() == []
+
+
 async def test_leaving_a_session_that_ended_under_a_moving_robot_is_an_error_exit() -> None:
     harness, client, cloud, hs, session, _ = await _make_session()
     console = _RecordingConsole()

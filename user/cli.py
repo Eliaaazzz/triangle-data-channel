@@ -540,6 +540,7 @@ async def _process_session_lines(
 ) -> int:
     interpreter = CommandInterpreter(session, console, input_pending=input_pending)
     closed_task = asyncio.create_task(session.wait_closed(), name="cli-wait-closed")
+    next_task: asyncio.Task[str] | None = None
     try:
         while True:
             if session.closed:
@@ -550,8 +551,6 @@ async def _process_session_lines(
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if closed_task in done:
-                next_task.cancel()
-                await asyncio.gather(next_task, return_exceptions=True)
                 return EXIT_CONNECTION_LOST
             # The session can end in the turn of the loop in which a line arrives. The
             # check comes first on every path, so the last line never hides that end.
@@ -565,8 +564,12 @@ async def _process_session_lines(
             if not keep_going:
                 return EXIT_OK
     finally:
-        closed_task.cancel()
-        await asyncio.gather(closed_task, return_exceptions=True)
+        # Every way out ends both waits. A cancel, from Ctrl+C for example, can come while a
+        # line is awaited. That wait keeps the line source busy, so it has to end here too.
+        waits = [task for task in (closed_task, next_task) if task is not None]
+        for task in waits:
+            task.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
