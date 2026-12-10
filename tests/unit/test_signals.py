@@ -5,23 +5,44 @@ from __future__ import annotations
 import signal
 import time
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
+from common import signals
 from common.signals import BREAK_SIGNAL, ignore_break, interrupt_on_break
 
 windows_only = pytest.mark.skipif(BREAK_SIGNAL is None, reason="Ctrl+Break exists on Windows only")
+# Every platform has SIGTERM. It stands in for the break signal of a platform that has one.
+STAND_IN = signal.SIGTERM
+
+
+def every_handler() -> dict[int, Any]:
+    return {signum: signal.getsignal(signum) for signum in signal.valid_signals()}
+
+
+@pytest.fixture(autouse=True)
+def handlers_put_back() -> Iterator[None]:
+    """Whatever handled a signal before a test handles it again after."""
+    before = every_handler()
+    yield
+    for signum, handler in before.items():
+        if handler is not None and signal.getsignal(signum) != handler:
+            signal.signal(signum, handler)
 
 
 @pytest.fixture
-def break_signal() -> Iterator[signal.Signals]:
-    """The Ctrl+Break signal. Whatever handled it before the test handles it again after."""
+def break_signal() -> signal.Signals:
+    """The Ctrl+Break signal."""
     assert BREAK_SIGNAL is not None
-    previous = signal.getsignal(BREAK_SIGNAL)
-    try:
-        yield BREAK_SIGNAL
-    finally:
-        signal.signal(BREAK_SIGNAL, previous)
+    return BREAK_SIGNAL
+
+
+@pytest.fixture
+def stand_in_break(monkeypatch: pytest.MonkeyPatch) -> signal.Signals:
+    """SIGTERM as the break signal of this platform."""
+    monkeypatch.setattr(signals, "BREAK_SIGNAL", STAND_IN)
+    return STAND_IN
 
 
 def send_and_wait(signum: signal.Signals) -> None:
@@ -44,9 +65,26 @@ def test_a_process_that_ignores_ctrl_break_keeps_running(break_signal: signal.Si
     time.sleep(0.01)
 
 
-@pytest.mark.skipif(BREAK_SIGNAL is not None, reason="for platforms without Ctrl+Break")
-def test_both_calls_do_nothing_where_the_signal_does_not_exist() -> None:
-    before = signal.getsignal(signal.SIGINT)
+def test_where_a_break_signal_exists_it_becomes_a_keyboard_interrupt(
+    stand_in_break: signal.Signals,
+) -> None:
+    interrupt_on_break()
+    with pytest.raises(KeyboardInterrupt):
+        send_and_wait(stand_in_break)
+
+
+def test_where_a_break_signal_exists_a_child_ignores_it(stand_in_break: signal.Signals) -> None:
+    ignore_break()
+    assert signal.getsignal(stand_in_break) is signal.SIG_IGN
+    signal.raise_signal(stand_in_break)  # the default answer to SIGTERM ends the process
+    time.sleep(0.01)
+
+
+def test_where_no_break_signal_exists_both_calls_leave_every_handler_as_it_was(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(signals, "BREAK_SIGNAL", None)
+    before = every_handler()
     interrupt_on_break()
     ignore_break()
-    assert signal.getsignal(signal.SIGINT) is before
+    assert every_handler() == before
