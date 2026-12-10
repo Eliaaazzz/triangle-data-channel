@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+
 import pytest
 
 from common import config
@@ -226,8 +228,6 @@ def test_true_is_refused_where_a_positive_number_belongs() -> None:
 
 
 def test_network_arguments_default_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    import argparse
-
     monkeypatch.setenv("MESH_CLOUD_URL", "ws://cloud.example:9000")
     monkeypatch.setenv("MESH_BIND_HOST", "0.0.0.0")
     monkeypatch.setenv("MESH_ADVERTISE_HOST", "10.0.0.5")
@@ -241,6 +241,41 @@ def test_network_arguments_default_from_env(monkeypatch: pytest.MonkeyPatch) -> 
         tls_ca=None,
         log_level="DEBUG",
     )
+
+
+def test_a_flag_default_reads_its_variable_only_when_the_flag_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = argparse.ArgumentParser()
+    count = config.FromEnv("COUNT", config.INTEGER, 7)
+    parser.add_argument("--count", type=int, default=count, help="default %(default)s")
+    monkeypatch.setenv("MESH_COUNT", "many")
+    assert config.resolve_environment(parser.parse_args(["--count", "3"])).count == 3
+    assert "default 7" in parser.format_help()
+    with pytest.raises(ConfigError, match="MESH_COUNT must be an integer, got 'many'"):
+        config.resolve_environment(parser.parse_args([]))
+    monkeypatch.setenv("MESH_COUNT", "5")
+    assert config.resolve_environment(parser.parse_args([])).count == 5
+    monkeypatch.setenv("MESH_COUNT", "")  # an empty value counts as unset
+    assert config.resolve_environment(parser.parse_args([])).count == 7
+
+
+def test_a_switch_has_a_no_form_and_the_same_help_on_every_python_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--dev",
+        action=config.Switch,
+        default=config.FromEnv("DEV", config.BOOLEAN, False),
+        help="run open, default off",
+    )
+    monkeypatch.setenv("MESH_DEV", "1")
+    assert config.resolve_environment(parser.parse_args([])).dev is True
+    assert config.resolve_environment(parser.parse_args(["--no-dev"])).dev is False
+    assert config.resolve_environment(parser.parse_args(["--dev"])).dev is True
+    # Python 3.10 appends "(default: ...)" to the help of a BooleanOptionalAction.
+    assert parser.format_help().rstrip().endswith("--dev, --no-dev  run open, default off")
 
 
 @pytest.mark.parametrize(

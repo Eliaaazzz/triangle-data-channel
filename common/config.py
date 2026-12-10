@@ -3,6 +3,11 @@
 Precedence everywhere: command line flag, then environment variable, then default.
 Environment variables use the ``MESH_`` prefix. Secrets are read from the environment only,
 because command line arguments are visible in process listings.
+
+The argparse default of a flag that has a variable is a ``FromEnv``. ``parse_args`` puts the
+value of each flag on the command line in its place, and ``resolve_environment`` then reads
+the variables of the flags that were absent. So a flag wins over its variable, malformed or
+not, and ``--help`` reads no variable at all.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import os
 import textwrap
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 from urllib.parse import urlsplit
 
 from common.errors import ConfigError
@@ -94,6 +99,58 @@ def env_bool(name: str, default: bool) -> bool:
     return read_env(name, BOOLEAN, default)
 
 
+@dataclass(frozen=True)
+class FromEnv:
+    """The argparse default of a flag that has a variable: ``MESH_<name>``, read as ``kind``.
+
+    It stays in the parsed arguments when the flag is absent, until ``resolve_environment``
+    reads the variable. ``fallback`` is the value when the variable is unset or empty.
+    """
+
+    name: str
+    kind: Kind[Any] = TEXT
+    fallback: object = None
+
+    def __str__(self) -> str:
+        """The fallback: what ``%(default)s`` shows in a help text."""
+        return str(self.fallback)
+
+    def read(self) -> object:
+        """The value of the variable, or the fallback. ``ConfigError`` if it is malformed."""
+        return read_env(self.name, self.kind, self.fallback)
+
+
+def resolve(value: object) -> object:
+    """``value``, or what it reads if it is a ``FromEnv``."""
+    return value.read() if isinstance(value, FromEnv) else value
+
+
+def resolve_environment(args: argparse.Namespace) -> argparse.Namespace:
+    """A copy of ``args`` in which each ``FromEnv`` is replaced by what it reads.
+
+    ``parse_args`` replaces the default of every flag given on the command line, so only
+    the variables of absent flags are read. A malformed one raises ``ConfigError``.
+    """
+    return argparse.Namespace(**{key: resolve(value) for key, value in vars(args).items()})
+
+
+class Switch(argparse.BooleanOptionalAction):
+    """A flag that turns a setting on, and its ``--no-`` form that turns it off.
+
+    Some Python versions append "(default: ...)" to the help of a BooleanOptionalAction,
+    3.10 among them. A switch keeps its help as written, so ``--help`` reads the same on
+    every version.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.help = kwargs.get("help")
+
+
+# The setting behind ``--quiet`` of the Robot and of ``connect``.
+QUIET_HEARTBEATS = FromEnv("QUIET_HEARTBEATS", BOOLEAN, False)
+
+
 def environment_help(settings: Mapping[str, str]) -> str:
     """Text for the end of a ``--help``: the settings that have no flag, by variable name.
 
@@ -161,6 +218,13 @@ def parse_cloud_url(url: str) -> tuple[str, str]:
         raise ConfigError(f"invalid cloud URL {url!r}: expected ws://host:port or wss://host:port")
     return scheme, host
 
+
+def _cloud_url(text: str) -> str:
+    parse_cloud_url(text)
+    return text
+
+
+CLOUD_URL = Kind(_cloud_url, "a ws://host:port or wss://host:port URL")
 
 _TLS_ADVICE = "use a wss:// URL, or pass --allow-insecure on a trusted network"
 
