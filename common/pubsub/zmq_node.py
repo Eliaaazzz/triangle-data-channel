@@ -55,7 +55,12 @@ if sys.platform == "win32":
         category=RuntimeWarning,
     )
 
-_WILDCARD_HOSTS = {"0.0.0.0", "*"}
+# Bind hosts that mean every interface: the cloud service's set for its --host, and libzmq's
+# own "*". libzmq binds "" to one interface and cannot bind "::" on these IPv4 sockets, so
+# every one of them is bound as "*".
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "", "*"}
+# The advertised host is checked with the endpoint rule before any port is known.
+_ANY_PORT = 1
 _ZAP_DOMAIN = "mesh"
 _FRAME_COUNT = 3  # topic, header, payload
 # ZMQ_MAXMSGSIZE is checked against the encrypted frame, which is 33 bytes larger than the
@@ -108,16 +113,37 @@ class ZmqOptions:
     reconnect_interval_max_ms: int = 2000
     close_linger_ms: int = 100
 
+    def bind_address(self) -> str:
+        """Host part of the address the publishing socket binds."""
+        return "*" if self.bind_host in _WILDCARD_HOSTS else self.bind_host
+
     def advertised_host(self) -> str:
-        """Host peers dial. A wildcard bind address needs an explicit advertise host."""
-        if self.advertise_host:
-            return self.advertise_host
-        if self.bind_host in _WILDCARD_HOSTS:
+        """Host peers dial. Raise ``ConfigError`` for hosts that fail at every session.
+
+        The sockets have IPv6 off, so an IPv6 bind address can never be bound. A wildcard bind
+        address needs an explicit advertise host. The advertised host must pass the endpoint
+        rule that the cloud service and every peer apply.
+        """
+        if ":" in self.bind_host and self.bind_host not in _WILDCARD_HOSTS:
+            raise ConfigError(
+                f"bind host {self.bind_host!r} is an IPv6 address. The data plane uses IPv4 "
+                "only: bind an IPv4 address, a host name or 0.0.0.0"
+            )
+        if not self.advertise_host and self.bind_host in _WILDCARD_HOSTS:
             raise ConfigError(
                 f"bind host {self.bind_host!r} is a wildcard address: "
                 "set the advertise host to an address peers can reach"
             )
-        return self.bind_host
+        host = self.advertise_host or self.bind_host
+        try:
+            validate_tcp_endpoint(f"tcp://{host}:{_ANY_PORT}")
+        except ProtocolError:
+            source = "advertise host" if self.advertise_host else "bind host"
+            raise ConfigError(
+                f"{source} {host!r} is no address peers can dial: "
+                "use a host name or an IPv4 address that peers can reach"
+            ) from None
+        return host
 
 
 def _tornado_installed() -> bool:
@@ -245,7 +271,7 @@ class ZmqPubSubNode(PubSubNode):
                 pub.setsockopt(zmq.CURVE_SECRETKEY, self._identity.secret_key.encode("ascii"))
                 pub.setsockopt(zmq.CURVE_PUBLICKEY, self._identity.public_key.encode("ascii"))
             # Port 0 semantics: the OS picks a free port, so sessions never collide.
-            pub.bind(f"tcp://{self._options.bind_host}:*")
+            pub.bind(f"tcp://{self._options.bind_address()}:*")
             bound = pub.getsockopt_string(zmq.LAST_ENDPOINT)
             port = bound.rsplit(":", 1)[1]
             self._endpoint = f"tcp://{self._options.advertised_host()}:{port}"

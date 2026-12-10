@@ -203,19 +203,55 @@ async def test_a_key_that_is_no_curve_key_is_refused_where_it_enters_a_node(key:
         await asyncio.gather(refused.close(), node.close())
 
 
-def test_wildcard_bind_needs_an_advertise_host() -> None:
+# The spellings of "every interface" that the cloud service's --host knows, and libzmq's own.
+WILDCARD_BIND_HOSTS = ["0.0.0.0", "::", "", "*"]
+
+
+@pytest.mark.parametrize("bind_host", WILDCARD_BIND_HOSTS)
+def test_wildcard_bind_needs_an_advertise_host(bind_host: str) -> None:
     with pytest.raises(ConfigError, match="advertise"):
-        ZmqTransport(ZmqOptions(bind_host="0.0.0.0"))
+        ZmqTransport(ZmqOptions(bind_host=bind_host))
 
 
-async def test_advertise_host_replaces_the_bind_host_in_the_endpoint() -> None:
-    transport = ZmqTransport(ZmqOptions(bind_host="0.0.0.0", advertise_host="127.0.0.1"))
-    endpoint = Endpoint(transport)
+@pytest.mark.parametrize("bind_host", WILDCARD_BIND_HOSTS)
+async def test_a_wildcard_bind_serves_peers_on_the_advertised_host(bind_host: str) -> None:
+    # libzmq binds "" to one interface only, and fails to bind "::".
+    transport = ZmqTransport(ZmqOptions(bind_host=bind_host, advertise_host="127.0.0.1"))
+    publisher, subscriber = Endpoint(transport), Endpoint(ZmqTransport())
     try:
-        await endpoint.start()
-        assert re.fullmatch(r"tcp://127\.0\.0\.1:\d+", endpoint.address)
+        await publisher.start(subscriber)
+        await subscriber.start(publisher)
+        assert re.fullmatch(r"tcp://127\.0\.0\.1:\d+", publisher.address)
+        await subscriber.subscribe(publisher)
+        await link_up(publisher, subscriber)
     finally:
-        await endpoint.node.close()
+        await asyncio.gather(publisher.node.close(), subscriber.node.close())
+
+
+@pytest.mark.parametrize("bind_host", ["::1", "[::1]", "fe80::1", "::ffff:127.0.0.1", "[::]"])
+def test_an_ipv6_bind_address_is_refused_at_startup(bind_host: str) -> None:
+    # The data plane sockets have IPv6 off, so libzmq could never bind it.
+    with pytest.raises(ConfigError, match="IPv6"):
+        ZmqTransport(ZmqOptions(bind_host=bind_host, advertise_host="robot.example"))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        *(
+            ZmqOptions(bind_host="0.0.0.0", advertise_host=host)
+            for host in ["0.0.0.0", "*", "::1", "localhost.", "999.1.1.1", "224.0.0.1", "a b"]
+        ),
+        ZmqOptions(bind_host="10.0.0.300"),  # with no advertise host, peers dial the bind host
+    ],
+    ids=lambda options: f"bind {options.bind_host} advertise {options.advertise_host}",
+)
+def test_an_advertised_host_that_peers_cannot_dial_is_refused_at_startup(
+    options: ZmqOptions,
+) -> None:
+    # Before, the cloud service refused the endpoint at every session setup.
+    with pytest.raises(ConfigError, match="peers can dial"):
+        ZmqTransport(options)
 
 
 async def test_triangle_over_real_sockets_with_curve() -> None:
