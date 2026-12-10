@@ -57,6 +57,21 @@ async def test_a_timeout_cancels_the_awaitable_and_waits_for_it(bounded: WaitFor
     assert finished.is_set()  # nothing of the awaitable runs on after the timeout
 
 
+async def test_an_awaitable_that_finishes_after_its_timeout_returns_what_it_finished_with(
+    bounded: WaitFor,
+) -> None:
+    # The timeout cancels the awaitable, which handles the cancellation and returns a value.
+    # Nothing of it runs any more, so the caller gets that value, as from asyncio.wait_for.
+    async def finishes_in_its_cleanup() -> str:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            return "finished in its cleanup"
+        return "finished"
+
+    assert await bounded(finishes_in_its_cleanup(), 0.01) == "finished in its cleanup"
+
+
 async def test_no_timeout_means_wait_forever() -> None:
     event = asyncio.Event()
     waiting = asyncio.create_task(wait_for(event.wait(), None))
