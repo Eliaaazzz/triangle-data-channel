@@ -32,7 +32,9 @@ from common.config import (
 )
 from common.errors import ConfigError
 
-_WILDCARD_HOSTS = {"0.0.0.0", "::", ""}
+# The loopback address that reaches a listener on a wildcard address. asyncio sets IPV6_V6ONLY
+# on an IPv6 listener, so one on "::" takes IPv6 clients only. "" listens on both families.
+_LOOPBACK_OF_WILDCARD = {"0.0.0.0": DEFAULT_CLOUD_HOST, "": DEFAULT_CLOUD_HOST, "::": "::1"}
 # Open files this process holds besides its connections: the listening socket, the event
 # loop, the standard streams.
 _OPEN_FILES_BASE = 64
@@ -166,7 +168,7 @@ class CloudConfig:
     def local_url(self, port: int) -> str:
         """URL that reaches the control plane on ``port`` from this machine."""
         scheme = "wss" if self.tls_enabled else "ws"
-        host = DEFAULT_CLOUD_HOST if self.host in _WILDCARD_HOSTS else self.host
+        host = _LOOPBACK_OF_WILDCARD.get(self.host, self.host)
         if ":" in host:  # an IPv6 literal needs brackets inside a URL
             host = f"[{host}]"
         return f"{scheme}://{host}:{port}"

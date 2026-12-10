@@ -257,6 +257,16 @@ def test_urls_for_local_clients_and_for_players() -> None:
     assert override.local_url(8765) == "ws://127.0.0.1:8765"
 
 
+def test_players_dial_a_server_on_the_ipv6_wildcard_on_the_ipv6_loopback() -> None:
+    # asyncio sets IPV6_V6ONLY on an IPv6 listener, so a server on "::" takes no IPv4 client.
+    ipv6 = CloudConfig(auth_secret=SECRET, host="::", allow_insecure=True)
+    assert ipv6.local_url(8765) == "ws://[::1]:8765"
+    assert ipv6.dial_back_url(8765) == "ws://[::1]:8765"
+    for host in ("0.0.0.0", ""):  # "" listens on IPv4 and IPv6
+        ipv4 = CloudConfig(auth_secret=SECRET, host=host, allow_insecure=True)
+        assert ipv4.dial_back_url(8765) == "ws://127.0.0.1:8765"
+
+
 def test_the_player_token_only_travels_in_clear_text_on_request() -> None:
     with pytest.raises(ConfigError, match="the Player token"):
         CloudConfig(dev=True, player_cloud_url="ws://10.0.0.5:8765")
