@@ -6,6 +6,7 @@ exactly as a person would, and read their output.
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import os
@@ -472,6 +473,32 @@ def test_a_wait_for_a_line_can_skip_the_lines_read_before() -> None:
             process.wait_for_line("invalid robot id", WAIT, since=process.line_count)
     finally:
         process.kill()
+
+
+def test_the_relay_keeps_reading_when_the_terminal_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BrokenTerminal(io.StringIO):
+        def write(self, text: str) -> int:
+            raise BrokenPipeError(32, "the reader of the demo's output has gone")
+
+    # A relay that stopped reading would leave the program on a full pipe and every wait hanging.
+    monkeypatch.setattr(sys, "stdout", BrokenTerminal())
+    process = ManagedProcess("robot", "robot", ["--robot-id", "bad/id"])
+    try:
+        assert "invalid robot id" in process.wait_for_line("invalid robot id", WAIT)
+        assert process.wait_for_output_end(WAIT)
+    finally:
+        process.kill()
+
+
+def test_a_character_the_terminal_cannot_encode_prints_as_a_question_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="\n")
+    monkeypatch.setattr(sys, "stdout", terminal)
+    demo.print_line("user", "Said: turn → left")
+    assert terminal.buffer.getvalue() == b"  user | Said: turn ? left\n"
 
 
 def test_a_process_that_exits_before_its_line_is_reported_with_its_exit_code() -> None:

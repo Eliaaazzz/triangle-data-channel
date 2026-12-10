@@ -91,8 +91,12 @@ def free_port(host: str = DEFAULT_HOST) -> int:
 
 
 def print_line(label: str, text: str) -> None:
-    """Print one line of output under ``label``, in the column of the relayed output."""
-    sys.stdout.write(f"{label:>6} | {text}\n")
+    """Print one line of output under ``label``, in the column of the relayed output.
+
+    A character the terminal cannot encode prints as ``?``.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    sys.stdout.write(f"{label:>6} | {text}\n".encode(encoding, "replace").decode(encoding))
     sys.stdout.flush()
 
 
@@ -199,16 +203,25 @@ class ManagedProcess:
         assert self._process.stdout is not None
         for raw in self._process.stdout:
             line = raw.rstrip("\n")
-            # Echoed first: whoever waits for this line prints after it.
-            if self._echo and (self._show is None or self._show(line)):
-                label = "player" if self._spawns_player and PLAYER_MARK in line else self.label
-                print_line(label, line)
+            self._echo_line(line)  # first: whoever waits for this line prints after it
             with self._changed:
                 self.lines.append(line)
                 self._changed.notify_all()
         with self._changed:
             self._finished = True
             self._changed.notify_all()
+
+    def _echo_line(self, line: str) -> None:
+        """Print ``line`` unless the filter hides it. A terminal that fails ends the echo."""
+        if not self._echo or (self._show is not None and not self._show(line)):
+            return
+        label = "player" if self._spawns_player and PLAYER_MARK in line else self.label
+        try:
+            print_line(label, line)
+        except (OSError, ValueError):
+            # Nobody reads the demo's output any more. The relay reads on, so the program never
+            # blocks on a full pipe and every wait still sees its lines.
+            self._echo = False
 
     def wait_for_line(
         self,
