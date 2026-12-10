@@ -10,6 +10,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from common import event_loop
 from common.control import websocket_connector
 from common.errors import ConfigError
 from common.logging_utils import setup_logging
@@ -78,7 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _serve(config: RobotConfig, outcome: _Outcome) -> int:
     try:
-        asyncio.run(_run(config, outcome))
+        event_loop.run(_run(config, outcome))
     except ConfigError as exc:
         _LOG.error("%s", exc)
         return EXIT_CONFIG

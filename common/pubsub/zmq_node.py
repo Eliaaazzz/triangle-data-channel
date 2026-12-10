@@ -30,10 +30,12 @@ from dataclasses import dataclass
 
 import zmq
 import zmq.asyncio
-from zmq.auth.thread import ThreadAuthenticator
+from zmq.auth.base import Authenticator
+from zmq.auth.thread import AuthenticationThread, ThreadAuthenticator
 from zmq.utils import z85
 
 from common.errors import ConfigError, ProtocolError
+from common.event_loop import new_event_loop
 from common.protocol import _shown, validate_tcp_endpoint
 from common.pubsub.base import (
     MAX_FRAME_BYTES,
@@ -48,8 +50,9 @@ from common.tasks import Teardown
 
 if sys.platform == "win32":
     # asyncio's default loop on Windows (Proactor) has no add_reader. pyzmq supports it with
-    # a helper selector thread from tornado and warns once. That is the expected setup here,
-    # and ``_check_asyncio_support`` makes sure tornado is present.
+    # a helper selector thread from tornado and warns once. The programs and the tests run a
+    # selector loop (common/event_loop.py). A caller may still bring a Proactor loop, and
+    # ``_check_asyncio_support`` makes sure tornado is present for that case.
     warnings.filterwarnings(
         "ignore",
         message="Proactor event loop does not implement add_reader",
@@ -132,7 +135,7 @@ def _check_asyncio_support() -> None:
     try:
         loop: object = asyncio.get_running_loop()
     except RuntimeError:
-        loop = None  # not started yet: asyncio.run will create the default Proactor loop
+        loop = None  # not started yet: assume asyncio.run, which makes a Proactor loop
     proactor = getattr(asyncio, "ProactorEventLoop", ())
     if loop is not None and not isinstance(loop, proactor):
         return  # a selector loop chosen on purpose has add_reader and needs no bridge
@@ -186,6 +189,42 @@ class _Allowlist:
         return allowed
 
 
+class _AuthenticationThread(AuthenticationThread):
+    """pyzmq's authenticator thread, on a loop from ``common.event_loop``.
+
+    pyzmq's own thread makes asyncio's default loop, which on Windows needs tornado's select
+    thread. That thread can call select() on the pipe socket after this thread closed it.
+    """
+
+    def run(self) -> None:
+        loop = new_event_loop()
+        try:
+            loop.run_until_complete(self._run())
+        finally:
+            if self.pipe:
+                self.pipe.close()
+                self.pipe = None
+            loop.close()
+
+
+class _Authenticator(ThreadAuthenticator):
+    """``ThreadAuthenticator`` with ``_AuthenticationThread`` as its thread."""
+
+    def start(self) -> None:
+        # The body of pyzmq's start() (pyzmq 26 and 27), with the thread class replaced.
+        Authenticator.start(self)
+        self.pipe = self.context.socket(zmq.PAIR, socket_class=zmq.Socket)
+        self.pipe.linger = 1
+        self.pipe.bind(self.pipe_endpoint)
+        thread_pipe = self.context.socket(zmq.PAIR, socket_class=zmq.Socket)
+        thread_pipe.linger = 1
+        thread_pipe.connect(self.pipe_endpoint)
+        self.thread = _AuthenticationThread(authenticator=self, pipe=thread_pipe)
+        self.thread.start()
+        if not self.thread.started.wait(timeout=10):
+            raise RuntimeError("Authenticator thread failed to start")
+
+
 @dataclass
 class _Link:
     socket: zmq.asyncio.Socket
@@ -201,7 +240,7 @@ class ZmqPubSubNode(PubSubNode):
         self._options = options
         self._logger = logging.getLogger("mesh.zmq")
         self._context: zmq.asyncio.Context | None = None
-        self._authenticator: ThreadAuthenticator | None = None
+        self._authenticator: _Authenticator | None = None
         self._pub: zmq.asyncio.Socket | None = None
         self._links: dict[str, _Link] = {}
         self._on_message: MessageHandler | None = None
@@ -220,7 +259,7 @@ class ZmqPubSubNode(PubSubNode):
         try:
             if self._options.secure:
                 # The ZAP handler must exist before bind. Without one, libzmq accepts every client.
-                self._authenticator = ThreadAuthenticator(self._context)
+                self._authenticator = _Authenticator(self._context)
                 self._authenticator.start()
                 # The provider is registered under the PUB socket's ZAP domain. A provider
                 # under another domain is never consulted and every client is denied.

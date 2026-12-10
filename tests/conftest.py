@@ -7,13 +7,17 @@ Run one group with ``pytest -m unit`` or ``pytest -m integration``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import signal
+import sys
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from common.event_loop import selector_policy
 from common.limits import open_file_shortfall, raise_open_file_limit
 from common.logging_utils import SingleLineFormatter
 from common.pubsub.memory import MemoryNetwork
@@ -27,6 +31,12 @@ OPEN_FILES = 1024
 
 def pytest_configure(config: pytest.Config) -> None:
     raise_open_file_limit(OPEN_FILES)
+    if sys.platform == "win32":
+        # The tests run on the loop the programs run on (common/event_loop.py). pytest-asyncio
+        # takes its loops from the policy, an API that Python 3.14 deprecates.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            asyncio.set_event_loop_policy(selector_policy())
 
 
 def pytest_report_header() -> str | None:

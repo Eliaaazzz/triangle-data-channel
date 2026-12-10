@@ -19,6 +19,7 @@ from cloud_service.supervisor import (
     SubprocessPlayerHandle,
     SubprocessPlayerLauncher,
 )
+from common import event_loop
 from tests.helpers import eventually
 
 SPEC = PlayerSpec(session_id="session-1", robot_id="jetbot-01", token="one-time-token")
@@ -67,6 +68,16 @@ async def test_the_exit_code_of_a_player_is_reported() -> None:
     assert await asyncio.wait_for(handle.wait(), WAIT) == 7
     assert handle.description == f"pid {handle.pid}"
     await handle.stop()  # stopping a process that is gone is harmless
+
+
+def test_a_player_starts_from_a_selector_loop() -> None:
+    # asyncio starts subprocesses on Windows only from its Proactor loop. The tests run the
+    # Cloud Service on a selector loop there (common/event_loop.py).
+    async def exit_code() -> int:
+        handle = await launch(EXIT_WITH_7)
+        return await asyncio.wait_for(handle.wait(), WAIT)
+
+    assert event_loop.run(exit_code()) == 7
 
 
 async def test_a_command_that_cannot_start_raises_a_spawn_error() -> None:

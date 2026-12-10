@@ -7,11 +7,14 @@ import re
 import socket
 import sys
 import threading
+import warnings
+from collections.abc import Iterator
 
 import pytest
 import zmq
 import zmq.asyncio
 
+from common import event_loop
 from common.errors import ConfigError, ProtocolError
 from common.pubsub import zmq_node
 from common.pubsub.base import PubSubNode, Transport
@@ -168,6 +171,45 @@ def test_windows_without_tornado_is_refused_at_startup(monkeypatch: pytest.Monke
         ZmqTransport()
     monkeypatch.setattr(sys, "platform", "linux")
     assert ZmqTransport().options.bind_host == "127.0.0.1"
+
+
+@pytest.fixture
+def default_loop_policy() -> Iterator[None]:
+    """asyncio's default loop policy, which the programs keep: Proactor loops on Windows."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # the policy API, Python 3.14
+        previous = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(None)
+    yield
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        asyncio.set_event_loop_policy(previous)
+
+
+def test_a_node_on_a_selector_loop_starts_no_selector_thread(default_loop_policy: None) -> None:
+    # On a loop without add_reader, pyzmq polls through a tornado thread that calls select()
+    # on a copy of the socket list (common/event_loop.py). The node's authenticator runs a
+    # loop of its own, which must not be one that needs such a thread either.
+    def selector_threads() -> set[threading.Thread]:
+        return {t for t in threading.enumerate() if t.name == "Tornado selector"}
+
+    async def handshake(before: set[threading.Thread]) -> set[threading.Thread]:
+        transport = ZmqTransport()
+        publisher, subscriber = Endpoint(transport), Endpoint(transport)
+        try:
+            await publisher.start(subscriber)
+            await subscriber.start(publisher)
+            await subscriber.subscribe(publisher)
+            await link_up(publisher, subscriber)  # the publisher's ZAP handler admitted it
+            return selector_threads() - before
+        finally:
+            await asyncio.gather(publisher.node.close(), subscriber.node.close())
+
+    loop = event_loop.new_event_loop()
+    try:
+        assert loop.run_until_complete(handshake(selector_threads())) == set()
+    finally:
+        loop.close()
 
 
 async def _ignore(*frame: object) -> None:

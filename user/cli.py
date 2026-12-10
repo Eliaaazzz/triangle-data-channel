@@ -21,6 +21,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TextIO
 
+from common import event_loop
 from common.config import (
     ENV_PREFIX,
     QUIET_HEARTBEATS,
@@ -619,7 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG_ERROR
     outcome = Outcome()
     try:
-        return asyncio.run(
+        return event_loop.run(
             run(args, transport=transport, connect=connect, console=console, outcome=outcome)
         )
     except KeyboardInterrupt:

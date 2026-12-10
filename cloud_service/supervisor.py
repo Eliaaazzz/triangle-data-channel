@@ -13,7 +13,9 @@ import asyncio
 import contextlib
 import logging
 import os
+import subprocess
 import sys
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -93,20 +95,7 @@ class SubprocessPlayerLauncher(PlayerLauncher):
         self._options = options
 
     async def launch(self, spec: PlayerSpec) -> PlayerHandle:
-        command = list(self._options.command or (sys.executable, "-m", PLAYER_MODULE))
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                # The lifeline: a pipe that carries no data. The Player exits when it closes,
-                # which also happens if this process dies (docs/DESIGN.md section 9).
-                stdin=asyncio.subprocess.PIPE,
-                # stdout and stderr are inherited: the Player logs to this terminal, and no
-                # pipe exists that could fill up and block it.
-                env=self._environment(spec),
-                cwd=str(PROJECT_ROOT),
-            )
-        except (OSError, ValueError) as exc:
-            raise PlayerSpawnError(f"cannot start {command[0]!r}: {exc}") from exc
+        process = self._start(spec)
         _logger.info(
             "session %s: started player pid %d for robot %s",
             spec.session_id,
@@ -114,6 +103,26 @@ class SubprocessPlayerLauncher(PlayerLauncher):
             spec.robot_id,
         )
         return SubprocessPlayerHandle(process, spec.session_id, self._options.stop_timeout)
+
+    def _start(self, spec: PlayerSpec) -> subprocess.Popen[bytes]:
+        # Plain subprocess and a thread that waits: asyncio starts processes on Windows only
+        # from its Proactor loop, and the tests run this service on a selector loop
+        # (common/event_loop.py). Popen returns once the process exists, as it does inside
+        # asyncio's own subprocess support.
+        command = list(self._options.command or (sys.executable, "-m", PLAYER_MODULE))
+        try:
+            return subprocess.Popen(
+                command,
+                # The lifeline: a pipe that carries no data. The Player exits when it closes,
+                # which also happens if this process dies (docs/DESIGN.md section 9).
+                stdin=subprocess.PIPE,
+                # stdout and stderr are inherited: the Player logs to this terminal, and no
+                # pipe exists that could fill up and block it.
+                env=self._environment(spec),
+                cwd=str(PROJECT_ROOT),
+            )
+        except (OSError, ValueError) as exc:
+            raise PlayerSpawnError(f"cannot start {command[0]!r}: {exc}") from exc
 
     def _environment(self, spec: PlayerSpec) -> dict[str, str]:
         options = self._options
@@ -140,13 +149,32 @@ class SubprocessPlayerLauncher(PlayerLauncher):
         return env
 
 
+def _exit_code_of(process: subprocess.Popen[bytes]) -> asyncio.Future[int]:
+    """A future of the exit code of ``process``, set by a thread that waits for it."""
+    loop = asyncio.get_running_loop()
+    exit_code: asyncio.Future[int] = loop.create_future()
+
+    def settle(code: int) -> None:
+        if not exit_code.done():
+            exit_code.set_result(code)
+
+    def wait() -> None:
+        code = process.wait()
+        with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits any more
+            loop.call_soon_threadsafe(settle, code)
+
+    threading.Thread(target=wait, name=f"player-{process.pid}-wait", daemon=True).start()
+    return exit_code
+
+
 class SubprocessPlayerHandle(PlayerHandle):
     def __init__(
-        self, process: asyncio.subprocess.Process, session_id: str, stop_timeout: float
+        self, process: subprocess.Popen[bytes], session_id: str, stop_timeout: float
     ) -> None:
         self._process = process
         self._session_id = session_id
         self._stop_timeout = stop_timeout
+        self._exit_code = _exit_code_of(process)
         # A caller that is cancelled must not leave a Player half stopped.
         self._stopping = Teardown(self._stop, name="player-stop")
 
@@ -159,7 +187,8 @@ class SubprocessPlayerHandle(PlayerHandle):
         return self._process.pid
 
     async def wait(self) -> int:
-        return await self._process.wait()
+        # A waiter that is cancelled leaves the exit code to the other waiters.
+        return await asyncio.shield(self._exit_code)
 
     async def stop(self) -> None:
         await self._stopping()
@@ -191,18 +220,18 @@ class SubprocessPlayerHandle(PlayerHandle):
                 _logger.error("session %s: killing player %s", self._session_id, self.description)
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
-                await process.wait()
+                await self.wait()
 
     def _close_lifeline(self) -> None:
         stdin = self._process.stdin
-        if stdin is not None and not stdin.is_closing():
+        if stdin is not None and not stdin.closed:
             # The pipe may already be broken if the Player died first.
             with contextlib.suppress(OSError):
                 stdin.close()
 
     async def _exited_within(self, timeout: float) -> bool:
         try:
-            await wait_for(asyncio.shield(self._process.wait()), timeout)
+            await wait_for(self.wait(), timeout)
         except asyncio.TimeoutError:
             return False
         return True

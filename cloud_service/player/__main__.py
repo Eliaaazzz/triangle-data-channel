@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable
 
 from cloud_service.player.runtime import EXIT_CONFIG, PlayerConfig, PlayerRuntime
+from common import event_loop
 from common.auth import PLAYER_TOKEN_ENV
 from common.control import websocket_connector
 from common.errors import ConfigError
@@ -110,7 +111,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     ignore_break()
     try:
-        return asyncio.run(_run(config))
+        return event_loop.run(_run(config))
     except ConfigError as exc:
         _logger.error("%s", exc)
         return EXIT_CONFIG
