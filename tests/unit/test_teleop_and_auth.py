@@ -14,6 +14,7 @@ from common.auth import (
     verify_token,
 )
 from common.errors import ConfigError
+from common.protocol import MAX_SHOWN_CHARS
 from common.teleop import (
     REJECT_INVALID_COMMAND,
     REJECT_INVALID_SPEED,
@@ -73,6 +74,24 @@ def test_invalid_commands_are_rejected_with_a_reason(payload: dict, reason: str)
     with pytest.raises(CommandError) as info:
         parse_command(payload)
     assert info.value.reason == reason
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"command": "\U000e0001" * 16_000},
+        {"command": "forward", "speed": "s" * 65_000},
+        {"command": "forward", "epoch": ["e"] * 20_000},
+    ],
+    ids=["command", "speed", "epoch"],
+)
+def test_a_rejection_quotes_only_the_start_of_what_the_peer_sent(payload: dict) -> None:
+    # The Robot publishes the detail in its status. A frame over 64 KiB is never sent, so a
+    # detail that quoted the whole value would lose the rejection.
+    with pytest.raises(CommandError) as info:
+        parse_command(payload)
+    assert info.value.detail.isprintable()
+    assert len(info.value.detail) <= MAX_SHOWN_CHARS + 120
 
 
 def test_robot_status_round_trip() -> None:

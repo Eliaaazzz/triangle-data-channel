@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from common.errors import ProtocolError
+from common.protocol import MAX_SHOWN_CHARS
 from common.topics import (
     Role,
     Topic,
@@ -103,3 +104,18 @@ def test_validate_id_accepts_safe_identifiers(value: str) -> None:
 def test_validate_id_rejects_unsafe_identifiers(value: object) -> None:
     with pytest.raises(ProtocolError):
         validate_id(value, "robot id")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["\U000e0001" * 16_000, "x" * 65_000, ["x"] * 20_000],
+    ids=["longest escape", "long", "array"],
+)
+def test_an_invalid_id_is_quoted_in_a_few_dozen_characters(value: object) -> None:
+    # A peer chooses the id, and the error goes back to it and into the log.
+    with pytest.raises(ProtocolError) as info:
+        validate_id(value, "robot id")
+    text = str(info.value)
+    assert text.isprintable()
+    assert len(text) <= MAX_SHOWN_CHARS + 120
+    assert text.startswith("invalid robot id ")

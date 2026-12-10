@@ -163,7 +163,7 @@ async def test_a_loopback_endpoint_fails_the_setup_when_a_member_is_on_another_m
         await closed_with(user, CloseReason.SETUP_FAILED)  # only offered members are told
     error = await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
     name = advertiser.value
-    assert f"the {name} advertised {endpoint}" in error.message
+    assert f"the {name} advertised '{endpoint}'" in error.message
     assert f"reachable only on the {name}'s own host" in error.message
     assert f"on another machine: {remote.value}" in error.message
     await asyncio.sleep(QUIET)
@@ -183,7 +183,7 @@ async def test_a_local_user_cannot_point_a_remote_robot_at_its_own_host(
 
     await closed_with(members[Role.USER], CloseReason.SETUP_FAILED)
     error = await failed_with(members[Role.USER], ErrorCode.PEER_SETUP_FAILED)
-    assert f"the user advertised {endpoint}" in error.message
+    assert f"the user advertised '{endpoint}'" in error.message
     await asyncio.sleep(QUIET)
     assert not [m for m in robot.pending() if isinstance(m, SessionPeers)]
 

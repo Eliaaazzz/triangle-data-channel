@@ -418,6 +418,26 @@ def test_invalid_endpoints(endpoint: object) -> None:
         validate_tcp_endpoint(endpoint)
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "allow_loopback"),
+    [
+        # 300 characters, each written as the ten characters \U000e0001 once escaped.
+        ("\U000e0001" * 300, True),
+        ("tcp://" + "a" * 253 + ":99999", True),
+        ("tcp://" + "1." * 126 + "1:5000", True),
+        ("tcp://" + "a" * 243 + ".localhost:5000", False),
+    ],
+    ids=["no tcp endpoint", "invalid port", "malformed address", "loopback name"],
+)
+def test_an_endpoint_in_an_error_is_escaped_and_bounded(
+    endpoint: str, allow_loopback: bool
+) -> None:
+    # The cloud service relays this text to the other members of the session.
+    with pytest.raises(ProtocolError) as info:
+        validate_tcp_endpoint(endpoint, allow_loopback=allow_loopback)
+    _assert_escaped_and_bounded(str(info.value))
+
+
 def test_tokens_never_show_up_in_a_repr() -> None:
     secret = "t0p-secret-token"
     messages = [

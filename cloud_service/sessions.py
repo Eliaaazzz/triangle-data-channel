@@ -50,6 +50,7 @@ from common.protocol import (
     SessionOffer,
     SessionPeers,
     SessionReady,
+    _shown,
     validate_tcp_endpoint,
 )
 from common.text import remote_text
@@ -229,7 +230,7 @@ class SessionManager:
         if session is None or owner is not user:
             # Same answer for "no such session" and "somebody else's session".
             raise CloudError(
-                ErrorCode.SESSION_NOT_FOUND, f"this connection has no session {session_id!r}"
+                ErrorCode.SESSION_NOT_FOUND, f"this connection has no session {_shown(session_id)}"
             )
         if session.state is SessionState.SETUP:
             raise CloudError(ErrorCode.BAD_REQUEST, "the session is still being set up")
@@ -315,8 +316,8 @@ class SessionManager:
         if remote and _is_local_only(endpoint):
             session.fail(
                 ErrorCode.PEER_SETUP_FAILED,
-                f"the {role} advertised {endpoint}, which is reachable only on the {role}'s own "
-                f"host. Members on another machine: {', '.join(remote)}",
+                f"the {role} advertised {_shown(endpoint)}, which is reachable only on the "
+                f"{role}'s own host. Members on another machine: {', '.join(remote)}",
             )
             return
         member.endpoint = endpoint

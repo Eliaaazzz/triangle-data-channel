@@ -7,9 +7,29 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from common.errors import ErrorCode
-from common.protocol import Error
-from tests.system import InProcessCloud, fast_cloud_config, scripted_user
+from common.errors import CloseReason, ErrorCode
+from common.protocol import (
+    ConnectRobot,
+    DisconnectRobot,
+    Error,
+    Register,
+    SessionFailed,
+    SessionOffer,
+    SessionReady,
+)
+from common.text import MAX_REMOTE_TEXT
+from tests.helpers import ROBOT_ID
+from tests.system import (
+    PLAYER_ENDPOINT,
+    InProcessCloud,
+    ScriptedPeer,
+    closed_with,
+    failed_with,
+    fast_cloud_config,
+    scripted_player,
+    scripted_robot,
+    scripted_user,
+)
 
 # An object key with a forged log line, a terminal escape and a great length.
 HOSTILE_KEY = "evil\n00:00:00 INFO [cloud] robot x registered\x1b[2J" + "k" * 5000
@@ -17,6 +37,9 @@ HOSTILE_MESSAGE = json.dumps(
     {"type": "session_peers", "session_id": "s", "peers": {HOSTILE_KEY: {"public_key": 1}}}
 )
 MAX_LINE_CHARS = 250  # the key is cut to a few dozen characters, the rest is the server's text
+# A character that is not printable. Every log and every reply writes it as the ten characters
+# \U000e0001, the longest escape there is.
+LONGEST_ESCAPE = "\U000e0001"
 
 
 @pytest.fixture
@@ -49,3 +72,75 @@ async def test_an_object_key_in_a_message_is_escaped_in_the_reply(cloud: InProce
     error = await user.expect(Error)
     assert error.code == ErrorCode.BAD_REQUEST.value
     assert_one_short_line(error.message)
+
+
+async def test_an_invalid_robot_id_is_cut_short_in_the_log_and_the_reply(
+    cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    peer = await cloud.scripted()
+    await peer.send(Register(robot_id=HOSTILE_KEY, instance_id="i-1", public_key="k"))
+    error = await peer.expect(Error)
+    assert error.code == ErrorCode.BAD_REQUEST.value
+    assert_one_short_line(error.message)
+    [line] = [r.getMessage() for r in caplog.records if "rejected" in r.getMessage()]
+    assert_one_short_line(line)
+
+
+async def test_the_session_id_of_a_refused_disconnect_is_cut_short(cloud: InProcessCloud) -> None:
+    user = await scripted_user(cloud)
+    await user.send(DisconnectRobot(req_id="bye", session_id=HOSTILE_KEY))
+    error = await user.expect(Error)
+    assert error.code == ErrorCode.SESSION_NOT_FOUND.value
+    assert_one_short_line(error.message)
+
+
+async def robot_turn(
+    cloud: InProcessCloud, *, remote: bool = False
+) -> tuple[ScriptedPeer, ScriptedPeer, str]:
+    """A session in setup that waits for the robot's endpoint. Return robot, user, session id."""
+    cloud.launcher.silent = True  # the test plays the Player
+    robot, user = await scripted_robot(cloud, remote=remote), await scripted_user(cloud)
+    await user.send(ConnectRobot(req_id="connect-1", robot_id=ROBOT_ID))
+    player, spec = await scripted_player(cloud)
+    await player.expect(SessionOffer)
+    await player.send(SessionReady(session_id=spec.session_id, endpoint=PLAYER_ENDPOINT))
+    await robot.expect(SessionOffer)
+    await user.expect(SessionOffer)
+    return robot, user, spec.session_id
+
+
+async def relayed_failure(user: ScriptedPeer) -> list[str]:
+    """What the user is told about the failed setup: the closure's detail and the error."""
+    notice = await closed_with(user, CloseReason.SETUP_FAILED)
+    error = await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
+    return [notice.detail, error.message]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "remote"),
+    [
+        (LONGEST_ESCAPE * 300, False),  # the longest endpoint the cloud service reads
+        ("tcp://" + "a" * 243 + ".localhost:5000", True),  # a loopback name of 253 characters
+    ],
+    ids=["invalid", "loopback from another machine"],
+)
+async def test_a_relayed_endpoint_failure_has_at_most_300_characters_after_escaping(
+    cloud: InProcessCloud, endpoint: str, remote: bool
+) -> None:
+    robot, user, session_id = await robot_turn(cloud, remote=remote)
+    await robot.send(SessionReady(session_id=session_id, endpoint=endpoint))
+    for text in await relayed_failure(user):
+        assert text.isprintable()
+        assert len(text) <= MAX_REMOTE_TEXT
+
+
+async def test_a_relayed_failure_reason_has_at_most_300_characters_after_escaping(
+    cloud: InProcessCloud,
+) -> None:
+    robot, user, session_id = await robot_turn(cloud)
+    await robot.send(SessionFailed(session_id=session_id, reason=LONGEST_ESCAPE * 1000))
+    prefix = "the robot could not join the mesh: "
+    for text in await relayed_failure(user):
+        assert text.startswith(prefix)
+        assert text.isprintable()
+        assert len(text.removeprefix(prefix)) <= MAX_REMOTE_TEXT

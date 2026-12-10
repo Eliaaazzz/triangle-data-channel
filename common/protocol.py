@@ -443,9 +443,9 @@ def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> s
         raise ProtocolError("endpoint must be a short string")
     match = _TCP_ENDPOINT.fullmatch(endpoint)
     if match is None:
-        raise ProtocolError(f"endpoint {endpoint!r} is not tcp://<host>:<port>")
+        raise ProtocolError(f"endpoint {_shown(endpoint)} is not tcp://<host>:<port>")
     if not 1 <= int(match["port"]) <= 65535:
-        raise ProtocolError(f"endpoint {endpoint!r} has an invalid port")
+        raise ProtocolError(f"endpoint {_shown(endpoint)} has an invalid port")
     host = match["host"]
     name = host.lower()
     # This rule asks whether a name may be loopback and says yes for every name above, so it
@@ -456,10 +456,12 @@ def validate_tcp_endpoint(endpoint: object, *, allow_loopback: bool = True) -> s
         try:
             address = ipaddress.IPv4Address(host)
         except ValueError:
-            raise ProtocolError(f"endpoint {endpoint!r} has a malformed address") from None
+            raise ProtocolError(f"endpoint {_shown(endpoint)} has a malformed address") from None
         if address in _THIS_NETWORK or address.is_multicast or address.is_reserved:
-            raise ProtocolError(f"endpoint {endpoint!r} is no address of one host")
+            raise ProtocolError(f"endpoint {_shown(endpoint)} is no address of one host")
         local = address.is_loopback or address.is_link_local
     if local and not allow_loopback:
-        raise ProtocolError(f"endpoint {endpoint!r} is only reachable on the sender's own host")
+        raise ProtocolError(
+            f"endpoint {_shown(endpoint)} is only reachable on the sender's own host"
+        )
     return endpoint

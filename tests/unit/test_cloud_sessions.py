@@ -721,7 +721,7 @@ async def test_a_remote_member_cannot_point_its_peers_at_their_own_loopback(
     await user.expect(SessionOffer)
     await closed_with(user, CloseReason.SETUP_FAILED)
     error = await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
-    assert "the robot advertised tcp://127.0.0.1:22" in error.message
+    assert "the robot advertised 'tcp://127.0.0.1:22'" in error.message
     assert "reachable only on the robot's own host" in error.message
     await nothing_left_behind(cloud)
 

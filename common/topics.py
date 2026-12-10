@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from enum import Enum
 
 from common.errors import ProtocolError
+from common.protocol import _shown
 
 
 class Role(str, Enum):
@@ -62,10 +63,14 @@ _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 def validate_id(value: object, kind: str) -> str:
-    """Return ``value`` if it is a safe robot or user identifier, else raise ``ProtocolError``."""
+    """Return ``value`` if it is a safe robot or user identifier, else raise ``ProtocolError``.
+
+    The message quotes the start of ``value`` only: a peer chooses it, and the message goes
+    back to that peer and into the log.
+    """
     if not isinstance(value, str) or not _ID_PATTERN.fullmatch(value):
         raise ProtocolError(
-            f"invalid {kind} {value!r}: use 1 to 64 characters from letters, digits, "
+            f"invalid {kind} {_shown(value)}: use 1 to 64 characters from letters, digits, "
             "'_', '.' and '-', starting with a letter or digit"
         )
     return value

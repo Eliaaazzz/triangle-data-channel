@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from common.errors import MeshError
+from common.protocol import _shown
 
 # ------------------------------------------------------------------------------- commands
 
@@ -78,11 +79,16 @@ class Command:
 
 
 def parse_command(payload: Mapping[str, Any]) -> Command:
-    """Validate a command payload. Raise ``CommandError`` with a rejection reason."""
+    """Validate a command payload. Raise ``CommandError`` with a rejection reason.
+
+    A detail quotes only the start of a value. The Robot publishes it in its status, and a
+    frame larger than the transport's limit would never be sent.
+    """
     name = payload.get("command")
     if not isinstance(name, str) or name not in ALL_COMMANDS:
         raise CommandError(
-            REJECT_INVALID_COMMAND, f"unknown command {name!r}; expected one of {ALL_COMMANDS}"
+            REJECT_INVALID_COMMAND,
+            f"unknown command {_shown(name)}; expected one of {ALL_COMMANDS}",
         )
     if name == STOP:
         # No field of a stop's payload is read, so none of them can turn a stop into a
@@ -91,7 +97,7 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
     speed = payload.get("speed")
     if speed is not None:
         if isinstance(speed, bool) or not isinstance(speed, (int, float)):
-            raise CommandError(REJECT_INVALID_SPEED, f"speed must be a number, got {speed!r}")
+            raise CommandError(REJECT_INVALID_SPEED, f"speed must be a number, got {_shown(speed)}")
         try:
             speed = float(speed)
         except OverflowError:  # an integer too large for a float
@@ -101,7 +107,7 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
     epoch = payload.get("epoch")
     if epoch is not None and (isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0):
         raise CommandError(
-            REJECT_STALE_EPOCH, f"epoch must be a non negative integer, got {epoch!r}"
+            REJECT_STALE_EPOCH, f"epoch must be a non negative integer, got {_shown(epoch)}"
         )
     return Command(name=name, speed=speed, epoch=epoch)
 
