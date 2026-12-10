@@ -84,8 +84,16 @@ def test_the_drain_reads_every_byte_and_stops_where_a_closed_writer_ends_the_str
     # that kept reading would spin. The loop removes its reader before it closes the writer.
     reader, writer = socket.socketpair()
     with reader, writer:
-        writer.sendall(b"\x02" * 10_000)  # more than one read takes
-        writer.shutdown(socket.SHUT_WR)
         reader.settimeout(GENEROUS)  # each read waits for bytes still under way
+        # A socket pair on macOS holds about 8 KiB, so a thread writes while the drain reads.
+        sender = threading.Thread(target=send_and_close, args=(writer, b"\x02" * 10_000))
+        sender.start()  # 10,000 bytes: more than one read takes
         event_loop._drain(reader)
+        sender.join(GENEROUS)
+        assert not sender.is_alive()
         assert reader.recv(1) == b""
+
+
+def send_and_close(writer: socket.socket, data: bytes) -> None:
+    writer.sendall(data)
+    writer.shutdown(socket.SHUT_WR)
