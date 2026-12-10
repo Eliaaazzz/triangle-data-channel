@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import socket
 import sys
 import threading
 import time
@@ -11,6 +12,7 @@ import time
 import pytest
 
 from common import event_loop
+from tests.helpers import GENEROUS
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Proactor is Windows only")
 
@@ -75,3 +77,15 @@ def test_run_works_outside_the_main_thread() -> None:
     worker.start()
     worker.join()
     assert results == [42]
+
+
+def test_the_drain_reads_every_byte_and_stops_where_a_closed_writer_ends_the_stream() -> None:
+    # A closed writer ends the stream with an empty read, and the drain stops there. A drain
+    # that kept reading would spin. The loop removes its reader before it closes the writer.
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(b"\x02" * 10_000)  # more than one read takes
+        writer.shutdown(socket.SHUT_WR)
+        reader.settimeout(GENEROUS)  # each read waits for bytes still under way
+        event_loop._drain(reader)
+        assert reader.recv(1) == b""
