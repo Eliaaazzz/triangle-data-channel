@@ -352,10 +352,10 @@ class _StdinLineSource:
         return ""
 
     def _read_loop(self) -> None:
-        while not self._stopped.is_set():
+        while True:
             line = self._read_line()
             if self._stopped.is_set():
-                return
+                return  # close() came while the line was read, and nobody reads it now
             self._enqueue(line if line else None)
             if not line:
                 return
