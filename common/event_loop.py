@@ -1,12 +1,13 @@
-"""The event loop of the programs that use ZeroMQ: on Windows, a selector loop.
+"""The event loop of the programs that use ZeroMQ: a selector loop on every platform.
 
-pyzmq needs ``add_reader``, which asyncio's default loop on Windows (Proactor) lacks. pyzmq
-then lends the loop a tornado thread that calls select() on a copy of the loop's socket
-list. That copy can still hold a socket that libzmq has just closed in a thread of its own,
-and select() then meets an invalid handle. Tornado recovers from the error. In a process
-with strict handle checks or handle tracing turned on, the same error ends the process with
-0xC0000008 (STATUS_INVALID_HANDLE). A selector loop calls select() itself, on the sockets
-it has at that moment.
+On Linux and macOS that is asyncio's default loop. pyzmq needs ``add_reader``, which
+asyncio's default loop on Windows (Proactor) lacks. pyzmq then lends the loop a tornado
+thread that calls select() on a copy of the loop's socket list. That copy can still hold a
+socket that libzmq has just closed in a thread of its own, and select() then meets an
+invalid handle. Tornado recovers from the error. In a process with strict handle checks or
+handle tracing turned on, the same error ends the process with 0xC0000008
+(STATUS_INVALID_HANDLE). A selector loop calls select() itself, on the sockets it has at
+that moment.
 
 The Proactor loop wakes up when Ctrl+C or Ctrl+Break arrives. A selector loop on Windows
 would sleep through the signal until its next timer, so ``run`` gives it that wakeup.
@@ -28,10 +29,8 @@ _T = TypeVar("_T")
 
 
 def new_event_loop() -> asyncio.AbstractEventLoop:
-    """A new loop for ZeroMQ: on Windows a selector loop, elsewhere asyncio's default."""
-    if sys.platform == "win32":
-        return asyncio.SelectorEventLoop()
-    return asyncio.new_event_loop()
+    """A new selector loop. On Linux and macOS its class is asyncio's default loop class."""
+    return asyncio.SelectorEventLoop()
 
 
 def selector_policy() -> asyncio.AbstractEventLoopPolicy:
