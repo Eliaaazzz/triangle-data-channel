@@ -176,11 +176,11 @@ class MeshParticipant:
         session = self._current(message.session_id)
         if session is None:
             return
+        # Dialling talks to the pub/sub node only, so no error here comes from the control
+        # channel: ChannelClosed can only leave this method from the report below.
         try:
             peers = {Role(name): descriptor for name, descriptor in message.peers.items()}
             await self._dial(session, peers)
-        except ChannelClosed:
-            raise
         except Exception as exc:
             if self._ended_meanwhile(session, exc):
                 return
@@ -256,9 +256,9 @@ class MeshParticipant:
                 await session.connect_peer(role, descriptor.endpoint)
 
     async def _report_ready(self, session: MeshSession) -> None:
+        # ``session`` is still the current session when the wait ends: the step that discards
+        # it also cancels this task, and a cancelled task never returns from the wait.
         await session.wait_ready()
-        if self._session is not session:
-            return
         lost = self._lost_before_report
         if lost is not None:
             # A peer dropped after the mesh became ready and before this report could leave.
@@ -296,26 +296,28 @@ class MeshParticipant:
         """
         ending = self._ending
         if ending is None:
-            if self._session is None:
+            session = self._session
+            if session is None:
                 return
             ending = self._ending = Teardown(
-                functools.partial(self._end, reason, detail),
+                functools.partial(self._end, session, reason, detail),
                 name=f"{self._role.value}-session-end",
             )
         await ending()
 
-    async def _end(self, reason: str, detail: str) -> None:
+    async def _end(self, session: MeshSession, reason: str, detail: str) -> None:
         self._logger.info("session ended: %s%s", reason, f" ({detail})" if detail else "")
         try:
             await _maybe_await(self._on_end, reason, detail)
         finally:
             try:
-                await self._discard_session()
+                await self._discard_session(session)
             finally:
                 self._ending = None
 
-    async def _discard_session(self) -> None:
-        session, self._session = self._session, None
+    async def _discard_session(self, session: MeshSession) -> None:
+        """Release ``session``, the current one. No offer is taken while a session ends."""
+        self._session = None
         self._active = False
         self._ready_reported = False
         self._lost_before_report = None
@@ -328,8 +330,7 @@ class MeshParticipant:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
         finally:
-            if session is not None:
-                await session.close()
+            await session.close()
 
 
 def _lost_notice(session: MeshSession, role: Role) -> SessionFailed:
