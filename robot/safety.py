@@ -10,9 +10,10 @@
   the robot process is blocked.
 
 A stop that the driver did not confirm is never reported as a stop. While it is pending the
-guard reports ``moving`` with a fault, rejects motion, answers ``stop`` with a rejection and
-retries the driver on every watchdog tick. ``close`` goes on retrying after the watchdog has
-ended, and returns False if the driver never confirmed.
+guard reports ``moving`` with a fault and the command and motor values of the last motion,
+rejects motion, answers ``stop`` with a rejection and retries the driver on every watchdog
+tick. ``close`` goes on retrying after the watchdog has ended, and returns False if the
+driver never confirmed.
 
 Assumption: driver calls return promptly. A driver call that blocks forever blocks the
 guard, because the guard holds its lock while it talks to the motors.
@@ -107,6 +108,7 @@ class MotionGuard:
         self._epoch = 0
         self._pending_stop = False
         self._deadline: float | None = None
+        # The last motion the driver accepted. It reads stop once the driver confirmed a stop.
         self._command = teleop.STOP
         self._speed = 0.0
 
@@ -183,10 +185,12 @@ class MotionGuard:
         return event
 
     def _stop_locked(self) -> bool:
-        """Ask the driver to stop. Return False if it failed: the stop then stays pending."""
+        """Ask the driver to stop. Return False if it failed: the stop then stays pending.
+
+        The lease ends at once. The command and speed of the last motion stay until the
+        driver confirms the stop, because until then the wheels may still run them.
+        """
         self._deadline = None
-        self._command = teleop.STOP
-        self._speed = 0.0
         try:
             self._driver.stop()
         except Exception:
@@ -198,10 +202,13 @@ class MotionGuard:
         if self._pending_stop:
             _LOG.warning("driver stop succeeded after earlier failures")
         self._pending_stop = False
+        self._command = teleop.STOP
+        self._speed = 0.0
         return True
 
     def _safety_stop_locked(self, reason: str) -> SafetyStop:
-        moving = self._deadline is not None
+        # A stop the driver has not confirmed leaves the wheels possibly turning.
+        moving = self._deadline is not None or self._pending_stop
         self._stop_locked()
         self._epoch += 1
         # Stopping a moving robot deserves attention. Fencing an idle one is routine.
@@ -304,6 +311,8 @@ class MotionGuard:
             left = right = 0.0
             if self._deadline is not None:
                 remaining = max(0.0, self._deadline - self._clock())
+            if self._command != teleop.STOP:
+                # A lease runs, or a stop is pending: the wheels may run as last driven.
                 left, right = motor_values(self._command, self._speed)
             return GuardState(
                 armed=self._armed,

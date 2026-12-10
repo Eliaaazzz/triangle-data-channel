@@ -724,7 +724,7 @@ async def test_a_stop_the_driver_refuses_is_reported_as_a_fault(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = await rig.session()
-    await move(rig, session)
+    moved = await move(rig, session)
     with monkeypatch.context() as patch:
         patch.setattr(rig.driver, "stop", Mock(side_effect=OSError("bus fault")))
         seq = await session.user.publish(Topic.COMMAND, {"command": "stop"})
@@ -732,6 +732,7 @@ async def test_a_stop_the_driver_refuses_is_reported_as_a_fault(
         assert rejected["reason"] == t.REJECT_DRIVER_ERROR
         assert rejected["state"] == t.STATE_MOVING  # nobody may believe the robot stands still
         assert rejected["fault"] == t.FAULT_STOP_FAILED
+        assert rejected["motors"] == moved["motors"]  # the wheels may still turn
 
     def idle_without_fault() -> bool:
         latest = session.inbox[Role.USER].payloads(Topic.STATUS, Role.ROBOT)[-1]

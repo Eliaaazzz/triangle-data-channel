@@ -228,6 +228,38 @@ def test_a_stuck_driver_logs_one_traceback_and_its_recovery(
     assert "driver stop succeeded after earlier failures" in caplog.text
 
 
+def test_a_pending_stop_reports_the_wheels_as_last_driven(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.move()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.driver, "stop", Mock(side_effect=OSError("bus fault")))
+        with pytest.raises(CommandRejected):
+            rig.guard.execute(t.Command(t.STOP))
+        rig.guard.check()  # the watchdog's retry fails as well
+        state = rig.guard.snapshot()
+        assert (state.moving, state.stop_failed) == (True, True)
+        # Nothing confirmed a stop, so the status shows the motion the wheels may still run.
+        assert (state.command, state.left, state.right) == (t.FORWARD, SPEED, SPEED)
+    rig.guard.check()  # the driver answers again
+    assert rig.guard.snapshot() == GuardState(True, 0, False, t.STOP, 0, 0, 0, None)
+
+
+def test_a_safety_stop_while_a_stop_is_pending_stops_a_moving_robot(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig.move()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.driver, "stop", Mock(side_effect=OSError("bus fault")))
+        rig.guard.safety_stop(t.STOP_USER_LOST)  # ends the lease, and the stop stays pending
+        with caplog.at_level(logging.INFO, logger="robot.safety"):
+            event = rig.guard.safety_stop(t.STOP_SHUTDOWN)
+    assert event == SafetyStop(t.STOP_SHUTDOWN, 2, True)
+    [line] = [r for r in caplog.records if "reason=shutdown" in r.getMessage()]
+    assert line.levelno == logging.WARNING
+    assert "was_moving=True" in line.getMessage()
+
+
 class Faulty(FakeJetBot):
     """A driver whose ``stop`` fails a number of times before it works."""
 
