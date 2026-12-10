@@ -234,7 +234,9 @@ async def test_starting_a_client_twice_keeps_one_reader() -> None:
     assert readers() == []
 
 
-async def test_a_client_without_a_push_handler_still_gets_its_replies() -> None:
+async def test_a_client_without_a_push_handler_still_gets_its_replies(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     client_channel, server = MemoryChannel.pair()
     client = ControlClient(client_channel)
     client.start()
@@ -244,6 +246,7 @@ async def test_a_client_without_a_push_handler_still_gets_its_replies() -> None:
     await server.send(RobotList(req_id=sent.req_id))
     assert await asyncio.wait_for(request, WAIT) == RobotList(req_id=sent.req_id)
     await client.close()
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []  # no failed handler
 
 
 async def test_a_push_handler_that_finds_the_channel_closed_ends_the_reader() -> None:
@@ -267,13 +270,17 @@ async def test_a_push_handler_that_finds_the_channel_closed_ends_the_reader() ->
 
 async def test_a_reply_that_arrives_just_before_the_close_still_answers_its_request() -> None:
     cloud = FakeCloud()
+    (reader,) = readers()
     request = asyncio.create_task(cloud.client.request(ListRobots, timeout=WAIT))
     sent = await cloud.channel.receive()
     await cloud.channel.send(RobotList(req_id=sent.req_id))
     # The reader takes the reply and the closure in one turn, before the request resumes.
     await cloud.channel.close()
     assert await asyncio.wait_for(request, WAIT) == RobotList(req_id=sent.req_id)
+    # The reader ended without an error, so it left the answered request alone.
     await asyncio.wait_for(cloud.client.wait_closed(), WAIT)
+    await asyncio.wait_for(asyncio.wait({reader}), WAIT)
+    assert reader.exception() is None
     await cloud.client.close()
 
 

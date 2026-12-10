@@ -152,7 +152,9 @@ def test_disarm_stops_motion_and_arm_adopts_session_ttl(rig: Rig) -> None:
     assert rig.guard.snapshot().lease_remaining == TTL * 2
 
 
-def test_a_guard_without_a_callback_stops_and_fences_all_the_same() -> None:
+def test_a_guard_without_a_callback_stops_and_fences_all_the_same(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     driver = FakeJetBot()
     guard = MotionGuard(driver, lease_ttl=TTL, default_speed=SPEED)
     try:
@@ -166,6 +168,7 @@ def test_a_guard_without_a_callback_stops_and_fences_all_the_same() -> None:
     finally:
         guard.close()
         driver.close()
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []  # no failed callback
 
 
 @pytest.mark.parametrize("speed", [0.0, -0.5, 1.5, float("nan")])

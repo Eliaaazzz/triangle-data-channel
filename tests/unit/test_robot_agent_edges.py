@@ -178,6 +178,7 @@ async def test_a_close_while_a_dropped_connection_closes_waits_for_it_and_dials_
         held.release.set()
         await asyncio.wait_for(closing, CLOSE_WAIT)
         assert rig.run.done()
+        assert rig.run.exception() is None  # run ended without an error
         assert rig.harness.connect_attempts == 1  # no new connection after the close
         assert all(thread.name != WATCHDOG_NAME for thread in threading.enumerate())
 
