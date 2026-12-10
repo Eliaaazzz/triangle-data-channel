@@ -152,16 +152,16 @@ class PlayerRuntime:
         handed_over = False
         try:
             await asyncio.wait({connecting, stopping}, return_when=asyncio.FIRST_COMPLETED)
-            if not stopping.done():
-                handed_over = True
-                return connecting.result()
+            if stopping.done():
+                return None
+            handed_over = True
+            return connecting.result()
         finally:
             stopping.cancel()
             connecting.cancel()  # does nothing once the connection is open
             await asyncio.gather(connecting, stopping, return_exceptions=True)
             if not handed_over:
                 await _close_if_opened(connecting)  # it opened at the same moment: let go of it
-        return None
 
     async def _serve(self, channel: ControlChannel, participant: MeshParticipant) -> int:
         hello = PlayerHello(

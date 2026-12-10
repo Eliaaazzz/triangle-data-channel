@@ -369,10 +369,12 @@ class SessionManager:
         if session.state is SessionState.SETUP:
             code = _LOST_DURING_SETUP.get(reason, ErrorCode.PEER_SETUP_FAILED)
             session.fail(code, detail or reason.value)
-            if session.setup is not None:
-                # The setup task tears the session down and answers the user. asyncio.wait
-                # returns however that task ends, a cancellation included.
-                await asyncio.wait({session.setup})
+            # start() sets the task before it lets go of the event loop, so no session is
+            # ever found without one.
+            assert session.setup is not None
+            # The setup task tears the session down and answers the user. asyncio.wait
+            # returns however that task ends, a cancellation included.
+            await asyncio.wait({session.setup})
         # Does nothing for a session that is closed by now. It is the safety net for a setup
         # task that was cancelled before it could tear its session down.
         await self._close(session, reason, detail)
@@ -544,14 +546,16 @@ class SessionManager:
         await self._send(member, offer)
 
     async def _send_peers(self, session: Session, member: Member) -> None:
-        """Tell ``member`` the endpoints it has not been given yet."""
+        """Tell ``member`` the endpoints it has not been given yet.
+
+        There is always one: the Player got its offer before anybody had an endpoint, and
+        robot and user got theirs before either of them could report one.
+        """
         news = [
             m
             for m in session.members.values()
             if m is not member and m.role not in member.told_endpoints
         ]
-        if not news:
-            return
         peers = {m.role.value: PeerDescriptor(m.public_key, m.endpoint) for m in news}
         member.told_endpoints.update(m.role for m in news)
         await self._send(member, SessionPeers(session_id=session.session_id, peers=peers))
@@ -630,8 +634,8 @@ class SessionManager:
         self._sessions.pop(session.session_id, None)
         self._registry.release(session.robot_id, session.session_id)
         for member in session.members.values():
-            if member.connection.session_id == session.session_id:
-                member.connection.session_id = None
+            # A connection is a member of one session at a time: of this one, until here.
+            member.connection.session_id = None
         if session.player is not None:
             # The process may take a moment to exit, so it counts against capacity until
             # it is gone.
