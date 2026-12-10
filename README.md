@@ -1,6 +1,6 @@
 # Triangle Data Channel
 
-A real time data channel between a Robot, a cloud side Player and a User. The cloud service sets up each session over a control plane. From then on the three members publish and subscribe to each other directly over an encrypted pub/sub triangle, and the robot stops by itself whenever its operator goes quiet.
+A real time data channel between a Robot, a cloud side Player and a User. The cloud service sets up each session over a control plane. From then on the three members publish and subscribe to each other directly over an encrypted pub/sub triangle, and the robot stops by itself whenever the operator's program goes silent.
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. Windows needs a third, `tornado`, which gives pyzmq its asyncio support there. `requirements.txt` handles it.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
@@ -73,7 +73,7 @@ The Player has no terminal of its own. The Cloud Service spawns it, so its lines
 
 Operator commands inside `connect`:
 
-- `forward`, `backward`, `left`, `right`, each with an optional speed in (0, 1].
+- `forward`, `backward`, `left`, `right`, each with an optional speed in (0, 1]. A motion holds until the next command or `stop`, because the CLI renews its lease every second.
 - `stop` stops the robot and waits until the robot reports that it executed this stop. If no confirmation arrives within 3 s, it prints `STOP NOT CONFIRMED` and the time the motion lease can still run. Extra words are ignored, so `stop now` stops.
 - `say <text>` publishes a note on the status topic. The Player and the Robot print it.
 - `status` shows the robot state, the operator's current intent and the six directed links.
@@ -370,7 +370,7 @@ sequenceDiagram
 - **Fencing epoch**: the robot publishes an epoch and raises it on every safety stop. A motion command must carry the current epoch, so a `forward` that sat in a buffer during a stop is rejected when it arrives. The robot never resumes by itself.
 - **Watchdog thread**: lease expiry runs on a thread inside `MotionGuard`, independent of the event loop. A frozen robot process still stops its motors.
 - **Stop is special**: it needs no lease and no epoch, no field of its payload can cause a rejection, and the client repeats it until the robot reports that it executed one of these stop commands and stands still. An `idle` status alone confirms nothing, because the robot may have sent it before the motion began. If the robot does not confirm within 3 s the CLI says so. A motion without a confirmed stop is remembered: when the operator leaves or presses Ctrl+C, the client sends a stop once more, and the CLI exits with code 4 if that one stays unconfirmed too.
-- **A failed stop is never reported as a stop**: if the motor driver raises during a stop, the robot reports `moving` with `fault: stop_failed` and calls the driver again every 50 ms until it succeeds. A robot program that shuts down keeps calling the driver for 2 s more. If the driver never confirms, the program says that the motors may still be running and exits with code 4.
+- **A failed stop is never reported as a stop**: if the motor driver raises during a stop, the robot reports `moving` with `fault: stop_failed` and calls the driver again every 50 ms until it succeeds. Until then the status keeps the command and motor values of the last motion, because the wheels may still run them. A robot program that shuts down keeps calling the driver for 2 s more. If the driver never confirms, the program says that the motors may still be running and exits with code 4.
 - **The robot owns the upper limit of the lease**: it refuses a session whose `command_ttl` is longer than its own `--max-command-ttl` (10 s).
 
 What triggers a safety stop: the lease expires, the User goes silent or says goodbye, the Cloud Service closes the session, the control connection drops, the driver raises an error, or the robot program shuts down. The worst case from the operator's last command to stopped motors is `command_ttl` plus one watchdog tick of 50 ms. The common cases are much faster, because a closed operator process is reported by the Cloud Service at once.
@@ -392,14 +392,14 @@ Resource rules:
 - Every component that holds resources has an idempotent `close()`. Background loops belong to a `TaskSet` that cancels and awaits them. A cleanup that has begun runs to its end even when its caller is cancelled, so a Ctrl+C in the middle of a session setup still releases every socket, thread and Player process.
 - Every setup step has a timeout. A robot is reserved before the first `await` of setup, so two simultaneous connects cannot both win, and teardown releases the reservation before it notifies anyone.
 - Each pub/sub node owns its ZeroMQ context and binds an ephemeral port, so sessions never collide on ports and a closed session returns its sockets and threads. A test opens and closes sessions in a loop and compares thread counts.
-- Sessions, and so Player processes, are capped by `--max-sessions`. Connections are capped by `--max-connections`. Queues are capped at 100 messages per link and messages at 64 KiB. At start the Cloud Service raises its limit on open files to what the two caps need. If the operating system refuses, it warns and names the hard limit that has to rise. macOS gives a process 256.
+- Sessions, and so Player processes, are capped by `--max-sessions`. Robots and users are capped by `--max-connections`, and all connections together, Players and unidentified ones included, by the sum of the two caps. Queues are capped at 100 messages per link. A control message and a data plane frame are capped at 64 KiB each. At start the Cloud Service raises its limit on open files to what the two caps need. If the operating system refuses, it warns and names the hard limit that has to rise. macOS gives a process 256.
 - The Player's lifeline is its stdin, a pipe that carries no data. Closing it is the graceful stop signal, and it works the same on Windows and Linux. `terminate` and `kill` follow after timeouts.
 
 ## Security
 
 - **Data plane**: every link is encrypted and mutually authenticated with CurveZMQ. Each process creates its key pair at start, and secret keys never leave the process. A node accepts exactly the two peer keys of its session, and a subscriber pins the publisher's key.
 - **Control plane authentication**: each robot and user has its own token. The server refuses to start without a secret of at least 32 characters unless `--dev` is given. `--dev` is accepted only on a loopback address and never together with a secret.
-- **Control plane transport**: TLS with `--tls-cert` and `--tls-key`. The server refuses to listen on a non loopback address without TLS unless `--allow-insecure` is given. Under the same rule a robot or a user refuses to send its token over `ws://` to another machine.
+- **Control plane transport**: TLS with `--tls-cert` and `--tls-key`. The server refuses to listen on a non loopback address without TLS unless `--allow-insecure` is given. Under the same rule a robot or a user refuses `ws://` to another machine, with or without a token, and `--tls-ca` with a `ws://` URL is a configuration error.
 - **Browsers**: the server refuses every WebSocket handshake that carries an `Origin` header, so a web page in an operator's browser cannot open the control channel.
 - **Player authentication**: a random one time token per session, passed through the Player's environment and removed from it once read. Of the Cloud Service's own `MESH_*` variables only the three Player settings pass. The launcher adds the Player's own configuration and its token, so the server secret never reaches a Player.
 - **Authorization**: the topic matrix is checked on receive, together with the unforgeable sender of each link. A user can only end its own session. Messages are checked against the sender's role.
@@ -444,8 +444,8 @@ Stated limits: the three members of a session can read all of that session's tra
 
 Next steps for a real fleet:
 
-- Run Players as containers behind the `PlayerLauncher` interface. They already dial back over the network, so the protocol does not change.
-- Keep the registry in a shared store with TTL leases, so several Cloud Service replicas can serve it.
+- Run Players as containers behind the `PlayerLauncher` interface. They already dial back over the network, so the protocol does not change. A Player stops when its stdin reaches end of file, so a container launcher keeps a pipe open to the container's stdin, as `docker run -i` does, or gives the Player another lifeline.
+- Keep the registry and the sessions in a shared store with TTL leases, so several Cloud Service replicas can serve them. A robot and its operator can then connect to different replicas, so the replicas also need a message bus between them, and each replica gives its Players its own dial-back URL.
 - Add a read only observer role for several users on one robot. Motion stays with one operator.
 - NAT traversal: let Robot and User dial out to the Player for the two cloud edges, and use an overlay network or a relay for the Robot to User edge. See [docs/DESIGN.md](docs/DESIGN.md) section 14.
 
@@ -505,7 +505,7 @@ python -m pytest --cov                # with coverage
 
 Three layers:
 
-- **Unit tests, no sockets**: the topic matrix, the protocol codec, the registry and the motion guard on fake clocks, the session state machine, the Player's classifier, the user client and CLI, the shutdown rules. One contract suite runs against both transport implementations.
+- **Unit tests, no sockets**: the topic matrix, the protocol codec, the registry and the motion guard on fake clocks, the session state machine, the Player's classifier, the user client and CLI, the shutdown rules. One contract suite runs against both transport implementations. The in memory transport leaves out endpoint checks and reconnects, and queues up to 1000 messages per link.
 - **System tests in one process**: the real `CloudServer`, `RobotAgent`, `UserClient` and Player runtime wired together with in memory channels. They cover the demo scenario and the failure cases (unknown robot, busy robot, spawn failure, each member vanishing, cloud shutdown) in milliseconds and without flakiness.
 - **Integration tests with real sockets and processes**: CURVE authorization on real ZeroMQ sockets, the full triangle with a real Player process, a killed Player, spawn failures, cloud shutdown with an orphan check, repeated sessions with a thread leak check, two sessions at once, TLS with tokens, a short pass of the benchmark program, and the three command line programs driven as a user would drive them, including a killed cloud service.
 
@@ -535,7 +535,7 @@ The assignment leaves these open. Each one is also stated in the code where it a
 - A motion command carries an `epoch` next to `command`. `{"command": "stop"}` travels exactly as the assignment shows it.
 - "Print all data it receives" means one log line per received message. The Player's lines appear on the output of the Cloud Service that spawned it.
 - One operator per robot at a time.
-- All three hosts can reach each other's advertised addresses: one machine, a LAN or a VPN. Hosts are names or IPv4 addresses.
+- All three hosts can reach each other's advertised addresses: one machine, a LAN or a VPN. Hosts are names or IPv4 addresses. A wildcard bind host (`0.0.0.0`, `::`, `*` or empty) binds every IPv4 interface and needs an advertise host. All three programs check their hosts at startup.
 - The evaluation table of the assignment asks for a README "with all the 5 points mentioned above". I read that as the five functional requirements and the five bonus topics. Both lists are answered under [Requirement traceability](#requirement-traceability).
 
 ## Limits and next steps

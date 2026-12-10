@@ -284,7 +284,7 @@ Cloud to Robot:
 Cloud to User:
 
 - `welcome {user_id}`
-- `robot_list {req_id, robots[]}`
+- `robot_list {req_id, robots[], omitted}`: `omitted` counts the robots left out to keep the message within 64 KiB.
 - `disconnected {req_id, session_id}`
 
 Cloud to session member:
@@ -306,9 +306,9 @@ Rules:
 - An advertised endpoint must match `tcp://<host>:<port>` with a concrete host and a port from 1 to 65535. The Cloud Service rejects anything else, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback or link local address is accepted only when every member of the session has its control connection over loopback. Otherwise such an address would point a peer on another host at a port on its own host.
 - The Cloud Service never blocks a connection's reader on session setup. Setup runs as its own task.
 - `disconnect_robot` ends an active session that belongs to the calling connection. An unknown session and another user's session get the same answer, `SESSION_NOT_FOUND`. During setup the answer is `BAD_REQUEST`: a user cancels a setup by closing its connection.
-- A control message is at most 64 KiB and nests at most 32 levels deep. Client and server both enforce it. The JSON parser's own depth limit follows the C stack: on Linux and macOS, Python 3.14 parses 20 000 levels, and on Windows it stops much earlier. The explicit limit gives every platform the same rule.
+- A control message is at most 64 KiB and nests at most 32 levels deep. Client and server both enforce it on what they receive, and the Cloud Service also on what it sends: a robot list that would not fit is cut, and any other reply that would not fit becomes an `INTERNAL_ERROR`. The JSON parser's own depth limit follows the C stack: on Linux and macOS, Python 3.14 parses 20 000 levels, and on Windows it stops much earlier. The explicit limit gives every platform the same rule. The mesh applies the same depth limit to the header and the payload of a topic message.
 - Eight malformed messages in a row close the connection.
-- A connection beyond `max_connections` is refused with `CAPACITY_EXCEEDED` and WebSocket close code 1013.
+- A robot or a user beyond `max_connections` is refused with `CAPACITY_EXCEEDED` and WebSocket close code 1013. Players do not count against it, because `max_sessions` bounds them. All connections together, unidentified ones included, are capped at `max_connections + max_sessions` in the same way.
 - A WebSocket handshake that carries an `Origin` header is refused with HTTP status 403 (section 10).
 - Once shutdown has begun, `connect_robot` is answered with `SERVER_SHUTDOWN`.
 
@@ -382,6 +382,7 @@ Pub/sub here is best effort and favors fresh data.
 - A subscriber that is disconnected misses messages. Nothing is replayed when it returns.
 - On a live connection ZeroMQ and TCP buffer briefly. Queues are capped at 100 messages per link (`ZMQ_SNDHWM`, `ZMQ_RCVHWM`). `ZMQ_MAXMSGSIZE` caps inbound frames. A SUB socket accepts 64 KiB plus a margin of 256 bytes for the encryption overhead. A PUB socket accepts 1024 bytes, which is enough for a subscription and the CURVE handshake.
 - A publisher refuses to send a frame above 64 KiB and raises `MessageTooLarge`. libzmq drops the whole connection of a peer that sends an oversized frame, so the sender checks first. The receiver's limit stays as the defense against a hostile peer. The Player's answer to a sample is a few bytes longer than the sample. When that takes it past the limit, the Player skips the sample with one warning and keeps serving.
+- The 64 KiB limit holds per frame. libzmq delivers a multipart message only when all its frames have arrived, so a member that bypasses its publisher can make a peer buffer one message of many frames, which the node then drops. Only the three keys of the session can connect, so this takes a member that misbehaves on purpose.
 - ZMTP heartbeats (0.5 s interval, 1.5 s timeout) detect half open TCP connections, so a silent link is torn down and redialed.
 
 Buffered data can still arrive late. Late sensor data is harmless. Late motion commands are handled by the lease and the fencing epoch in section 7, which do not depend on synchronized clocks.
@@ -492,7 +493,7 @@ sequenceDiagram
 
 `MotionGuard` is the only code that sends commands to the driver. The Robot agent only closes a driver it created itself, after the guard has closed. Lease expiry is enforced by a small thread inside it, independent of the asyncio loop. If the Robot's event loop freezes while the motors are running, renewals stop being processed and the thread stops the motors at the deadline.
 
-A stop that the driver did not carry out is never reported as a stop. The guard keeps the stop pending, reports `state: moving` with `fault: stop_failed`, rejects motion commands, and calls the driver again on every watchdog tick until the call succeeds. The operator's `stop` gets no false confirmation in the meantime.
+A stop that the driver did not carry out is never reported as a stop. The guard keeps the stop pending, reports `state: moving` with `fault: stop_failed`, rejects motion commands, and calls the driver again on every watchdog tick until the call succeeds. Until then the status keeps the command and motor values of the last motion, because the wheels may still run them. The operator's `stop` gets no false confirmation in the meantime.
 
 The same holds when the Robot program shuts down. The watchdog thread ends with the guard, so `close()` itself keeps calling the driver on every tick, for 2 s. If the driver never confirms, the guard logs that the motors may still be running and the program exits with code 4, so a supervisor or a script can tell this exit from a clean one. The rest of the shutdown fits in the time a service manager allows (Docker: 10 s). Closing a control connection waits at most 1 s for the other side's half of the closing handshake, where the WebSocket library would wait 10 s. The guard's close runs in a task of its own, so cancelling the task that runs the Robot does not drop it.
 
@@ -592,7 +593,7 @@ Invariants in the Cloud Service:
 - Long running background loops belong to a `TaskSet`, which cancels and awaits them on close and logs unexpected exceptions. A one shot task, such as a session's setup or a Player launch, is awaited or cancelled by the code that created it.
 - Each `PubSubNode` owns one ZeroMQ context. Close order: publish `state: offline`, cancel receive tasks, close sockets (the PUB socket lingers up to 100 ms so the goodbye is flushed), stop the authenticator thread, destroy the context.
 - Nodes bind ephemeral ports chosen by the OS, so sessions never collide on ports.
-- Sessions, and therefore Player processes, are capped by `max_sessions`. A Player that is still exiting counts against the cap. Connections are capped by `max_connections`.
+- Sessions, and therefore Player processes, are capped by `max_sessions`. A Player that is still exiting counts against the cap. Robots and users are capped by `max_connections`, and all connections together by the sum of the two caps.
 - Open files: a pub/sub node holds about twenty, and libzmq aborts the process when it cannot open one. macOS starts a process with a limit of 256. The Cloud Service raises its limit at start to what `max_connections` and `max_sessions` need and warns if it cannot. The benchmark, which keeps two nodes per session in one process, does the same and refuses to run when the limit stays too low (`common/limits.py`).
 
 ### 9.1 Shutdown rules
@@ -658,14 +659,14 @@ Threats covered:
 - **A session member publishing outside its role**: the receive side topic check combined with per link attribution.
 - **Unauthenticated control clients**: every robot and user has its own token, derived as `HMAC-SHA256(secret, "role:id")`. The Cloud Service stores one secret and no token table. A robot's token cannot register another robot's id. Tokens are read from the environment, never from the command line. The secret must have at least 32 characters, and `python -m cloud_service.tokens secret` prints a new random one. The server refuses to start without a secret unless `--dev` is given.
 - **A development server that is reachable by accident**: `--dev` turns authentication off. The server accepts it only on a loopback listener and never together with a secret, so one stray flag cannot remove the authentication of a production configuration.
-- **A token sent in clear text**: a robot or a user refuses to send its token over `ws://` to another machine unless `--allow-insecure` is given. The same rule covers the URL a Player dials back to: the Cloud Service checks it before it starts a Player, and the Player checks it again at its own start.
+- **A token sent in clear text**: a robot or a user refuses `ws://` to another machine unless `--allow-insecure` is given, with or without a token. The same rule covers the URL a Player dials back to: the Cloud Service checks it before it starts a Player, and the Player checks it again at its own start.
 - **A web page that opens the control channel** (cross site WebSocket hijacking): the server refuses every WebSocket handshake that carries an `Origin` header. Browsers always send one. The three programs never do.
 - **Player impersonation**: each Player gets a random one time token through its environment, bound to its session. The token is accepted once, and only while that session is in setup. The Player removes it from its environment after reading it. Of all `MESH_*` variables of the Cloud Service only the three Player settings pass. The launcher adds the Player's own configuration and its token. The server secret, client tokens and `MESH_DEV` never reach it. Variables of other programs pass through unchanged: keeping those from a Player takes a separate account or a container.
-- **Control plane MITM**: the server accepts `--tls-cert` and `--tls-key`, clients accept `wss://` URLs and `--tls-ca`. The server refuses to bind a non loopback address without TLS unless `--allow-insecure` is given.
+- **Control plane MITM**: the server accepts `--tls-cert` and `--tls-key`, clients accept `wss://` URLs and `--tls-ca`. The server refuses to bind a non loopback address without TLS unless `--allow-insecure` is given. `--tls-ca` with a `ws://` URL is a configuration error, so the Cloud Service refuses its own `--tls-ca` at startup when its Players would dial back over `ws://`. A robot, a user and a Player dial a loopback URL directly. For other hosts they honour the proxy settings of the environment, `NO_PROXY` included.
 - **Topic injection**: `robot_id` and `user_id` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`.
 - **Dial target injection**: advertised endpoints are validated (section 5). Loopback and link local addresses are accepted only when all three members connect from the Cloud Service's own host. A name counts as loopback, in any letter case, when common hosts files map it there (`localhost`, `localhost.localdomain`, `localhost4`, `localhost4.localdomain4`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`) or when it lies below `.localhost` or `.localhost.localdomain`. An IPv4 mapped IPv6 peer address is judged by the IPv4 address inside it. No address in `0.0.0.0/8` is accepted from anyone. Other host names are not resolved, so the rule covers literal addresses and these reserved names.
 - **Numbers that are no numbers**: a float in a control message must be finite. `NaN`, `Infinity` and an integer too large for a float are answered with `BAD_REQUEST`. A review found that a number of 400 digits ended the handler of its connection with an `OverflowError` before this rule existed.
-- **Forged log lines and terminal escape sequences**: text that came from a peer (an id, a note, an error message, a failure reason) is written on one line with its control characters escaped, in every log and on the operator's terminal. A failure reason that the Cloud Service relays to other members is cut to 300 characters, counted after the escaping. Everything else is bounded by the 64 KiB limit of a message, which counts UTF-8 bytes.
+- **Forged log lines and terminal escape sequences**: text that came from a peer (an id, a note, an error message, a failure reason) is written on one line with its control characters escaped, in every log and on the operator's terminal. A failure reason that the Cloud Service relays to other members is cut to 300 characters, counted after the escaping. A value from a peer that an error message quotes is cut to its first 40 characters. Everything else is bounded by the 64 KiB limit of a message, which counts UTF-8 bytes.
 - **Secrets in logs**: the secret and every token are excluded from `repr`, so a logged configuration object or message cannot reveal them.
 - **Acting on another user's session**: `disconnect_robot` is honored only from the connection that owns the session.
 
@@ -682,7 +683,7 @@ Boundaries stated plainly:
 - The control plane is one asyncio process. It holds one idle WebSocket per robot and user and handles a few messages per second per robot.
 - The data plane is peer to peer, so adding sessions adds no load to the Cloud Service. Each session costs six TCP connections in total.
 - Player processes are the main cost. Their number equals the number of active sessions and is bounded by `max_sessions`.
-- Next steps for a real fleet: run Players as containers behind the same `PlayerLauncher` interface (they already dial back to the control plane over the network), keep the registry in a shared store with TTL leases so several Cloud Service replicas can serve it, and add read only observer roles for multi user sessions.
+- Next steps for a real fleet: run Players as containers behind the same `PlayerLauncher` interface, keep the registry and the sessions in a shared store with TTL leases so several Cloud Service replicas can serve them, and add read only observer roles for multi user sessions. Players already dial back to the control plane over the network. A container still needs a lifeline: the launcher keeps a pipe open to the container's stdin, as `docker run -i` does, or gives the Player another one. With several replicas, a robot and its operator can connect to different replicas, so the replicas need a message bus between them, and each replica gives its Players its own dial-back URL.
 
 ## 12. Decisions
 
@@ -714,7 +715,7 @@ Boundaries stated plainly:
 - `state` in the sensor payload is a scalar reading. The simulator defaults to a constant `25.5` and accepts noise. The Player classifies it against two thresholds into `normal`, `warning` or `critical`, and a reading that is missing or no finite number into `invalid`.
 - Motion commands carry an `epoch` field next to `command`. `{"command": "stop"}` is sent exactly as the brief shows it.
 - Each entity prints received data through its logger. The Player's lines appear in the Cloud Service terminal with a `player` prefix.
-- Advertised hosts are hostnames or IPv4 addresses. IPv6 literals are rejected because the data plane sockets are not configured for IPv6.
+- Advertised hosts are hostnames or IPv4 addresses. IPv6 literals are rejected because the data plane sockets are not configured for IPv6. The Robot, the User and the Cloud Service check their data plane hosts at startup: an IPv6 bind address is refused, and a wildcard bind address (`0.0.0.0`, `::`, `*` or the empty string) binds every IPv4 interface and needs an advertise host.
 - All three hosts can reach each other's advertised addresses. This holds on one machine, a LAN or a VPN.
 - "The 5 points mentioned above" in the evaluation table is read as both the five functional requirements and the five bonus topics. The README addresses each list explicitly.
 
@@ -730,7 +731,7 @@ Boundaries stated plainly:
 
 Tests, in three layers:
 
-- **Unit, no sockets**: topic matrix, protocol codec, registry with a fake clock, session state machine, Player classifier, command parsing, `MotionGuard` with a fake clock, mesh logic on the in memory transport, configuration rules, the lifeline watcher, the shutdown rules of section 9.1, the benchmark's arithmetic. One contract suite runs against both transport implementations.
+- **Unit, no sockets**: topic matrix, protocol codec, registry with a fake clock, session state machine, Player classifier, command parsing, `MotionGuard` with a fake clock, mesh logic on the in memory transport, configuration rules, the lifeline watcher, the shutdown rules of section 9.1, the benchmark's arithmetic. One contract suite runs against both transport implementations. The in memory transport leaves out endpoint checks and reconnects, and queues up to 1000 messages per link.
 - **System, in one process**: the real `CloudServer`, `RobotAgent`, `UserClient` and Player runtime wired with in memory channels and transport. Fast and deterministic, used for most failure cases: unknown robot, busy robot, spawn failure, each member vanishing, a Player crash, cloud shutdown.
 - **Integration, real sockets and processes**: ZeroMQ nodes with CURVE (authorized, missing from the allowlist, wrong server key, no CURVE at all, an oversized frame, thread release on close, a cancelled close that still frees its port and threads), the full triangle with a real Player subprocess, Player spawn failures, a killed Player, cloud shutdown with an orphan check, repeated connect and disconnect with a thread leak check, concurrent sessions, a robot that registers again after a cloud restart, TLS with tokens, a handshake with an `Origin` header. The command line tests start the three programs as a person would, run `demo.py`, run a short pass of the benchmark program, and kill the Cloud Service in the middle of a session.
 

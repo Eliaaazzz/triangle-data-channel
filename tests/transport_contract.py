@@ -1,7 +1,9 @@
 """Behavior every ``PubSubNode`` implementation must have.
 
-The in memory transport and the ZeroMQ transport both run this suite, so tests written
-against the in memory one say something true about the real one.
+The in memory transport and the ZeroMQ transport both run this suite, so for the behavior
+it checks, tests written against the in memory one say something true about the real one.
+The in memory transport leaves out endpoint checks and reconnects, and queues up to 1000
+messages per link where ZeroMQ queues 100.
 """
 
 from __future__ import annotations
