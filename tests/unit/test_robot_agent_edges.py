@@ -250,6 +250,22 @@ async def test_a_heartbeat_timeout_while_a_session_ends_ends_the_reading_and_the
         assert harness.connect_attempts == 2
 
 
+async def test_a_heartbeat_that_wakes_during_the_shutdown_ends_and_closes_the_connection() -> None:
+    gate = asyncio.Event()
+    async with robot_whose_nodes_close_at(gate, lambda: 0.0) as (agent, harness, transport):
+        cloud = await registered(agent, harness)
+        await harness.open_session(cloud, public_key=agent.public_key)
+        # The shutdown ends the registration at once and then waits for the session's node.
+        closing = asyncio.create_task(agent.close())
+        await asyncio.wait_for(transport.closing.wait(), WAIT)
+        # The heartbeat wakes within one interval, finds the robot unregistered and closes the
+        # connection itself. Without that check it would beat until the teardown cancels it.
+        await asyncio.wait_for(cloud.closed.wait(), WAIT)
+        assert not closing.done()  # the node is still closing
+        gate.set()
+        await asyncio.wait_for(closing, CLOSE_WAIT)
+
+
 # ----------------------------------------------------------------------------- sessions
 
 
