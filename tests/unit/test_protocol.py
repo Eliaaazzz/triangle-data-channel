@@ -277,6 +277,12 @@ def test_null_is_refused_for_a_union_that_does_not_include_it() -> None:
         protocol._coerce(None, int | str, "field")
 
 
+def test_a_field_of_a_type_the_codec_does_not_know_is_refused_with_its_path() -> None:
+    # No message has such a field today. A new message with one fails at its first decode.
+    with pytest.raises(ProtocolError, match=r"^field: unsupported field type <class 'bytes'>$"):
+        protocol._coerce("abc", bytes, "field")
+
+
 def test_a_second_class_for_a_registered_type_is_refused_and_the_first_one_stays() -> None:
     @dataclass(frozen=True)
     class Impostor(protocol.Message):

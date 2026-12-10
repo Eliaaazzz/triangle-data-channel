@@ -392,7 +392,7 @@ def _coerce(value: Any, expected: Any, path: str) -> Any:
         except ValueError as exc:
             shown = _shown(value)
             raise ProtocolError(f"{path}: {shown} is not a valid {expected.__name__}") from exc
-    raise ProtocolError(f"{path}: unsupported field type {expected!r}")  # pragma: no cover
+    raise ProtocolError(f"{path}: unsupported field type {expected!r}")
 
 
 # --------------------------------------------------------------------------- endpoints
