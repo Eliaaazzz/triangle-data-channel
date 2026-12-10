@@ -111,7 +111,8 @@ class Cloud:
             },
         )
 
-    async def run_to_mesh_ready(self) -> None:
+    async def handshake(self) -> None:
+        """Send every offer and every list of peers, in the order of the cloud service."""
         m = self.members
         await m[P].participant.handle(self.offer(P))
         await m[R].participant.handle(self.offer(R, known=[P]))
@@ -119,7 +120,10 @@ class Cloud:
         await m[P].participant.handle(self.peers(P, [R, U]))
         await m[R].participant.handle(self.peers(R, [U]))
         await m[U].participant.handle(self.peers(U, [R]))
-        for member in m.values():
+
+    async def run_to_mesh_ready(self) -> None:
+        await self.handshake()
+        for member in self.members.values():
             await eventually(
                 lambda member=member: member.sent_of(MeshReady) != [],
                 what=f"{member.role.value} reports mesh_ready",
@@ -315,6 +319,32 @@ async def test_losing_a_peer_before_activation_withdraws_readiness(cloud: Cloud)
     failure = robot.sent_of(SessionFailed)[0]
     assert failure.session_id == SESSION_ID
     assert "user" in failure.reason
+
+
+async def test_a_peer_lost_before_mesh_ready_left_is_reported_in_its_place(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The mesh became ready, and the task that reports it has not run yet. A peer that drops
+    # in that moment must not be followed by a mesh_ready for links that are gone.
+    report = asyncio.Event()
+    wait_ready = MeshSession.wait_ready
+
+    async def ready_then_held(session: MeshSession, timeout: float | None = None) -> None:
+        await wait_ready(session, timeout)
+        await report.wait()
+
+    monkeypatch.setattr(MeshSession, "wait_ready", ready_then_held)
+    robot, user = cloud.members[R], cloud.members[U]
+    await cloud.handshake()
+    session = robot.participant.session
+    assert session is not None
+    await eventually(lambda: session.ready, what="the robot's mesh is ready")
+    await user.participant.close()  # the user says goodbye on the mesh
+    await eventually(lambda: not session.peer_alive(U), what="the robot noticed the loss")
+    report.set()
+    await eventually(lambda: len(robot.sent) == 2, what="the robot's report")
+    assert [type(m) for m in robot.sent] == [SessionReady, SessionFailed]
+    assert "user" in robot.sent[1].reason
 
 
 async def test_losing_a_peer_after_activation_is_left_to_the_entity(cloud: Cloud) -> None:

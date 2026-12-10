@@ -5,7 +5,8 @@ Robot, User and Player all run the same four steps, driven by control plane mess
 1. ``session_offer``: start a pub/sub server whose allowlist is the two peer keys, report
    its endpoint with ``session_ready``, and dial any peer whose endpoint is already known.
 2. ``session_peers``: dial the remaining peers.
-3. When the mesh is verified end to end, report ``mesh_ready``.
+3. When the mesh is verified end to end, report ``mesh_ready``. A peer lost from then until
+   ``session_active`` is reported with ``session_failed``.
 4. ``session_active`` arms the member. ``session_closed`` tears the session down.
 
 Each entity plugs in its own behavior through three hooks and otherwise shares this code.
@@ -87,6 +88,8 @@ class MeshParticipant:
         self._ready_task: asyncio.Task[None] | None = None
         self._notices: set[asyncio.Task[None]] = set()
         self._ready_reported = False
+        # The first peer lost after the mesh became ready and before mesh_ready left.
+        self._lost_before_report: Role | None = None
         self._active = False
 
     @property
@@ -139,6 +142,7 @@ class MeshParticipant:
 
         self._session = session
         self._ready_reported = False
+        self._lost_before_report = None
         self._active = False
         try:
             if self._configure is not None:
@@ -253,19 +257,28 @@ class MeshParticipant:
 
     async def _report_ready(self, session: MeshSession) -> None:
         await session.wait_ready()
-        if self._session is session:
-            self._ready_reported = True
-            await self._send(MeshReady(session_id=session.session_id))
+        if self._session is not session:
+            return
+        lost = self._lost_before_report
+        if lost is not None:
+            # A peer dropped after the mesh became ready and before this report could leave.
+            await self._send(_lost_notice(session, lost))
+            return
+        self._ready_reported = True
+        await self._send(MeshReady(session_id=session.session_id))
 
     def _on_peer_lost(self, role: Role) -> None:
         # Readiness reported to the cloud is withdrawn if a peer drops before activation
-        # (docs/DESIGN.md section 4.4).
+        # (docs/DESIGN.md section 4.4). A loss before the mesh is ready only delays readiness.
         session = self._session
-        if session is None or self._active or not self._ready_reported:
+        if session is None or self._active or not session.ready:
             return
-        notice = SessionFailed(
-            session_id=session.session_id, reason=f"lost {role.value} before activation"
-        )
+        if not self._ready_reported:
+            # The report has not left yet. It says session_failed in place of mesh_ready.
+            if self._lost_before_report is None:
+                self._lost_before_report = role
+            return
+        notice = _lost_notice(session, role)
         task = asyncio.create_task(self._send_quietly(notice), name="withdraw-readiness")
         self._notices.add(task)
         task.add_done_callback(self._notices.discard)
@@ -305,6 +318,7 @@ class MeshParticipant:
         session, self._session = self._session, None
         self._active = False
         self._ready_reported = False
+        self._lost_before_report = None
         ready_task, self._ready_task = self._ready_task, None
         # Nothing of a session runs, or writes to the cloud service, once it has ended: the
         # task that reports readiness, and a notice that withdraws it.
@@ -316,6 +330,12 @@ class MeshParticipant:
         finally:
             if session is not None:
                 await session.close()
+
+
+def _lost_notice(session: MeshSession, role: Role) -> SessionFailed:
+    return SessionFailed(
+        session_id=session.session_id, reason=f"lost {role.value} before activation"
+    )
 
 
 async def _maybe_await(hook: Callable[..., Any] | None, *args: Any) -> None:
