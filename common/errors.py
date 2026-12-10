@@ -69,6 +69,9 @@ class CloudError(MeshError):
     """The cloud service answered a request with an ``error`` message."""
 
     def __init__(self, code: str, message: str) -> None:
+        # The wire code. From Python 3.11 an f-string shows a member of ``ErrorCode`` as
+        # ``ErrorCode.NAME``.
+        code = str(getattr(code, "value", code))
         super().__init__(f"{code}: {message}")
-        self.code = str(getattr(code, "value", code))
+        self.code = code
         self.message = message

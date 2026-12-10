@@ -283,8 +283,10 @@ class CloudServer:
     async def _reject(
         self, connection: Connection, code: str, message: str, close_code: int = CLOSE_POLICY
     ) -> None:
+        # The wire code. ``%s`` shows a member of ``ErrorCode`` as ``ErrorCode.NAME``.
+        code = str(getattr(code, "value", code))
         _logger.warning("%s rejected: %s: %s", connection.channel.remote, code, message)
-        error = Error(code=str(getattr(code, "value", code)), message=message)
+        error = Error(code=code, message=message)
         await connection.try_send(error, self._config.member_send_timeout)
         await connection.close(close_code, error.code)
 
