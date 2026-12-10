@@ -12,11 +12,15 @@ import ipaddress
 import math
 import os
 import textwrap
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Generic, TypeVar
 from urllib.parse import urlsplit
 
 from common.errors import ConfigError
+
+T = TypeVar("T")
+D = TypeVar("D")
 
 ENV_PREFIX = "MESH_"
 
@@ -32,42 +36,62 @@ _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 
 
+@dataclass(frozen=True)
+class Kind(Generic[T]):
+    """How the text of a variable becomes a value."""
+
+    # Raises ValueError or ConfigError for a text it cannot read.
+    parse: Callable[[str], T]
+    # Ends the sentence "MESH_<NAME> must be ...", which reports such a text.
+    expected: str
+
+
+def _boolean(text: str) -> bool:
+    lowered = text.strip().lower()
+    if lowered in _TRUE:
+        return True
+    if lowered in _FALSE:
+        return False
+    raise ValueError(f"no boolean: {text!r}")
+
+
+TEXT = Kind(str, "text")
+INTEGER = Kind(int, "an integer")
+NUMBER = Kind(float, "a number")
+# 1, true, yes and on, or 0, false, no and off, in any case.
+BOOLEAN = Kind(_boolean, "a boolean")
+
+
 def env_str(name: str, default: str | None = None) -> str | None:
     """Read ``MESH_<name>``. Empty values count as unset."""
     value = os.environ.get(ENV_PREFIX + name)
     return value if value else default
 
 
-def env_float(name: str, default: float) -> float:
+def read_env(name: str, kind: Kind[T], default: D) -> T | D:
+    """``MESH_<name>`` read as ``kind``, or ``default`` if the variable is unset or empty.
+
+    A text that ``kind`` cannot read raises ``ConfigError``, which names the variable.
+    """
     raw = env_str(name)
     if raw is None:
         return default
     try:
-        return float(raw)
-    except ValueError as exc:
-        raise ConfigError(f"{ENV_PREFIX}{name} must be a number, got {raw!r}") from exc
+        return kind.parse(raw)
+    except (ValueError, ConfigError) as exc:
+        raise ConfigError(f"{ENV_PREFIX}{name} must be {kind.expected}, got {raw!r}") from exc
+
+
+def env_float(name: str, default: float) -> float:
+    return read_env(name, NUMBER, default)
 
 
 def env_int(name: str, default: int) -> int:
-    raw = env_str(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ConfigError(f"{ENV_PREFIX}{name} must be an integer, got {raw!r}") from exc
+    return read_env(name, INTEGER, default)
 
 
 def env_bool(name: str, default: bool) -> bool:
-    raw = env_str(name)
-    if raw is None:
-        return default
-    lowered = raw.strip().lower()
-    if lowered in _TRUE:
-        return True
-    if lowered in _FALSE:
-        return False
-    raise ConfigError(f"{ENV_PREFIX}{name} must be a boolean, got {raw!r}")
+    return read_env(name, BOOLEAN, default)
 
 
 def environment_help(settings: Mapping[str, str]) -> str:
