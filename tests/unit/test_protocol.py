@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import json
+from dataclasses import dataclass
 
 import pytest
 
@@ -243,6 +244,48 @@ def test_a_float_in_a_nested_value_is_checked_too() -> None:
     )
     with pytest.raises(ProtocolError, match="last_seen_age"):
         decode(raw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "error"),
+    [
+        (
+            '{"type":"robot_list","req_id":"1","robots":[{"robot_id":"r","status":"online",'
+            '"busy":"yes","operator":null,"last_seen_age":1}]}',
+            "robot_list.robots[0].busy: expected boolean",
+        ),
+        (
+            '{"type":"registered","robot_id":"r","heartbeat_interval":"1","heartbeat_timeout":3}',
+            "registered.heartbeat_interval: expected number",
+        ),
+        (
+            '{"type":"registered","robot_id":"r","heartbeat_interval":true,"heartbeat_timeout":3}',
+            "registered.heartbeat_interval: expected number",
+        ),
+    ],
+    ids=["text for a boolean", "text for a number", "boolean for a number"],
+)
+def test_a_value_of_the_wrong_type_is_refused_with_the_path_of_its_field(
+    raw: str, error: str
+) -> None:
+    assert _decode_error(raw) == error
+
+
+def test_null_is_refused_for_a_union_that_does_not_include_it() -> None:
+    # Every union in today's messages includes null. The codec refuses null for any other.
+    with pytest.raises(ProtocolError, match=r"^field: must not be null$"):
+        protocol._coerce(None, int | str, "field")
+
+
+def test_a_second_class_for_a_registered_type_is_refused_and_the_first_one_stays() -> None:
+    @dataclass(frozen=True)
+    class Impostor(protocol.Message):
+        seq: int
+
+    with pytest.raises(ValueError, match="duplicate message type 'heartbeat'"):
+        protocol.message("heartbeat")(Impostor)
+    assert Impostor.TYPE == ""  # the refused class was left as it was
+    assert decode('{"type":"heartbeat","seq":1}') == Heartbeat(seq=1)
 
 
 def test_the_largest_finite_float_is_accepted() -> None:
