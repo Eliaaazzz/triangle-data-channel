@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from common.config import is_loopback
-from common.teleop import STATE_OFFLINE
+from common.teleop import STATE_OFFLINE, STOP_LEASE_EXPIRED, STOP_SESSION_CLOSED, STOP_USER_LOST
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_HOST = "127.0.0.1"
@@ -58,11 +58,18 @@ NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 DRIVING_FORWARD = "forward(speed="
 MOTORS_STOPPED = "stop() -> motors left=+0.00 right=+0.00"
 SAFETY_STOP = "safety stop reason="
+# How ``robot.safety`` logs a stop: "safety stop reason=<reason> epoch=<n> was_moving=<bool>".
+SAFETY_STOP_LINE = re.compile(
+    r"safety stop reason=(?P<reason>\S+) epoch=\d+ was_moving=(?P<moving>True|False)"
+)
+# The ways a robot stops by itself when its operator dies: the cloud service closes the
+# session, the robot stops hearing the operator, or the motion lease runs out.
+SELF_STOP_REASONS = frozenset({STOP_SESSION_CLOSED, STOP_USER_LOST, STOP_LEASE_EXPIRED})
 # What the cloud service logs when it closes a session, and when the session's Player exits.
 SESSION_CLOSED = ": closed ("
 PLAYER_EXITED = "exited with code"
-# A robot must stop by itself this soon after its operator dies. Without the operator's
-# renewals its motion lease ends within 3 s, the default command_ttl of the cloud service.
+# A robot must stop by itself this soon after its operator dies. The session close stops it
+# within milliseconds. Without it, the motion lease ends within 3 s, the default command_ttl.
 SELF_STOP_LIMIT = 5.0
 # How an entity logs a status message it received (``common.mesh.MeshSession``):
 # "<time> <level> [<entity>] RECV robot/<robot id>/status from=<peer> seq=<n> <json body>".
@@ -403,14 +410,31 @@ def list_robots(launcher: Launcher, operator: Sequence[str]) -> None:
         raise DemoFailed(f"python -m user list exited with code {code}")
 
 
+def self_stop_reason(line: str) -> str:
+    """The reason in a safety stop line that shows a driving robot stopping by itself.
+
+    Raise ``DemoFailed`` for a robot that was not driving, or that stopped for another reason.
+    """
+    match = SAFETY_STOP_LINE.search(line)
+    if match is None:
+        raise DemoFailed(f"the robot logged a safety stop the demo cannot read: {line}")
+    if match["moving"] != "True":
+        raise DemoFailed("the robot was not driving when its operator died")
+    reason = match["reason"]
+    if reason not in SELF_STOP_REASONS:
+        raise DemoFailed(f"the robot stopped for another reason: {reason}")
+    return reason
+
+
 def kill_operator(
     cloud: ManagedProcess, robot: ManagedProcess, user: ManagedProcess, time_limit: float
 ) -> int:
     """Kill the operator while the robot drives, and show that the robot stops by itself.
 
     The kill is ``Popen.kill``: the operator sends no stop and no goodbye. Return 0 once the
-    robot has stopped within ``SELF_STOP_LIMIT`` seconds and the session has closed. Raise
-    ``DemoFailed`` or ``TimeoutError`` when that does not happen.
+    robot has stopped within ``SELF_STOP_LIMIT`` seconds, for one of ``SELF_STOP_REASONS``,
+    and the session has closed. Raise ``DemoFailed`` or ``TimeoutError`` when that does not
+    happen.
     """
     robot.wait_for_line(DRIVING_FORWARD, time_limit, watch=[user, cloud])
     robot_seen, cloud_seen = robot.line_count, cloud.line_count
@@ -420,19 +444,18 @@ def kill_operator(
     user.kill()
     try:
         robot.wait_for_line(MOTORS_STOPPED, SELF_STOP_LIMIT, since=robot_seen)
-    except TimeoutError:
+    except TimeoutError as exc:
         raise DemoFailed(
-            f"the robot did not stop within {SELF_STOP_LIMIT:g} s after its operator died"
+            f"the robot did not stop within {SELF_STOP_LIMIT:g} s after its operator died ({exc})"
         ) from None
     stopped = time.monotonic() - killed
-    reason = robot.wait_for_line(SAFETY_STOP, STOP_TIMEOUT, since=robot_seen)
-    if "was_moving=True" not in reason:
-        raise DemoFailed("the robot was not driving when its operator died")
+    reason = self_stop_reason(robot.wait_for_line(SAFETY_STOP, STOP_TIMEOUT, since=robot_seen))
     cloud.wait_for_line(SESSION_CLOSED, START_TIMEOUT, since=cloud_seen)
     # The Player of the session exits next. The wait only keeps that line before the verdict.
     with contextlib.suppress(TimeoutError):
         cloud.wait_for_line(PLAYER_EXITED, STOP_TIMEOUT, since=cloud_seen)
-    print_line("demo", f"the robot stopped by itself {stopped * 1000:.0f} ms after the kill")
+    verdict = f"the robot stopped by itself {stopped * 1000:.0f} ms after the kill ({reason})"
+    print_line("demo", verdict)
     return 0
 
 

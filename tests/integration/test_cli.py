@@ -386,21 +386,52 @@ def test_the_kill_scenario_fails_when_the_robot_does_not_stop_by_itself(
     monkeypatch.setattr(demo, "ManagedProcess", RobotThatDrivesOn)
     assert demo.main(["--kill-operator"]) == 1
     assert kills == ["user"]
-    assert f"the robot did not stop within {demo.SELF_STOP_LIMIT:g} s" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert f"the robot did not stop within {demo.SELF_STOP_LIMIT:g} s" in error
+    assert "robot: no output containing" in error  # and why the wait ended
 
 
-def test_the_kill_scenario_fails_when_the_robot_was_not_driving(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    class RobotThatStoppedEarlier(FakeProgram):
+def robot_with_safety_stop(reason: str, *, was_moving: bool) -> type[FakeProgram]:
+    """A fake program whose robot logs one safety stop line, as ``robot.safety`` logs it."""
+    stop = f"safety stop reason={reason} epoch=1 was_moving={was_moving}"
+
+    class RobotWithSafetyStop(FakeProgram):
         def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
             if self.label == "robot" and "safety stop" in fragment:
-                return "safety stop reason=session_closed epoch=1 was_moving=False"
+                return f"12:00:00.000 WARNING [robot.safety] {stop}"
             return fragment
 
-    monkeypatch.setattr(demo, "ManagedProcess", RobotThatStoppedEarlier)
+    return RobotWithSafetyStop
+
+
+@pytest.mark.parametrize(
+    ("reason", "was_moving", "error"),
+    [
+        ("session_closed", False, "the robot was not driving when its operator died"),
+        ("shutdown", True, "the robot stopped for another reason: shutdown"),
+        ("control_lost", True, "the robot stopped for another reason: control_lost"),
+    ],
+)
+def test_the_kill_scenario_fails_when_the_robot_was_not_driving_or_stopped_for_another_reason(
+    reason: str,
+    was_moving: bool,
+    error: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = robot_with_safety_stop(reason, was_moving=was_moving)
+    monkeypatch.setattr(demo, "ManagedProcess", fake)
     assert demo.main(["--kill-operator"]) == 1
-    assert "the robot was not driving when its operator died" in capsys.readouterr().err
+    assert error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reason", ["session_closed", "user_lost", "lease_expired"])
+def test_the_kill_scenario_names_the_reason_the_robot_stopped_by_itself(
+    reason: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(demo, "ManagedProcess", robot_with_safety_stop(reason, was_moving=True))
+    assert demo.main(["--kill-operator"]) == 0
+    assert f"after the kill ({reason})" in capsys.readouterr().out
 
 
 def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
