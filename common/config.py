@@ -34,6 +34,8 @@ DEFAULT_CLOUD_PORT = 8765
 DEFAULT_CLOUD_URL = f"ws://{DEFAULT_CLOUD_HOST}:{DEFAULT_CLOUD_PORT}"
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_LOG_LEVEL = "INFO"
+# The levels that --log-level and MESH_LOG_LEVEL accept.
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 # The widest line of a help text: one column short of the classic terminal.
 HELP_WIDTH = 79
 
@@ -60,11 +62,20 @@ def _boolean(text: str) -> bool:
     raise ValueError(f"no boolean: {text!r}")
 
 
+def _log_level(text: str) -> str:
+    level = text.strip().upper()
+    if level not in LOG_LEVELS:
+        raise ValueError(f"no log level: {text!r}")
+    return level
+
+
 TEXT = Kind(str, "text")
 INTEGER = Kind(int, "an integer")
 NUMBER = Kind(float, "a number")
 # 1, true, yes and on, or 0, false, no and off, in any case.
 BOOLEAN = Kind(_boolean, "a boolean")
+# One of LOG_LEVELS in any case, read in capitals.
+LOG_LEVEL = Kind(_log_level, "one of " + ", ".join(LOG_LEVELS))
 
 
 def env_str(name: str, default: str | None = None) -> str | None:
@@ -290,7 +301,7 @@ _NETWORK = {
     "bind_host": FromEnv("BIND_HOST", TEXT, DEFAULT_BIND_HOST),
     "advertise_host": FromEnv("ADVERTISE_HOST"),
     "tls_ca": FromEnv("TLS_CA"),
-    "log_level": FromEnv("LOG_LEVEL", TEXT, DEFAULT_LOG_LEVEL),
+    "log_level": FromEnv("LOG_LEVEL", LOG_LEVEL, DEFAULT_LOG_LEVEL),
     "allow_insecure": FromEnv("ALLOW_INSECURE", BOOLEAN, False),
 }
 
@@ -330,7 +341,7 @@ def add_network_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--log-level",
         default=_NETWORK["log_level"],
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        choices=LOG_LEVELS,
         help=f"log verbosity (env {ENV_PREFIX}LOG_LEVEL, default %(default)s)",
     )
 

@@ -243,6 +243,19 @@ def test_network_arguments_default_from_env(monkeypatch: pytest.MonkeyPatch) -> 
     )
 
 
+def test_a_log_level_variable_may_be_in_any_case_and_a_wrong_one_is_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = argparse.ArgumentParser()
+    config.add_network_arguments(parser)
+    monkeypatch.setenv("MESH_LOG_LEVEL", "debug")
+    assert config.network_config_from_args(parser.parse_args([])).log_level == "DEBUG"
+    monkeypatch.setenv("MESH_LOG_LEVEL", "LOUD")
+    expected = "MESH_LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, got 'LOUD'"
+    with pytest.raises(ConfigError, match=expected):
+        config.network_config_from_args(parser.parse_args([]))
+
+
 def test_a_flag_default_reads_its_variable_only_when_the_flag_is_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

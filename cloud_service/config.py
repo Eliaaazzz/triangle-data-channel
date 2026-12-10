@@ -28,6 +28,8 @@ from common.config import (
     DEFAULT_LOG_LEVEL,
     ENV_PREFIX,
     INTEGER,
+    LOG_LEVEL,
+    LOG_LEVELS,
     NUMBER,
     TEXT,
     FromEnv,
@@ -286,8 +288,8 @@ def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
     )
     group.add_argument(
         "--log-level",
-        default=FromEnv("LOG_LEVEL", TEXT, d.log_level),
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default=FromEnv("LOG_LEVEL", LOG_LEVEL, d.log_level),
+        choices=LOG_LEVELS,
         help="default %(default)s",
     )
     group.add_argument(

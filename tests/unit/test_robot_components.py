@@ -338,6 +338,7 @@ def no_mesh_variables(monkeypatch: pytest.MonkeyPatch) -> None:
         ("MESH_ALLOW_INSECURE", "maybe", ["--no-allow-insecure"], "network.allow_insecure", False),
         ("MESH_QUIET_HEARTBEATS", "sometimes", ["--quiet"], "quiet_heartbeats", True),
         ("MESH_SENSOR_INTERVAL", "broken", ["--sensor-interval", "0.2"], "sensor_interval", 0.2),
+        ("MESH_LOG_LEVEL", "LOUD", ["--log-level", "DEBUG"], "network.log_level", "DEBUG"),
     ],
 )
 def test_a_flag_wins_over_a_malformed_variable(
@@ -357,7 +358,14 @@ def test_a_flag_wins_over_a_malformed_variable(
 def test_the_help_works_whatever_the_environment_holds(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for name in ("ROBOT_ID", "CLOUD_URL", "ALLOW_INSECURE", "QUIET_HEARTBEATS", "SENSOR_NOISE"):
+    for name in (
+        "ROBOT_ID",
+        "CLOUD_URL",
+        "ALLOW_INSECURE",
+        "QUIET_HEARTBEATS",
+        "SENSOR_NOISE",
+        "LOG_LEVEL",
+    ):
         monkeypatch.setenv(f"MESH_{name}", "nonsense")
     assert cli.main(["--help"]) == cli.EXIT_OK
     text = " ".join(capsys.readouterr().out.split())
@@ -378,6 +386,7 @@ def test_the_help_works_whatever_the_environment_holds(
         ("MESH_CLOUD_URL", "nonsense"),
         ("MESH_QUIET_HEARTBEATS", "sometimes"),
         ("MESH_SENSOR_INTERVAL", "broken"),
+        ("MESH_LOG_LEVEL", "LOUD"),
     ],
 )
 def test_a_malformed_variable_without_its_flag_is_a_configuration_error_that_names_it(

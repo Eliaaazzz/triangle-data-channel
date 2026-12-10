@@ -440,6 +440,7 @@ def test_player_settings_that_a_player_accepts_let_the_server_start(
         ("MESH_COMMAND_TTL", "soon", ["--dev", "--command-ttl", "1.5"], "command_ttl", 1.5),
         ("MESH_DEV", "sometimes", ["--dev"], "dev", True),
         ("MESH_ALLOW_INSECURE", "maybe", ["--dev", "--no-allow-insecure"], "allow_insecure", False),
+        ("MESH_LOG_LEVEL", "LOUD", ["--dev", "--log-level", "DEBUG"], "log_level", "DEBUG"),
     ],
 )
 def test_a_flag_wins_over_a_malformed_variable(
@@ -457,7 +458,7 @@ def test_a_flag_wins_over_a_malformed_variable(
 def test_the_help_works_whatever_the_environment_holds(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for name in ("PORT", "COMMAND_TTL", "DEV", "ALLOW_INSECURE", "PLAYER_CLOUD_URL"):
+    for name in ("PORT", "COMMAND_TTL", "DEV", "ALLOW_INSECURE", "PLAYER_CLOUD_URL", "LOG_LEVEL"):
         monkeypatch.setenv(f"MESH_{name}", "nonsense")
     with pytest.raises(SystemExit) as exc_info:
         cloud_main.main(["--help"])
@@ -478,6 +479,7 @@ def test_the_help_works_whatever_the_environment_holds(
         ("MESH_PORT", "abc", ["--dev"]),
         ("MESH_DEV", "sometimes", []),
         ("MESH_PLAYER_CLOUD_URL", "nonsense", ["--dev"]),
+        ("MESH_LOG_LEVEL", "LOUD", ["--dev"]),
     ],
 )
 def test_a_malformed_variable_without_its_flag_stops_the_server_and_is_named(

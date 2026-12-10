@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from common.config import (
     ENV_PREFIX,
+    LOG_LEVELS,
     QUIET_HEARTBEATS,
     TEXT,
     ClientNetworkConfig,
@@ -160,6 +161,6 @@ def _add_suppressed_network_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--log-level",
         default=argparse.SUPPRESS,
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        choices=LOG_LEVELS,
         help="see the top level help",
     )

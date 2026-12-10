@@ -275,6 +275,7 @@ def test_the_help_of_each_command_works_whatever_the_environment_holds(
         ("MESH_CLOUD_URL", "nonsense", ["list"]),
         ("MESH_ALLOW_INSECURE", "maybe", ["list"]),
         ("MESH_QUIET_HEARTBEATS", "sometimes", ["connect", ROBOT_ID, "--script", "quit"]),
+        ("MESH_LOG_LEVEL", "LOUD", ["list"]),
     ],
 )
 def test_a_malformed_variable_without_its_flag_is_a_configuration_error_that_names_it(
