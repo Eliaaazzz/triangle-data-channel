@@ -689,7 +689,7 @@ Boundaries stated plainly:
 
 **ZeroMQ PUB/SUB for the data plane.** It is brokerless, so each entity really is its own pub/sub server and the triangle is literal. CURVE gives encryption and mutual authentication with no certificate authority. It installs with pip on every OS.
 
-- Zenoh was the closest alternative. It is built for robot to cloud meshes and adds discovery, routing through peers and QoS. It hides the mesh formation that this exercise asks to design, and its Python API is younger. It is the transport I would evaluate first for production, behind the same `PubSubNode` interface.
+- Zenoh was the closest alternative. It is built for robot to cloud meshes and adds discovery, routing through peers and QoS. It hides the mesh formation that this exercise asks to design, and its Python API is younger. It is the transport I would evaluate first for production, behind the same `PubSubNode` interface. The control plane would then have to accept Zenoh's endpoints, because today it admits only `tcp://<host>:<port>`.
 - A NATS cluster of three servers matches the words "three pub/sub servers form a mesh" and needs an external binary per entity.
 - MQTT brokers bridged in a triangle loop messages.
 - Redis and a single broker are hub and spoke, which breaks the direct requirement.
