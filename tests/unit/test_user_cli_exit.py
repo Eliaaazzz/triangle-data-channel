@@ -9,10 +9,12 @@ from typing import cast
 
 import pytest
 
+from common.errors import ErrorCode
 from common.protocol import (
     ConnectRobot,
     Disconnected,
     DisconnectRobot,
+    Error,
     Hello,
     SessionClosed,
     Welcome,
@@ -103,6 +105,37 @@ async def test_leaving_a_session_that_ended_after_a_confirmed_stop_is_a_clean_ex
         await hs.close()
         await client.close()
         await harness.close()
+
+
+async def test_a_session_the_cloud_service_ends_while_the_operator_leaves_is_a_clean_exit() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    console = _RecordingConsole()
+    args = build_parser().parse_args(["connect", ROBOT_ID, "--quiet", "--script", "quit"])
+    running = asyncio.create_task(
+        run(args, transport=harness.transport, connect=harness.connect, console=console)
+    )
+    cloud = await harness.accept()
+    hello = await cloud.expect(Hello)
+    await cloud.send(Welcome(user_id=hello.user_id))
+    request = await cloud.expect(ConnectRobot)
+    hs = await harness.open_session(cloud, public_key=hello.public_key, req_id=request.req_id)
+    leaving = await cloud.expect(DisconnectRobot)
+    # The robot dropped while the request was on its way. The cloud service pushes the end of
+    # the session first and then answers the request it can no longer match to a session.
+    await cloud.send(SessionClosed(session_id=hs.session_id, reason="robot_disconnected"))
+    await cloud.send(
+        Error(
+            code=ErrorCode.SESSION_NOT_FOUND.value,
+            message=f"this connection has no session {hs.session_id!r}",
+            req_id=leaving.req_id,
+        )
+    )
+    # The same exit as for a session that ended a moment before the operator left: no stop
+    # was owed, so the operator's last line ended the run as asked.
+    assert await running == EXIT_OK
+    assert "[session] closed: robot_disconnected" in console.lines
+    assert not any("SESSION_NOT_FOUND" in line for line in console.lines)
+    await harness.close()
 
 
 async def test_an_interrupted_session_records_the_stop_that_nobody_confirmed(

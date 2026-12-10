@@ -319,6 +319,12 @@ class UserClient:
                     lambda rid: DisconnectRobot(req_id=rid, session_id=session_id),
                     "disconnect_robot",
                 )
+        except CloudError as exc:
+            if exc.code != ErrorCode.SESSION_NOT_FOUND.value or not session.closed:
+                raise
+            # The cloud service ended the session by itself and pushed that end before it
+            # read the request. The session is over, which is what the request asked for.
+            self._logger.debug("session %s had already ended: %s", session_id, exc.message)
         finally:
             if (
                 self._participant is not None

@@ -6,8 +6,8 @@ import asyncio
 
 import pytest
 
-from common.errors import ChannelClosed
-from common.protocol import Disconnected, DisconnectRobot
+from common.errors import ChannelClosed, ErrorCode
+from common.protocol import Disconnected, DisconnectRobot, Error, SessionClosed
 from common.topics import Role
 from tests.harness import MemberHarness
 from tests.helpers import QUICK_LOSS, eventually
@@ -82,6 +82,37 @@ async def test_a_close_remembers_whether_it_left_a_stop_unconfirmed(moving: bool
         await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
         await closing
         assert client.stop_unconfirmed is moving
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+@pytest.mark.parametrize("leave", ["disconnect", "close"])
+async def test_a_session_the_cloud_service_ended_before_it_read_the_disconnect_is_over(
+    leave: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        leaving = asyncio.create_task(getattr(client, leave)())
+        request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
+        # The order of the real cloud service: the push of its own close, then the answer.
+        await cloud.send(SessionClosed(session_id=hs.session_id, reason="robot_disconnected"))
+        await cloud.send(
+            Error(
+                code=ErrorCode.SESSION_NOT_FOUND.value,
+                message=f"this connection has no session {hs.session_id!r}",
+                req_id=request.req_id,
+            )
+        )
+        # disconnect() reports that no stop is in doubt. close() returns nothing.
+        assert await leaving is (True if leave == "disconnect" else None)
+        assert session.close_reason == "robot_disconnected"
+        assert client.session is None
+        assert not client.stop_unconfirmed
+        assert "SESSION_NOT_FOUND" not in caplog.text
         await hs.close()
     finally:
         await client.close()
