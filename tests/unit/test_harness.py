@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
@@ -11,7 +12,7 @@ from common.participant import MeshParticipant
 from common.protocol import Heartbeat, Hello, Message, PlayerHello, Register
 from common.topics import Role, Topic
 from tests.harness import MemberHarness
-from tests.helpers import eventually
+from tests.helpers import eventually, worker_threads
 
 
 class MinimalEntity:
@@ -117,3 +118,18 @@ async def test_unacknowledged_heartbeats_are_recorded() -> None:
     await asyncio.sleep(0.02)
     assert channel._inbox.empty()
     await harness.close()
+
+
+def test_a_second_thread_with_a_known_name_counts_as_a_leak() -> None:
+    release = threading.Event()
+    twins = [threading.Thread(target=release.wait, name="leak-check-twin") for _ in range(2)]
+    twins[0].start()
+    try:
+        baseline = worker_threads()
+        twins[1].start()
+        assert not worker_threads() <= baseline  # the leak checks compare like this
+    finally:
+        release.set()
+        for thread in twins:
+            if thread.ident is not None:  # started
+                thread.join(5.0)

@@ -12,7 +12,7 @@ import logging
 import os
 import signal
 import sys
-import threading
+from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
@@ -38,7 +38,7 @@ from common.topics import Role
 from robot.agent import RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import ROBOT_ID, eventually, worker_threads
 from user.client import UserClient
 from user.config import UserConfig
 from user.session import UserSession
@@ -265,14 +265,11 @@ async def test_stopping_the_cloud_leaves_no_player_process_behind() -> None:
 
 
 async def test_sessions_can_be_opened_and_closed_repeatedly_without_leaks() -> None:
-    def worker_threads() -> set[str]:
-        return {t.name for t in threading.enumerate() if not t.name.startswith("asyncio_")}
-
     async with deployment() as (cloud, site):
         await site.robot()
         user = await site.user()
         players = []
-        baseline: set[str] = set()
+        baseline: Counter[str] = Counter()
         for cycle in range(4):
             session = await user.connect_robot(ROBOT_ID)
             players.append(player_of(cloud, session))

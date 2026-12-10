@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Collection
 
 from common.mesh import MeshMessage, MeshSession, MeshTimings
@@ -35,6 +37,16 @@ async def eventually(
         if time.monotonic() >= deadline:
             raise AssertionError(f"condition not met within {timeout} s: {what or predicate}")
         await asyncio.sleep(interval)
+
+
+def worker_threads() -> Counter[str]:
+    """The threads alive now, counted per name, for a leak check: ``now <= baseline``.
+
+    Two threads with the same name count twice, so a second copy of a thread that was
+    already there shows as a leak. asyncio's executor keeps idle worker threads by design,
+    so they are left out.
+    """
+    return Counter(t.name for t in threading.enumerate() if not t.name.startswith("asyncio_"))
 
 
 class Inbox:
