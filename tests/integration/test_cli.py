@@ -118,6 +118,14 @@ def heartbeats_shown(output: str) -> dict[tuple[str, str], int]:
     return dict(shown)
 
 
+def first_line(lines: Sequence[str], *fragments: str) -> int:
+    """The index of the first line that contains every fragment."""
+    for index, line in enumerate(lines):
+        if all(fragment in line for fragment in fragments):
+            return index
+    raise AssertionError(f"no line contains all of {fragments}")
+
+
 def received(receiver: str, sender: str, body: str, topic: str = "status") -> str:
     """A line as an entity logs a message it received."""
     message = f"RECV robot/{ROBOT_ID}/{topic} from={sender} seq=7 {body}"
@@ -151,6 +159,15 @@ def test_the_demo_script_shows_every_step_of_the_brief(
     assert "stop() -> motors left=+0.00 right=+0.00" in output
     assert "Stopped (confirmed idle)." in output
     assert "exited with code 0" in output  # the Player left in order
+
+
+def test_the_demo_lists_the_connected_robots_before_the_operator_connects(
+    demo_run: subprocess.CompletedProcess[str],
+) -> None:
+    assert demo_run.returncode == 0, demo_run.stdout + demo_run.stderr
+    lines = demo_run.stdout.splitlines()
+    listing = first_line(lines, f"  user | {ROBOT_ID}  online  idle  operator=-")
+    assert listing < first_line(lines, " cloud | ", "setup started")
 
 
 def test_each_entity_shows_the_first_status_from_each_peer_and_no_later_heartbeat(
@@ -305,7 +322,9 @@ def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
 
     monkeypatch.setattr(demo, "ManagedProcess", FakeProcess)
     assert demo.main(["--script", "quit"]) == 0
-    assert stops == ["user", "robot", "cloud"]  # the last one started goes first, none is skipped
+    # The last one started goes first, and none is skipped: the operator, the robot listing,
+    # the robot and the cloud service.
+    assert stops == ["user", "user", "robot", "cloud"]
     error = capsys.readouterr().err
     assert "could not stop user" in error
     assert "could not stop robot" in error

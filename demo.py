@@ -343,6 +343,17 @@ class Launcher:
         return process
 
 
+def list_robots(launcher: Launcher, operator: Sequence[str]) -> None:
+    """Run ``python -m user list`` with the operator's settings and wait for it to end."""
+    listing = launcher.start("user", "user", [*operator, "list"])
+    try:
+        code = listing.wait(START_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"python -m user list ran longer than {START_TIMEOUT:g} s") from None
+    if code != 0:
+        raise ProcessExited(f"python -m user list exited with code {code}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
     port = args.port or free_port(args.host)
@@ -358,8 +369,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         cloud.wait_for_line("cloud service listening")
         robot = launcher.start("robot", "robot", ["--robot-id", args.robot_id, "--cloud-url", url])
         cloud.wait_for_line(f"robot {args.robot_id} registered", watch=[robot])
+        operator = ["--cloud-url", url]  # every operator command runs with these settings
+        list_robots(launcher, operator)
         user = launcher.start(
-            "user", "user", ["--cloud-url", url, "connect", args.robot_id, "--script", args.script]
+            "user", "user", [*operator, "connect", args.robot_id, "--script", args.script]
         )
         return user.wait(args.time_limit)
     except subprocess.TimeoutExpired:
