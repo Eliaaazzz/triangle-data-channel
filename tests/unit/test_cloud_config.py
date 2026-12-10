@@ -8,6 +8,7 @@ import io
 import ipaddress
 import logging
 import os
+import socket
 import threading
 import types
 from pathlib import Path
@@ -318,6 +319,13 @@ def test_the_secret_has_no_flag_and_dev_mode_is_explicit(monkeypatch: pytest.Mon
 # ------------------------------------------------------- Player settings, checked at start
 
 
+def keep_main_off_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop ``main`` from changing the log handlers, Ctrl+Break handling and the file limit."""
+    monkeypatch.setattr(cloud_main, "setup_logging", lambda level=None: None)
+    monkeypatch.setattr(cloud_main, "interrupt_on_break", lambda: None)
+    monkeypatch.setattr(cloud_main, "ensure_open_files", lambda config: None)
+
+
 def start(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> tuple[int, bool]:
     """Run ``main`` with ``argv``. Return its exit code and whether it went on to serve."""
     served: list[CloudConfig] = []
@@ -325,11 +333,24 @@ def start(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> tuple[int, bool]:
     async def serve(config: CloudConfig) -> None:
         served.append(config)
 
-    monkeypatch.setattr(cloud_main, "setup_logging", lambda level=None: None)
-    monkeypatch.setattr(cloud_main, "interrupt_on_break", lambda: None)
-    monkeypatch.setattr(cloud_main, "ensure_open_files", lambda config: None)
+    keep_main_off_the_process(monkeypatch)
     monkeypatch.setattr(cloud_main, "_run", serve)
     return cloud_main.main(argv), bool(served)
+
+
+def test_a_port_that_is_taken_stops_the_server_at_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    keep_main_off_the_process(monkeypatch)
+    with socket.socket() as other_program:
+        other_program.bind(("127.0.0.1", 0))
+        other_program.listen()
+        port = other_program.getsockname()[1]
+        code = cloud_main.main(["--dev", "--host", "127.0.0.1", "--port", str(port)])
+    assert code == cloud_main.EXIT_CONFIG
+    [line] = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert line.getMessage().startswith(f"cannot serve on 127.0.0.1:{port}: ")
+    assert line.exc_info is None  # one line that names the cause, no traceback
 
 
 def test_a_relative_ca_bundle_reaches_the_players_as_an_absolute_path(
@@ -602,6 +623,39 @@ async def test_the_lifeline_watcher_fires_when_the_parent_end_closes(
         # A Player that is still alive after the grace period is forced out.
         await asyncio.to_thread(exited.wait, 2.0)
         assert forced == [EXIT_FORCED]
+    finally:
+        stdin.close()
+
+
+class UnreadableStdin(PipeStdin):
+    """A ``sys.stdin`` whose descriptor cannot be read: the write end of its pipe."""
+
+    def fileno(self) -> int:
+        return self.write_fd
+
+
+async def test_a_lifeline_that_cannot_be_read_stops_the_player_like_a_closed_one(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="player")
+    stdin = UnreadableStdin()
+    monkeypatch.setattr("sys.stdin", stdin)
+    closed = asyncio.Event()
+    forced: list[int] = []
+    exited = threading.Event()
+
+    def force_exit(code: int) -> None:
+        forced.append(code)
+        exited.set()
+
+    loop = asyncio.get_running_loop()
+    try:
+        thread = watch_lifeline(loop, closed.set, grace=0.05, force_exit=force_exit)
+        assert thread is not None
+        await asyncio.wait_for(closed.wait(), 2.0)  # the read fails at once
+        await asyncio.to_thread(exited.wait, 2.0)
+        assert forced == [EXIT_FORCED]
+        assert "lifeline closed" in caplog.text  # the same line as for a closed lifeline
     finally:
         stdin.close()
 
