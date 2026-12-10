@@ -2,7 +2,7 @@
 
 A real time data channel between a Robot, a cloud side Player and a User. The cloud service sets up each session over a control plane. From then on the three members publish and subscribe to each other directly over an encrypted pub/sub triangle, and the robot stops by itself whenever the operator's program goes silent.
 
-- Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. Windows needs a third, `tornado`, which gives pyzmq its asyncio support there. `requirements.txt` handles it.
+- Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. On Windows the programs run asyncio's selector loop, which pyzmq needs. The benchmark keeps asyncio's default loop there and needs a third package, `tornado`, which `requirements.txt` installs on Windows.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
 - 1149 tests with 96% coverage, branches included. The whole suite takes about 70 s, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
@@ -492,7 +492,7 @@ Measured by hand on the three running programs on Windows, outside the benchmark
 How to read the numbers:
 
 - **The Windows run is pinned** with `cmd /c "start /b /wait /affinity FFF python -m benchmarks.latency"`. The mask `FFF` selects the performance cores of this CPU, and the Player processes inherit it. Left alone, Windows moved the benchmark to the efficiency cores about a second after its start: it ran from a shell without a visible window. Recording the processor number of the event loop thread at every publish showed the move, with 99% of the later samples on efficiency cores. The medians then doubled (one hop 0.50, pipeline 1.20). The burst fell to 2366 messages per second and lost up to 26 of its 5000 messages at the queue limit of 100. A run pinned to the efficiency cores measured the same figures. The Linux run is not pinned.
-- Between runs the medians moved by up to 0.04 ms on Linux and by about 0.1 ms on Windows with pinning. On Windows every socket event also passes through pyzmq's selector thread (docs/DESIGN.md section 9.3).
+- Between runs the medians moved by up to 0.04 ms on Linux and by about 0.1 ms on Windows with pinning. On Windows every socket event of the benchmark also passes through pyzmq's selector thread (docs/DESIGN.md section 9.3). The programs run a selector loop and have no such thread.
 - In the first group all three nodes share one event loop, so every sample includes Python scheduling for both ends. Read those numbers as an upper bound for the loopback path.
 - "Sent" is counted where messages are produced, "delivered" where the last hop ends. Both ends of a sample read one monotonic clock. The first messages of a scenario are sent and thrown away. A percentile is printed only when enough samples support it.
 - The rate of a link, pipeline or command scenario is the number of messages delivered, divided by the time from the first publish to the last delivery. For the burst that is end to end throughput. The scale scenario divides by the measured length of its window. The setup scenarios report sessions and the time until all of them are active.

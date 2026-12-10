@@ -646,7 +646,9 @@ stateDiagram-v2
 
 ### 9.3 Windows
 
-- asyncio's default event loop on Windows (Proactor) has no `add_reader`, which pyzmq's asyncio sockets need. pyzmq closes the gap with a selector thread from tornado. `requirements.txt` therefore lists tornado for Windows, and the transport checks for it at start and fails with a message that names the fix.
+- asyncio's default event loop on Windows (Proactor) has no `add_reader`, which pyzmq's asyncio sockets need. pyzmq closes the gap with a selector thread from tornado, which calls `select()` on a copy of the loop's sockets. That copy can still hold a socket that libzmq has just closed. Tornado recovers from the error, but in a process with strict handle checks the invalid handle ends the process with 0xC0000008.
+- The Robot, the User and the Player therefore run a selector loop on Windows (`common/event_loop.py`), and so do the tests and pyzmq's authenticator thread. A selector loop on Windows sleeps through Ctrl+C until its next timer, so `run` installs a signal wakeup socket. The Cloud Service loads no ZeroMQ and keeps the default loop. It starts Players with `subprocess.Popen` and a thread that waits for the exit, which works on both loops.
+- The benchmark keeps the default loop, so `requirements.txt` still lists tornado for Windows. The transport checks for it when it starts on a Proactor loop and fails with a message that names the fix.
 - A supervisor on Windows cannot send Ctrl+C to one child of a shared console. `demo.py` and the tests start each program in its own process group and send Ctrl+Break. The entry points treat Ctrl+Break as Ctrl+C (`common/signals.py`), so the same orderly shutdown runs on both platforms.
 
 ## 10. Security

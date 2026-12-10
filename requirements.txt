@@ -2,6 +2,7 @@
 pyzmq>=26.0,<28        # data plane: brokerless PUB/SUB with CURVE (bundles libzmq and libsodium)
 websockets>=15.0,<17   # control plane: asyncio WebSocket client and server
 # 15.0 added the proxy argument that keeps loopback connections off a proxy (common/control.py).
-# Windows only: asyncio's default event loop there (Proactor) has no add_reader, which
-# pyzmq needs. pyzmq closes the gap with tornado's selector thread when tornado is installed.
+# Windows only: the benchmark runs ZeroMQ on asyncio's default loop there (Proactor), which
+# has no add_reader. pyzmq closes the gap with tornado's selector thread. The programs run a
+# selector loop (common/event_loop.py) and need no tornado.
 tornado>=6.1; sys_platform == "win32"
