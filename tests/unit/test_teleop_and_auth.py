@@ -200,6 +200,27 @@ def test_env_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        (" On ", True),
+        ("0", False),
+        ("false", False),
+        ("NO", False),
+        (" Off ", False),
+    ],
+)
+def test_a_boolean_variable_reads_each_spelling_of_on_and_off(
+    monkeypatch: pytest.MonkeyPatch, text: str, expected: bool
+) -> None:
+    monkeypatch.setenv("MESH_SOME_BOOL", text)
+    # The default is the opposite value, so only the variable can give the expected one.
+    assert config.env_bool("SOME_BOOL", not expected) is expected
+
+
+@pytest.mark.parametrize(
     ("name", "value", "reader"),
     [
         ("BAD_FLOAT", "abc", lambda: config.env_float("BAD_FLOAT", 1.0)),
