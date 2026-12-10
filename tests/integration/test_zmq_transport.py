@@ -170,6 +170,39 @@ def test_windows_without_tornado_is_refused_at_startup(monkeypatch: pytest.Monke
     assert ZmqTransport().options.bind_host == "127.0.0.1"
 
 
+async def _ignore(*frame: object) -> None:
+    return None
+
+
+# Keys that are no Z85 text of a Curve25519 key, by the way they fail.
+NOT_CURVE_KEYS = {
+    "a character outside Z85": "_" * 40,
+    "32 characters, which libzmq reads as raw bytes": "k" * 32,
+    "a group above 32 bits": "#" * 40,
+    "the text of 36 bytes": "k" * 45,
+}
+
+
+@pytest.mark.parametrize("key", list(NOT_CURVE_KEYS.values()), ids=list(NOT_CURVE_KEYS))
+async def test_a_key_that_is_no_curve_key_is_refused_where_it_enters_a_node(key: str) -> None:
+    # Unchecked, such a key on the allowlist matched no client, and connect failed with a bare
+    # "Invalid argument" or dialled with 32 characters read as raw key bytes.
+    transport = ZmqTransport()
+    peer = transport.new_identity()
+    refused = transport.create_node(transport.new_identity())
+    node = transport.create_node(transport.new_identity())
+    try:
+        with pytest.raises(ProtocolError, match="Curve key"):
+            await refused.start(authorized_keys=[peer.public_key, key], on_message=_ignore)
+        await node.start(authorized_keys=[peer.public_key], on_message=_ignore)
+        with pytest.raises(ProtocolError, match="Curve key"):
+            await node.connect(
+                peer_id="user", endpoint="tcp://127.0.0.1:5000", public_key=key, topics=["x"]
+            )
+    finally:
+        await asyncio.gather(refused.close(), node.close())
+
+
 def test_wildcard_bind_needs_an_advertise_host() -> None:
     with pytest.raises(ConfigError, match="advertise"):
         ZmqTransport(ZmqOptions(bind_host="0.0.0.0"))

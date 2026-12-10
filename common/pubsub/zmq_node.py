@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
+import struct
 import sys
 import warnings
 from collections.abc import Collection, Iterable
@@ -30,9 +31,10 @@ from dataclasses import dataclass
 import zmq
 import zmq.asyncio
 from zmq.auth.thread import ThreadAuthenticator
+from zmq.utils import z85
 
-from common.errors import ConfigError
-from common.protocol import validate_tcp_endpoint
+from common.errors import ConfigError, ProtocolError
+from common.protocol import _shown, validate_tcp_endpoint
 from common.pubsub.base import (
     MAX_FRAME_BYTES,
     MessageHandler,
@@ -62,6 +64,32 @@ _WIRE_OVERHEAD_MARGIN = 256
 # Largest frame a publishing socket accepts from a subscriber. A subscription to the longest
 # valid topic is below 150 bytes on the wire, and a CURVE handshake command below 400.
 _INBOUND_LIMIT_ON_PUB = 1024
+# A Curve25519 public key is 32 bytes, written as 40 characters of Z85.
+_CURVE_KEY_CHARS = 40
+_CURVE_KEY_BYTES = 32
+
+
+def _check_curve_key(key: object) -> None:
+    """Raise ``ProtocolError`` unless ``key`` is the Z85 text of a Curve25519 public key.
+
+    The cloud service relays keys as text. Unchecked, a bad key on the allowlist matches no
+    client, and ``connect`` hands it to libzmq, which reads 32 characters as raw key bytes and
+    refuses other bad keys with a bare "Invalid argument". The session then fails late or
+    without a reason.
+    """
+    try:
+        valid = (
+            isinstance(key, str)
+            and len(key) == _CURVE_KEY_CHARS
+            and len(z85.decode(key)) == _CURVE_KEY_BYTES
+        )
+    except (ValueError, KeyError, struct.error):  # not ASCII, not Z85, a group above 32 bits
+        valid = False
+    if not valid:
+        raise ProtocolError(
+            f"public key {_shown(key)} is no Curve key: expected {_CURVE_KEY_CHARS} Z85 "
+            f"characters that decode to {_CURVE_KEY_BYTES} bytes"
+        )
 
 
 @dataclass(frozen=True)
@@ -187,6 +215,8 @@ class ZmqPubSubNode(PubSubNode):
     async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
         if self._context is not None or self._closed:
             raise RuntimeError("node was already started")
+        for key in authorized_keys:
+            _check_curve_key(key)
         self._on_message = on_message
         # One context per node: its ZAP handler and its allowlist belong to this session only.
         self._context = zmq.asyncio.Context()
@@ -231,6 +261,7 @@ class ZmqPubSubNode(PubSubNode):
             raise RuntimeError("node is not running")
         # Defense in depth: the cloud service validates endpoints too, before relaying them.
         validate_tcp_endpoint(endpoint)
+        _check_curve_key(public_key)
         existing = self._links.get(peer_id)
         if existing is not None:
             if existing.endpoint != endpoint:
