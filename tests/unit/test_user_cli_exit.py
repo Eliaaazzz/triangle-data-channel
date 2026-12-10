@@ -9,6 +9,7 @@ from typing import cast
 
 import pytest
 
+from common.control import ControlChannel
 from common.errors import ErrorCode
 from common.protocol import (
     ConnectRobot,
@@ -16,17 +17,26 @@ from common.protocol import (
     DisconnectRobot,
     Error,
     Hello,
+    Message,
     SessionActive,
     SessionClosed,
     Welcome,
 )
+from common.pubsub.memory import MemoryNetwork
 from common.topics import Role, Topic
 from tests.harness import MemberHarness
 from tests.helpers import ROBOT_ID, eventually
-from tests.unit.test_user_cli import _make_session, _RecordingConsole, _RobotState
+from tests.unit.test_user_cli import (
+    _make_session,
+    _RecordingConsole,
+    _RobotState,
+    _start_cli_connect,
+)
 from tests.unit.test_user_client_setup import _wait_for_as_before_python_3_12
 from user import cli
 from user.cli import (
+    EXIT_CLOUD_ERROR,
+    EXIT_CONFIG_ERROR,
     EXIT_CONNECTION_LOST,
     EXIT_INTERRUPTED,
     EXIT_OK,
@@ -252,3 +262,53 @@ def test_an_unconfirmed_stop_outranks_the_interrupt_in_the_exit_code(
 
     monkeypatch.setattr(cli, "run", interrupted)
     assert cli.main(["list"]) == code
+
+
+async def test_a_subcommand_that_run_has_no_handler_for_is_a_configuration_error() -> None:
+    harness = MemberHarness(Role.USER)
+    console = _RecordingConsole()
+    args = build_parser().parse_args(["list"])
+    args.command = "watch"  # a subcommand the parser gained before run learned it
+    running = asyncio.create_task(
+        run(args, transport=harness.transport, connect=harness.connect, console=console)
+    )
+    cloud = await harness.accept()
+    hello = await cloud.expect(Hello)
+    await cloud.send(Welcome(user_id=hello.user_id))
+    assert await running == EXIT_CONFIG_ERROR
+    assert console.lines == ["Unknown subcommand: 'watch'"]
+    await asyncio.wait_for(cloud.closed.wait(), WAIT)  # the connection is released
+    await harness.close()
+
+
+async def test_a_dial_that_times_out_is_a_lost_connection() -> None:
+    async def dial() -> ControlChannel:
+        raise asyncio.TimeoutError  # a connector that gives up without an error of its own
+
+    console = _RecordingConsole()
+    args = build_parser().parse_args(["list"])
+    transport = MemoryNetwork().transport()
+    code = await run(args, transport=transport, connect=dial, console=console)
+    assert code == EXIT_CONNECTION_LOST
+    assert console.lines == ["Connection lost: the cloud service did not answer in time"]
+
+
+@pytest.mark.parametrize("reply", ["of another kind", "for another session"])
+async def test_a_reply_to_connect_that_does_not_fit_the_request_is_a_protocol_error(
+    reply: str,
+) -> None:
+    argv = ["connect", ROBOT_ID, "--quiet", "--script", "quit"]
+    harness, console, running, cloud, hello, request = await _start_cli_connect(argv)
+    hs = await harness.open_session(
+        cloud, public_key=hello.public_key, activate=False, req_id=request.req_id
+    )
+    answer: Message = Disconnected(req_id=request.req_id, session_id=hs.session_id)
+    shown = "Protocol error: unexpected reply 'disconnected' to connect_robot"
+    if reply == "for another session":
+        answer = SessionActive(session_id="session-9", req_id=request.req_id)
+        shown = "Protocol error: session 'session-9' was not established locally"
+    await cloud.send(answer)
+    assert await running == EXIT_CLOUD_ERROR
+    assert console.lines == [shown]
+    await harness.close()
+    assert harness.network.node_count == 0  # the session that was set up is released
