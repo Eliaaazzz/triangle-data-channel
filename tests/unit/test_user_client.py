@@ -14,6 +14,7 @@ from common.protocol import (
     Disconnected,
     DisconnectRobot,
     Error,
+    HeartbeatAck,
     Hello,
     ListRobots,
     PeerDescriptor,
@@ -185,6 +186,22 @@ async def test_start_channel_closed_before_welcome_raises_channel_closed() -> No
         await cloud.close()
         with pytest.raises(ChannelClosed):
             await start_task
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_message_that_comes_before_the_welcome_does_not_end_the_start() -> None:
+    harness = MemberHarness(Role.USER)
+    client = UserClient(_fast_config(), transport=harness.transport, connect=harness.connect)
+    try:
+        start_task = asyncio.create_task(client.start())
+        cloud = await harness.accept()
+        hello = await cloud.expect(Hello)
+        await cloud.send(HeartbeatAck(seq=1))  # an answer to nothing this client sent
+        await cloud.send(Welcome(user_id=hello.user_id))
+        await asyncio.wait_for(start_task, PATIENT)
+        assert client.connected
     finally:
         await client.close()
         await harness.close()

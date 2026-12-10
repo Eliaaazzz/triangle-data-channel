@@ -21,6 +21,7 @@ from tests.unit.test_user_client import (
     _start_client,
     _stops,
 )
+from tests.unit.test_user_client_close import _HeldClose
 from user.client import UserClient
 
 
@@ -142,3 +143,45 @@ async def test_a_close_during_the_dial_of_start_leaves_no_connection_behind() ->
     tasks = [task.get_name() for task in asyncio.all_tasks()]
     assert not any(name.startswith(("user-watch", "control-reader")) for name in tasks)
     await harness.close()
+
+
+async def test_a_disconnect_after_the_control_connection_dropped_ends_the_session_here() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        held = _HeldClose(client)
+        await cloud.close()  # the cloud service drops the connection
+        await asyncio.wait_for(held.entered.wait(), PATIENT)  # the end of the session has begun
+        disconnecting = asyncio.create_task(client.disconnect())
+        await eventually(
+            lambda: held.reasons == ["control_lost", "user_requested"], what="the disconnect"
+        )
+        held.release.set()
+        # Nothing of this session moved the robot, so no stop is in doubt.
+        assert await asyncio.wait_for(disconnecting, PATIENT) is True
+        assert session.close_reason == "control_lost"
+        assert client.session is None
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_session_that_ends_during_the_stop_of_a_disconnect_is_not_ended_again() -> None:
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        await _moving_and_deaf(hs, session)
+        disconnecting = asyncio.create_task(client.disconnect())
+        await eventually(lambda: _stops(hs) != [], what="a stop at the robot")
+        await cloud.send(SessionClosed(session_id=hs.session_id, reason="robot_disconnected"))
+        # The robot never confirmed the stop, and the session is over already.
+        assert await asyncio.wait_for(disconnecting, PATIENT) is False
+        assert session.close_reason == "robot_disconnected"
+        assert not any(isinstance(message, DisconnectRobot) for message in cloud.pending())
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()

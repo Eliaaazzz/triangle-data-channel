@@ -12,6 +12,7 @@ from common.protocol import (
     ConnectRobot,
     Disconnected,
     DisconnectRobot,
+    Error,
     PeerDescriptor,
     SessionActive,
     SessionClosed,
@@ -20,7 +21,7 @@ from common.protocol import (
 )
 from common.topics import Role
 from tests.harness import MemberHarness
-from tests.helpers import ROBOT_ID
+from tests.helpers import ROBOT_ID, eventually
 from tests.unit.test_user_client import PATIENT, _fast_config, _start_client
 
 # Long enough for the offer to arrive on a busy machine, short enough to wait for.
@@ -136,3 +137,81 @@ async def test_a_connect_cancelled_as_its_session_becomes_active_still_ends_it()
     finally:
         await client.close()
         await harness.close()
+
+
+async def test_an_activation_that_comes_while_the_client_closes_does_not_revive_the_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    harness = MemberHarness(Role.USER)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        connecting = asyncio.create_task(client.connect_robot(ROBOT_ID))
+        request = await cloud.expect(ConnectRobot)
+        hs = await harness.open_session(
+            cloud, public_key=hello.public_key, activate=False, req_id=request.req_id
+        )
+        session = client.session
+        assert session is not None
+        release = asyncio.Event()
+
+        async def slow_to_end() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+                raise
+
+        session._tasks.spawn(slow_to_end(), name="slow-to-end")
+        closing = asyncio.create_task(client.close())
+        await eventually(lambda: session.closed, what="the close of the session")
+        # The session has closed, and its mesh is not released yet when the activation comes.
+        await cloud.send(SessionActive(session_id=hs.session_id, req_id=request.req_id))
+        assert await asyncio.wait_for(connecting, PATIENT) is session
+        assert not session.active
+        release.set()
+        await asyncio.wait_for(closing, PATIENT)
+        assert "push handler failed" not in caplog.text
+        await hs.close()
+        assert harness.network.node_count == 0
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_a_session_offered_while_a_failed_setup_is_cleaned_up_is_closed_with_it() -> None:
+    harness = MemberHarness(Role.USER)
+    client, cloud, hello = await _start_client(harness)
+    try:
+        connecting = asyncio.create_task(client.connect_robot(ROBOT_ID))
+        request = await cloud.expect(ConnectRobot)
+        await harness.open_session(
+            cloud, public_key=hello.public_key, activate=False, req_id=request.req_id
+        )
+        participant = client._participant
+        assert participant is not None
+        close, ended, resume = participant.close, asyncio.Event(), asyncio.Event()
+
+        async def late_return(reason: str = "local_close", detail: str = "") -> None:
+            await close(reason, detail)
+            ended.set()
+            await resume.wait()  # the caller goes on a moment after the session ended
+
+        participant.close = late_return  # type: ignore[method-assign]
+        failed = Error(code=ErrorCode.PEER_SETUP_FAILED.value, message="no", req_id=request.req_id)
+        await cloud.send(failed)
+        await asyncio.wait_for(ended.wait(), PATIENT)
+        # In that moment the cloud service offers another session, which nobody asked for.
+        second = await harness.open_session(cloud, public_key=hello.public_key, activate=False)
+        offered = client.session
+        assert offered is not None
+        assert offered.session_id == second.session_id
+        resume.set()
+        with pytest.raises(CloudError) as exc_info:
+            await connecting
+        assert exc_info.value.code == ErrorCode.PEER_SETUP_FAILED.value
+        assert client.session is None
+        assert offered.close_reason == "setup_failed"
+    finally:
+        await client.close()
+        await harness.close()
+    assert harness.network.node_count == 0
