@@ -29,6 +29,9 @@ source = ["common", "cloud_service", "robot", "user"]
 branch = true
 # The tests run the programs as subprocesses too. Measure those runs as well.
 patch = ["subprocess"]
+# CI combines the data of its Windows, Linux and macOS jobs, which check the code out in
+# different directories. Every program the tests start runs in the project root.
+relative_files = true
 
 [tool.coverage.report]
 show_missing = true
