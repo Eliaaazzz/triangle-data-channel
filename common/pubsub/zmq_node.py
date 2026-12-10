@@ -48,16 +48,16 @@ from common.pubsub.base import (
 from common.pubsub.hosts import advertised_host, bind_address
 from common.tasks import Teardown
 
-if sys.platform == "win32":
-    # asyncio's default loop on Windows (Proactor) has no add_reader. pyzmq supports it with
-    # a helper selector thread from tornado and warns once. The programs and the tests run a
-    # selector loop (common/event_loop.py). A caller may still bring a Proactor loop, and
-    # ``_check_asyncio_support`` makes sure tornado is present for that case.
-    warnings.filterwarnings(
-        "ignore",
-        message="Proactor event loop does not implement add_reader",
-        category=RuntimeWarning,
-    )
+# asyncio's default loop on Windows (Proactor) has no add_reader. pyzmq supports it with a
+# helper selector thread from tornado and warns once. The programs and the tests run a
+# selector loop (common/event_loop.py). A caller may still bring a Proactor loop, and
+# ``_check_asyncio_support`` makes sure tornado is present for that case. Only Windows has a
+# Proactor loop, so the filter matches nothing elsewhere.
+warnings.filterwarnings(
+    "ignore",
+    message="Proactor event loop does not implement add_reader",
+    category=RuntimeWarning,
+)
 
 _ZAP_DOMAIN = "mesh"
 _FRAME_COUNT = 3  # topic, header, payload
