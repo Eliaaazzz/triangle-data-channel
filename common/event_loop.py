@@ -53,17 +53,19 @@ def selector_policy() -> asyncio.AbstractEventLoopPolicy:
 def run(main: Coroutine[Any, Any, _T]) -> _T:
     """Run ``main`` like ``asyncio.run``, on a loop from ``new_event_loop``."""
     if sys.platform != "win32":
-        return asyncio.run(main)
+        # Linux and macOS only. asyncio's own signal handlers there use the wakeup descriptor.
+        return asyncio.run(main)  # pragma: no cover
     if sys.version_info >= (3, 11):
         with asyncio.Runner(loop_factory=new_event_loop) as runner:
             return runner.run(_woken_by_signals(main))
-    # Python 3.10 has no Runner. Its asyncio.run takes the loop from the policy.
-    previous = asyncio.get_event_loop_policy()
-    asyncio.set_event_loop_policy(selector_policy())
-    try:
-        return asyncio.run(_woken_by_signals(main))
-    finally:
-        asyncio.set_event_loop_policy(previous)
+    else:  # pragma: no cover
+        # Python 3.10 only. It has no Runner, and its asyncio.run takes the loop from the policy.
+        previous = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(selector_policy())
+        try:
+            return asyncio.run(_woken_by_signals(main))
+        finally:
+            asyncio.set_event_loop_policy(previous)
 
 
 async def _woken_by_signals(main: Coroutine[Any, Any, _T]) -> _T:
