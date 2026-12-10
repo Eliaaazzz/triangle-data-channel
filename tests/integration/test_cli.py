@@ -6,10 +6,14 @@ exactly as a person would, and read their output.
 
 from __future__ import annotations
 
+import itertools
+import json
 import os
+import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Iterator, Sequence
 
 import pytest
@@ -22,6 +26,14 @@ ROBOT_ID = "jetbot-01"
 WAIT = 30.0
 SECRET = "cli-test-secret-0123456789abcdefg"
 QUIET = {"MESH_QUIET_HEARTBEATS": "1"}
+ROLES = ("robot", "user", "player")
+# The six directed links of the triangle, as (receiver, sender).
+LINKS = frozenset(itertools.permutations(ROLES, 2))
+# How an entity logs a status message it received.
+RECEIVED_STATUS = re.compile(
+    r"\[(?P<receiver>robot|user|player):[^\]]*\] RECV robot/[^/]+/status "
+    r"from=(?P<sender>\w+) seq=\d+ (?P<body>\{.*\})$"
+)
 
 
 class Stage:
@@ -93,10 +105,36 @@ class NoProgram:
         raise AssertionError(f"the demo started the {label} program")
 
 
-def test_the_demo_script_shows_every_step_of_the_brief() -> None:
-    result = run_demo("--script", "say hi player; sleep 1.2; forward; sleep 0.5; stop; quit")
-    output = result.stdout
-    assert result.returncode == 0, output + result.stderr
+def heartbeats_shown(output: str) -> dict[tuple[str, str], int]:
+    """How many status heartbeats each receiver shows per sender. A note or an event is news."""
+    shown: Counter[tuple[str, str]] = Counter()
+    for line in output.splitlines():
+        match = RECEIVED_STATUS.search(line)
+        if match is None:
+            continue
+        body = json.loads(match["body"])
+        if not {"event", "note"} & body.keys() and body.get("state") != "offline":
+            shown[(match["receiver"], match["sender"])] += 1
+    return dict(shown)
+
+
+def received(receiver: str, sender: str, body: str, topic: str = "status") -> str:
+    """A line as an entity logs a message it received."""
+    message = f"RECV robot/{ROBOT_ID}/{topic} from={sender} seq=7 {body}"
+    return f"12:00:00.000 INFO    [{receiver}] {message}"
+
+
+@pytest.fixture(scope="module")
+def demo_run() -> subprocess.CompletedProcess[str]:
+    """One run of the demo with a short operator script, for the tests that read its output."""
+    return run_demo("--script", "say hi player; sleep 1.2; forward; sleep 0.5; stop; quit")
+
+
+def test_the_demo_script_shows_every_step_of_the_brief(
+    demo_run: subprocess.CompletedProcess[str],
+) -> None:
+    output = demo_run.stdout
+    assert demo_run.returncode == 0, output + demo_run.stderr
     # Robot -> Player and User: the sensor sample of the brief.
     assert "player | " in output
     assert f'RECV robot/{ROBOT_ID}/sensor from=robot seq=1 {{"state": 25.5}}' in output
@@ -113,6 +151,48 @@ def test_the_demo_script_shows_every_step_of_the_brief() -> None:
     assert "stop() -> motors left=+0.00 right=+0.00" in output
     assert "Stopped (confirmed idle)." in output
     assert "exited with code 0" in output  # the Player left in order
+
+
+def test_each_entity_shows_the_first_status_from_each_peer_and_no_later_heartbeat(
+    demo_run: subprocess.CompletedProcess[str],
+) -> None:
+    assert demo_run.returncode == 0, demo_run.stdout + demo_run.stderr
+    # Six lines: the robot among them shows what it receives from the Player.
+    assert heartbeats_shown(demo_run.stdout) == dict.fromkeys(LINKS, 1)
+
+
+def test_all_shows_every_status_heartbeat() -> None:
+    # The session outlasts one status interval, so every link carries several heartbeats.
+    result = run_demo("--all", "--script", "sleep 1.5; quit")
+    assert result.returncode == 0, result.stdout + result.stderr
+    shown = heartbeats_shown(result.stdout)
+    assert set(shown) == LINKS
+    assert all(count > 1 for count in shown.values()), shown
+
+
+def test_the_demo_hides_a_heartbeat_once_its_link_has_shown_a_status() -> None:
+    show = demo.HeartbeatFilter()
+    beat = '{"entity": "player", "state": "online", "hears": ["robot"]}'
+    assert show(received("robot:jetbot-01", "player", beat))
+    assert not show(received("robot:jetbot-01", "player", beat))
+    # Each link counts on its own: another sender, another receiver, the Player of a new session.
+    assert show(received("robot:jetbot-01", "user", beat))
+    assert show(received("user:operator", "player", beat))
+    assert show(received("player:0123456789abcdef", "robot", beat))
+    assert show(received("player:fedcba9876543210", "robot", beat))
+    # News is always shown: a note, an event, a goodbye, and a body that is no JSON object.
+    for body in (
+        '{"entity": "user", "state": "online", "note": "hello"}',
+        '{"entity": "robot", "state": "moving", "event": "command_executed"}',
+        '{"entity": "player", "state": "offline"}',
+        "[1, 2]",
+        "{broken",
+    ):
+        assert show(received("robot:jetbot-01", "player", body)), body
+    # So is every line that is no received status.
+    assert show(received("user:operator", "robot", '{"state": 25.5}', topic="sensor"))
+    assert show(received("user:operator", "robot", '{"state": 25.5}', topic="sensor"))
+    assert show("Stopped (confirmed idle).")
 
 
 def test_list_connect_errors_and_exit_codes(stage: Stage) -> None:

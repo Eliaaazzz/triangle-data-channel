@@ -7,23 +7,30 @@
 Every entity is a real, separate program, started the same way the README starts them by
 hand. Their output is relayed here with a prefix, so one terminal shows what each entity
 receives. The Player is spawned by the cloud service when the operator connects.
+
+Each entity receives a status heartbeat from each of its two peers once a second. The demo
+shows the first status message on each of these six links and hides the later heartbeats.
+Every other message an entity receives is shown. ``--all`` shows the heartbeats too.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
+import re
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from common.config import is_loopback
+from common.teleop import STATE_OFFLINE
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_HOST = "127.0.0.1"
@@ -37,6 +44,7 @@ STOP_TIMEOUT = 5.0
 # How often a wait for a line looks at the processes it watches.
 WATCH_INTERVAL = 0.1
 DEFAULT_TIME_LIMIT = 300.0
+# Every program prints every heartbeat it receives. The demo hides the repeated ones itself.
 QUIET_ENV = "MESH_QUIET_HEARTBEATS"
 PLAYER_MARK = "[player"
 # The demo runs the cloud service in dev mode, which refuses to start next to a secret.
@@ -44,6 +52,15 @@ AUTH_ENV = ("MESH_AUTH_SECRET", "MESH_TOKEN", "MESH_DEV")
 WINDOWS = os.name == "nt"
 # Windows: each program gets its own process group, so it can be sent Ctrl+Break alone.
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+# How an entity logs a status message it received (``common.mesh.MeshSession``):
+# "<time> <level> [<entity>] RECV robot/<robot id>/status from=<peer> seq=<n> <json body>".
+RECEIVED_STATUS = re.compile(
+    r"^\S+ +\S+ +\[(?P<receiver>[^\]]+)\] RECV \S+/status from=(?P<sender>\S+) seq=\d+ "
+    r"(?P<body>.*)$"
+)
+
+# Decides whether a line of output is echoed. Every line is kept for ``wait_for_line``.
+LineFilter = Callable[[str], bool]
 
 
 class ProcessExited(RuntimeError):
@@ -57,11 +74,51 @@ def free_port(host: str = DEFAULT_HOST) -> int:
         return int(probe.getsockname()[1])
 
 
+def is_heartbeat(body: str) -> bool:
+    """True for a status body without news, by the rule of ``common.mesh.MeshSession``.
+
+    A note, an event and the offline goodbye are news. A body that is no JSON object counts
+    as news too, so that it is shown.
+    """
+    try:
+        status = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(status, dict)
+        and "event" not in status
+        and "note" not in status
+        and status.get("state") != STATE_OFFLINE
+    )
+
+
+class HeartbeatFilter:
+    """Shows the first status message on each link and hides the later heartbeats.
+
+    A link is a receiving entity and the peer that sent the message. The first status
+    message on a link shows that the link works, and the heartbeats after it repeat that
+    once a second. Every line that is no received status message is shown.
+    """
+
+    def __init__(self) -> None:
+        self._links: set[tuple[str, str]] = set()
+
+    def __call__(self, line: str) -> bool:
+        match = RECEIVED_STATUS.match(line)
+        if match is None:
+            return True
+        link = (match["receiver"], match["sender"])
+        if link not in self._links:
+            self._links.add(link)
+            return True
+        return not is_heartbeat(match["body"])
+
+
 class ManagedProcess:
     """A child Python module whose output is relayed line by line with a prefix.
 
     ``spawns_player`` marks the cloud service: the Players it spawns write to its output, so
-    their lines are relayed under the label ``player``.
+    their lines are relayed under the label ``player``. ``show`` picks the lines to echo.
     """
 
     def __init__(
@@ -73,11 +130,13 @@ class ManagedProcess:
         env: Mapping[str, str] | None = None,
         echo: bool = True,
         spawns_player: bool = False,
+        show: LineFilter | None = None,
     ) -> None:
         self.label = label
         self.lines: list[str] = []
         self._echo = echo
         self._spawns_player = spawns_player
+        self._show = show
         self._changed = threading.Condition()
         self._finished = False
         self._process = subprocess.Popen(
@@ -115,7 +174,7 @@ class ManagedProcess:
             with self._changed:
                 self.lines.append(line)
                 self._changed.notify_all()
-            if self._echo:
+            if self._echo and (self._show is None or self._show(line)):
                 label = "player" if self._spawns_player and PLAYER_MARK in line else self.label
                 sys.stdout.write(f"{label:>6} | {line}\n")
                 sys.stdout.flush()
@@ -236,7 +295,7 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="print the periodic status heartbeats too (three entities, one per second each)",
+        help="print every status heartbeat (by default each of the six links shows its first)",
     )
     parser.add_argument(
         "--time-limit",
@@ -260,36 +319,48 @@ def stop_all(started: Sequence[ManagedProcess]) -> None:
             sys.stderr.write(f"demo: could not stop {process.label}: {exc!r}\n")
 
 
+class Launcher:
+    """Starts the programs of the demo with the same settings, and keeps them for ``stop_all``."""
+
+    def __init__(self, *, show_all: bool) -> None:
+        self.started: list[ManagedProcess] = []
+        self._show_all = show_all
+        # An empty value counts as unset: no secret next to dev mode, and no quiet heartbeats.
+        self._env = dict.fromkeys((*AUTH_ENV, QUIET_ENV), "")
+
+    def start(
+        self, label: str, module: str, arguments: Sequence[str], *, spawns_player: bool = False
+    ) -> ManagedProcess:
+        process = ManagedProcess(
+            label,
+            module,
+            arguments,
+            env=self._env,
+            spawns_player=spawns_player,
+            show=None if self._show_all else HeartbeatFilter(),
+        )
+        self.started.append(process)
+        return process
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
     port = args.port or free_port(args.host)
     url = f"ws://{args.host}:{port}"
-    env = dict.fromkeys(AUTH_ENV, "")  # an empty value counts as unset
-    if not args.all:
-        env[QUIET_ENV] = "1"
-    started: list[ManagedProcess] = []
+    launcher = Launcher(show_all=args.all)
     try:
-        cloud = ManagedProcess(
+        cloud = launcher.start(
             "cloud",
             "cloud_service",
             ["--dev", "--host", args.host, "--port", str(port)],
-            env=env,
             spawns_player=True,
         )
-        started.append(cloud)
         cloud.wait_for_line("cloud service listening")
-        robot = ManagedProcess(
-            "robot", "robot", ["--robot-id", args.robot_id, "--cloud-url", url], env=env
-        )
-        started.append(robot)
+        robot = launcher.start("robot", "robot", ["--robot-id", args.robot_id, "--cloud-url", url])
         cloud.wait_for_line(f"robot {args.robot_id} registered", watch=[robot])
-        user = ManagedProcess(
-            "user",
-            "user",
-            ["--cloud-url", url, "connect", args.robot_id, "--script", args.script],
-            env=env,
+        user = launcher.start(
+            "user", "user", ["--cloud-url", url, "connect", args.robot_id, "--script", args.script]
         )
-        started.append(user)
         return user.wait(args.time_limit)
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"demo failed: the operator script ran longer than {args.time_limit} s\n")
@@ -300,7 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     finally:
-        stop_all(started)
+        stop_all(launcher.started)
 
 
 if __name__ == "__main__":
