@@ -23,6 +23,8 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from common.config import is_loopback
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_ROBOT_ID = "jetbot-01"
@@ -205,9 +207,29 @@ class ManagedProcess:
         self._process.wait()
 
 
+def host_problem(host: str) -> str | None:
+    """Why the demo cannot run its programs on ``host``, or None if it can."""
+    if ":" in host:
+        return (
+            f"--host {host!r} looks like an IPv6 address. The data plane uses IPv4 addresses "
+            "and host names only: use 127.0.0.1 or localhost"
+        )
+    if not is_loopback(host):  # the rule the cloud service applies to --dev
+        return (
+            f"--host {host!r} is not a loopback address. The demo runs the cloud service with "
+            "--dev, which turns authentication off and so accepts a loopback address only: "
+            "use 127.0.0.1 or localhost"
+        )
+    return None
+
+
 def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--host", default=DEFAULT_HOST, help="interface of the cloud service")
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help="loopback interface of the cloud service: an IPv4 address or a host name",
+    )
     parser.add_argument("--port", type=int, default=0, help="cloud port, 0 picks a free one")
     parser.add_argument("--robot-id", default=DEFAULT_ROBOT_ID)
     parser.add_argument("--script", default=DEFAULT_SCRIPT, help="operator commands, ';' separated")
@@ -222,7 +244,11 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         default=DEFAULT_TIME_LIMIT,
         help="give up when the operator script has not finished after this many seconds",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    problem = host_problem(args.host)
+    if problem is not None:
+        parser.error(problem)  # exits with code 2, like any other bad argument
+    return args
 
 
 def stop_all(started: Sequence[ManagedProcess]) -> None:

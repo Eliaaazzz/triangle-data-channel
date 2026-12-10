@@ -75,16 +75,26 @@ def text(process: ManagedProcess) -> str:
     return "\n".join(process.lines)
 
 
-def test_the_demo_script_shows_every_step_of_the_brief() -> None:
-    script = "say hi player; sleep 1.2; forward; sleep 0.5; stop; quit"
-    result = subprocess.run(
-        [sys.executable, "demo.py", "--script", script],
+def run_demo(*arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "demo.py", *arguments],
         cwd=ROOT,
         capture_output=True,
         text=True,
         timeout=90,
         check=False,
     )
+
+
+class NoProgram:
+    """Stands in for ``demo.ManagedProcess`` where the demo must start no program at all."""
+
+    def __init__(self, label: str, *_: object, **__: object) -> None:
+        raise AssertionError(f"the demo started the {label} program")
+
+
+def test_the_demo_script_shows_every_step_of_the_brief() -> None:
+    result = run_demo("--script", "say hi player; sleep 1.2; forward; sleep 0.5; stop; quit")
     output = result.stdout
     assert result.returncode == 0, output + result.stderr
     # Robot -> Player and User: the sensor sample of the brief.
@@ -247,6 +257,41 @@ def test_only_the_cloud_service_relays_lines_under_the_player_label(
     assert refusal, lines
     assert all(line.startswith(" robot | ") for line in refusal)
     assert not any(line.startswith("player | ") for line in lines)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [["--host", "::1"], ["--host", "::1", "--port", "8765"], ["--host", "[::1]"]],
+)
+def test_the_demo_refuses_an_ipv6_host_before_it_starts_a_program(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(demo, "ManagedProcess", NoProgram)
+    with pytest.raises(SystemExit) as refused:
+        demo.main(arguments)
+    assert refused.value.code == 2
+    error = capsys.readouterr().err
+    assert repr(arguments[1]) in error
+    assert "IPv4" in error
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.0.2.10", "robots.example"])
+def test_the_demo_refuses_a_host_beyond_loopback_because_dev_mode_has_no_authentication(
+    host: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(demo, "ManagedProcess", NoProgram)
+    with pytest.raises(SystemExit) as refused:
+        demo.main(["--host", host])
+    assert refused.value.code == 2
+    error = capsys.readouterr().err
+    assert repr(host) in error
+    assert "loopback" in error
+
+
+def test_the_demo_runs_on_a_loopback_host_name() -> None:
+    result = run_demo("--host", "localhost", "--script", "quit")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "cloud service listening on ws://localhost:" in result.stdout
 
 
 def test_a_process_that_exits_before_its_line_is_reported_with_its_exit_code() -> None:
