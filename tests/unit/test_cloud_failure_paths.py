@@ -10,7 +10,18 @@ import pytest
 from cloud_service.server import CLOSE_GOING_AWAY
 from cloud_service.sessions import _finish_all
 from common.errors import CloseReason, CloudError, ErrorCode
-from common.protocol import ConnectRobot, Register, Registered, SessionOffer, SessionReady
+from common.protocol import (
+    ConnectRobot,
+    Disconnected,
+    DisconnectRobot,
+    Heartbeat,
+    HeartbeatAck,
+    Register,
+    Registered,
+    SessionFailed,
+    SessionOffer,
+    SessionReady,
+)
 from tests.helpers import ROBOT_ID, eventually
 from tests.system import (
     PLAYER_ENDPOINT,
@@ -20,8 +31,11 @@ from tests.system import (
     closed_with,
     failed_with,
     fast_cloud_config,
+    nothing_left_behind,
     scripted_player,
     scripted_robot,
+    scripted_session,
+    scripted_user,
     stalling_robot,
     stalling_user,
 )
@@ -105,6 +119,36 @@ async def test_a_registration_that_replaces_a_connection_still_closes_it_while_t
         assert errors_logged(caplog) == []
 
 
+async def test_a_robot_registers_again_while_the_user_ends_its_old_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = fast_cloud_config(member_send_timeout=5.0, **PATIENT)
+    async with InProcessCloud(config) as cloud:
+        robot, user = await scripted_robot(cloud), await scripted_user(cloud)
+        player, session_id = await scripted_session(cloud, robot, user)
+        client, server_end = StallingChannel.pair("client-2", "cloud")
+        server_end.hold_on = Registered  # the registration waits here, its old session open
+        again = await cloud.scripted_on(client, server_end)
+        await again.send(
+            Register(robot_id=ROBOT_ID, instance_id="instance-1", public_key=ROBOT_KEY)
+        )
+        await asyncio.wait_for(server_end.holding.wait(), 2.0)
+
+        await user.send(DisconnectRobot(req_id="bye", session_id=session_id))
+        for member in (robot, player, user):
+            await closed_with(member, CloseReason.USER_REQUESTED)
+        await user.expect(Disconnected)
+        server_end.release.set()  # the registration goes on to end a session that is gone
+
+        await again.expect(Registered)
+        await again.send(Heartbeat(seq=1))
+        await again.expect(HeartbeatAck)  # the robot is registered on its new connection
+        await asyncio.wait_for(robot.closed.wait(), 2.0)  # the replaced connection is closed
+        assert robot.pending() == []  # the session it had was closed once, by the user
+        await nothing_left_behind(cloud)
+        assert errors_logged(caplog) == []
+
+
 # ------------------------------------------------------------- steps that fail side by side
 
 
@@ -139,6 +183,34 @@ async def test_finish_all_logs_nothing_when_at_most_one_step_fails(
         with pytest.raises(CloudError, match="alone"):
             await _finish_all(_succeeds(), _fails("alone"))
     assert not [r for r in caplog.records if r.name == "cloud.sessions"]
+
+
+async def test_a_setup_that_fails_twice_tells_the_members_the_first_reason() -> None:
+    config = fast_cloud_config(member_send_timeout=5.0, **PATIENT)
+    async with InProcessCloud(config) as cloud:
+        cloud.launcher.silent = True
+        robot, robot_link = await stalling_robot(cloud)
+        user = await scripted_user(cloud)
+        # While the offer to the robot is on its way, the setup looks at nothing else.
+        robot_link.hold_on = SessionOffer
+        await user.send(ConnectRobot(req_id="connect-1", robot_id=ROBOT_ID))
+        player, spec = await scripted_player(cloud)
+        await player.expect(SessionOffer)
+        await player.send(SessionReady(session_id=spec.session_id, endpoint=PLAYER_ENDPOINT))
+        await user.expect(SessionOffer)
+        await asyncio.wait_for(robot_link.holding.wait(), 2.0)
+
+        # Two failures meanwhile: the user reports one, then its connection closes.
+        await user.send(SessionFailed(session_id=spec.session_id, reason="no free port"))
+        await user.close()
+        await eventually(lambda: cloud.server.connection_count == 2, what="the user's link gone")
+        robot_link.release.set()
+
+        await robot.expect(SessionOffer)
+        notice = await closed_with(robot, CloseReason.SETUP_FAILED)
+        assert notice.detail == "the user could not join the mesh: no free port"
+        assert (await closed_with(player, CloseReason.SETUP_FAILED)).detail == notice.detail
+        await nothing_left_behind(cloud)
 
 
 async def test_two_offers_that_fail_leave_the_second_failure_in_the_debug_log(
