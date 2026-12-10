@@ -201,9 +201,9 @@ class _AuthenticationThread(AuthenticationThread):
         try:
             loop.run_until_complete(self._run())
         finally:
-            if self.pipe:
-                self.pipe.close()
-                self.pipe = None
+            # pyzmq's run() closes the pipe only if it is set. It always is: the thread gets it
+            # when it is made, and pyzmq's loop never clears it.
+            self.pipe.close()
             loop.close()
 
 
