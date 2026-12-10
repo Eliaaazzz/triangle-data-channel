@@ -765,8 +765,14 @@ async def test_input_that_stays_undecodable_ends_like_end_of_file() -> None:
     assert await asyncio.wait_for(_read_all(_FlakyStream(lines)), 2.0) == ["forward"]
 
 
-def test_the_help_names_every_setting_that_has_no_flag() -> None:
-    text = build_parser().format_help()
+@pytest.mark.parametrize("command", [[], ["list"], ["connect"]], ids=["top", "list", "connect"])
+def test_the_help_of_each_command_names_every_setting_that_has_no_flag(
+    command: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args([*command, "--help"])
+    assert exc_info.value.code == 0
+    text = capsys.readouterr().out
     timings = [f.name for f in fields(UserConfig) if f.name.endswith(("_timeout", "_interval"))]
     assert len(timings) == 5
     for name in ("token", "quiet_heartbeats", *timings):

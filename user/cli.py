@@ -382,20 +382,27 @@ class _StdinLineSource:
 
 def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for ``python -m user``."""
+    # The help of each command ends with the settings that exist only as variables.
+    epilog = environment_help(ENVIRONMENT_ONLY)
+    raw = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="python -m user",
         description="Operator CLI for robot teleop.",
-        epilog=environment_help(ENVIRONMENT_ONLY),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=epilog,
+        formatter_class=raw,
     )
     add_user_arguments(parser)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    list_parser = subparsers.add_parser("list", help="List robots registered with the cloud.")
+    list_parser = subparsers.add_parser(
+        "list", help="List robots registered with the cloud.", epilog=epilog, formatter_class=raw
+    )
     add_user_arguments(list_parser, suppress_defaults=True)
     list_parser.add_argument("--json", action="store_true", help="Print the robot list as JSON.")
 
-    connect_parser = subparsers.add_parser("connect", help="Connect to one robot session.")
+    connect_parser = subparsers.add_parser(
+        "connect", help="Connect to one robot session.", epilog=epilog, formatter_class=raw
+    )
     add_user_arguments(connect_parser, suppress_defaults=True)
     connect_parser.add_argument("robot_id", help="Target robot identifier.")
     connect_parser.add_argument(
