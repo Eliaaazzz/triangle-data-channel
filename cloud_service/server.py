@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from cloud_service.config import CloudConfig
 from cloud_service.connection import Connection
@@ -23,6 +23,7 @@ from common.auth import verify_token
 from common.control import ControlChannel
 from common.errors import ChannelClosed, CloseReason, CloudError, ErrorCode, ProtocolError
 from common.protocol import (
+    MAX_MESSAGE_BYTES,
     PROTOCOL_VERSION,
     ConnectRobot,
     Disconnected,
@@ -37,6 +38,7 @@ from common.protocol import (
     PlayerHello,
     Register,
     Registered,
+    RobotInfo,
     RobotList,
     SessionFailed,
     SessionReady,
@@ -126,7 +128,7 @@ class CloudServer:
 
     async def handle_connection(self, channel: ControlChannel) -> None:
         """Serve one control connection until it closes. Never raises."""
-        connection = Connection(channel)
+        connection = Connection(SizeLimitedChannel(channel))
         if self._closing:
             await self._reject(connection, ErrorCode.SERVER_SHUTDOWN, "the server is stopping")
             return
@@ -323,7 +325,7 @@ class CloudServer:
             await self._on_heartbeat(connection, message)
             return
         if connection.kind is Role.USER and isinstance(message, ListRobots):
-            await connection.send(RobotList(req_id=message.req_id, robots=self.registry.list()))
+            await connection.send(_robot_list(message.req_id, self.registry.list()))
             return
         if connection.kind is Role.USER and isinstance(message, ConnectRobot):
             self.sessions.start(
@@ -394,6 +396,87 @@ class CloudServer:
                 expired.connection.close(CLOSE_POLICY, "heartbeat timeout"),
                 name="close-expired",
             )
+
+
+class SizeLimitedChannel(ControlChannel):
+    """Wraps a channel so that no frame above ``MAX_MESSAGE_BYTES`` goes out.
+
+    A peer closes its connection when a frame passes the limit (WebSocket close code 1009).
+    This channel logs such a message as an error and sends a short ``error`` in its place, so
+    the peer loses that one message and keeps its connection.
+    """
+
+    def __init__(self, inner: ControlChannel) -> None:
+        self._inner = inner
+
+    @property
+    def remote(self) -> str:
+        return self._inner.remote
+
+    @property
+    def remote_is_local(self) -> bool:
+        return self._inner.remote_is_local
+
+    async def send(self, message: Message) -> None:
+        size = _encoded_size(message)
+        if size > MAX_MESSAGE_BYTES:
+            _logger.error(
+                "%s: a %s of %d bytes passes the limit of %d bytes, sending an error in its place",
+                self.remote,
+                message.TYPE,
+                size,
+                MAX_MESSAGE_BYTES,
+            )
+            message = _short_error_for(message)
+        await self._inner.send(message)
+
+    async def receive(self) -> Message:
+        return await self._inner.receive()
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        await self._inner.close(code, reason)
+
+
+def _encoded_size(message: Message) -> int:
+    """Bytes of ``message`` on the wire. The size limit counts UTF-8 bytes."""
+    return len(message.encode().encode("utf-8", "surrogatepass"))
+
+
+_EMPTY_ROBOT_LIST = _encoded_size(RobotList(req_id=""))
+
+
+def _short_error_for(message: Message) -> Error:
+    """The ``error`` that goes out in place of ``message``. It keeps the ``req_id`` if it fits."""
+    text = f"the {message.TYPE} message is larger than {MAX_MESSAGE_BYTES} bytes"
+    req_id = getattr(message, "req_id", None)
+    error = Error(code=ErrorCode.INTERNAL_ERROR.value, message=text, req_id=req_id)
+    if _encoded_size(error) <= MAX_MESSAGE_BYTES:
+        return error
+    # Only a req_id can make this error too long, and then no message can carry it back.
+    return Error(code=ErrorCode.INTERNAL_ERROR.value, message=text)
+
+
+def _robot_list(req_id: str, robots: Sequence[RobotInfo]) -> RobotList:
+    """The ``robot_list`` reply with as many of ``robots``, in order, as fit into one message.
+
+    ``omitted`` counts the rows left out. The registry lists online robots first, so robots
+    that went offline are the first to be left out.
+    """
+    # The reply without rows and without the digits of ``omitted``, which JSON writes in decimal.
+    bare = _encoded_size(RobotList(req_id=req_id)) - len("0")
+    rows = 0  # bytes of the rows shown so far, with the commas between them
+    shown = 0
+    for row in robots:
+        rows += _row_size(row) + (1 if shown else 0)
+        if bare + len(str(len(robots) - shown - 1)) + rows > MAX_MESSAGE_BYTES:
+            break
+        shown += 1
+    return RobotList(req_id=req_id, robots=list(robots[:shown]), omitted=len(robots) - shown)
+
+
+def _row_size(row: RobotInfo) -> int:
+    """Bytes that ``row`` adds to an encoded ``robot_list``, without the comma in front of it."""
+    return _encoded_size(RobotList(req_id="", robots=[row])) - _EMPTY_ROBOT_LIST
 
 
 def _check_version(version: int) -> None:

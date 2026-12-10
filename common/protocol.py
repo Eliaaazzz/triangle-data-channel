@@ -145,6 +145,7 @@ class ListRobots(Message):
 class RobotList(Message):
     req_id: str
     robots: list[RobotInfo] = field(default_factory=list)
+    omitted: int = 0  # rows left out to keep the reply within MAX_MESSAGE_BYTES
 
 
 @message("connect_robot")
