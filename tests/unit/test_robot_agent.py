@@ -492,7 +492,7 @@ async def test_a_sensor_read_that_fails_publishes_null_and_sampling_goes_on(
             await eventually(lambda: states().count(None) >= 3, timeout=WAIT, what="null samples")
             sensor.broken = False
             await eventually(lambda: states()[-1] == 25.5, timeout=WAIT, what="valid samples")
-        records = [r for r in caplog.records if r.name == "robot.agent"]
+        records = [r for r in caplog.records if "sensor read" in r.getMessage()]
         # One line when the failures start, with the traceback, and one when reads work again.
         assert [r.levelno for r in records] == [logging.ERROR, logging.WARNING]
         assert records[0].exc_info is not None
