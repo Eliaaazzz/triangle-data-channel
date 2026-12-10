@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from common import teleop as t
+from common.errors import ConfigError
 from robot.jetbot import FakeJetBot
 from robot.safety import WATCHDOG_NAME, CommandRejected, GuardState, MotionGuard, SafetyStop
 
@@ -149,6 +150,28 @@ def test_disarm_stops_motion_and_arm_adopts_session_ttl(rig: Rig) -> None:
     rig.guard.arm(TTL * 2)
     rig.guard.execute(t.Command(t.FORWARD, epoch=1))
     assert rig.guard.snapshot().lease_remaining == TTL * 2
+
+
+def test_a_guard_without_a_callback_stops_and_fences_all_the_same() -> None:
+    driver = FakeJetBot()
+    guard = MotionGuard(driver, lease_ttl=TTL, default_speed=SPEED)
+    try:
+        guard.arm()
+        guard.execute(t.Command(t.FORWARD, epoch=0))
+        assert guard.safety_stop(t.STOP_USER_LOST) == SafetyStop(t.STOP_USER_LOST, 1, True)
+        assert driver.history[-1] == (t.STOP, 0, 0)
+        with pytest.raises(CommandRejected) as error:
+            guard.execute(t.Command(t.FORWARD, epoch=0))  # the command of the old epoch
+        assert error.value.reason == t.REJECT_STALE_EPOCH
+    finally:
+        guard.close()
+        driver.close()
+
+
+@pytest.mark.parametrize("speed", [0.0, -0.5, 1.5, float("nan")])
+def test_a_default_speed_outside_the_motor_range_is_refused(speed: float) -> None:
+    with pytest.raises(ConfigError, match=r"default_speed must be in \(0, 1\]"):
+        MotionGuard(Mock(), lease_ttl=TTL, default_speed=speed)
 
 
 def test_idle_safety_stops_each_advance_epoch(rig: Rig) -> None:

@@ -83,6 +83,20 @@ def test_close_stops_motors_and_removes_exit_hook(monkeypatch: pytest.MonkeyPatc
     unregister.assert_called_once_with(driver._release)
 
 
+def test_a_closed_driver_refuses_motion_and_still_takes_a_stop() -> None:
+    driver = FakeJetBot()
+    driver.forward()
+    driver.close()
+    for move in (driver.forward, driver.backward, driver.left, driver.right):
+        with pytest.raises(RuntimeError, match="motor driver is closed"):
+            move()
+    with pytest.raises(RuntimeError, match="motor driver is closed"):
+        driver.set_motors(0.5, 0.5)
+    driver.stop()
+    assert driver.history == [("forward", 1, 1), ("stop", 0, 0), ("stop", 0, 0)]
+    assert driver.left_motor.value == driver.right_motor.value == 0
+
+
 def test_exit_hook_zeroes_the_motors_without_logging(caplog: pytest.LogCaptureFixture) -> None:
     driver = FakeJetBot()
     try:
@@ -399,6 +413,18 @@ def test_a_malformed_variable_without_its_flag_is_a_configuration_error_that_nam
     with caplog.at_level(logging.ERROR, logger="robot"):
         assert cli.main(["--robot-id", ROBOT_ID]) == cli.EXIT_CONFIG == 2
     assert variable in caplog.text
+
+
+@pytest.mark.usefixtures("no_mesh_variables")
+def test_a_wildcard_bind_host_without_an_advertise_host_ends_the_robot_with_the_config_code(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The settings parse. The transport finds the problem once the event loop runs, before
+    # the robot dials the cloud service.
+    monkeypatch.setattr(cli, "setup_logging", Mock())
+    with caplog.at_level(logging.ERROR, logger="robot"):
+        assert cli.main(["--robot-id", ROBOT_ID, "--bind-host", "0.0.0.0"]) == cli.EXIT_CONFIG
+    assert "bind host '0.0.0.0' is a wildcard address" in caplog.text
 
 
 @pytest.mark.usefixtures("no_mesh_variables")
