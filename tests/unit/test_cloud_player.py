@@ -33,7 +33,7 @@ from common.config import ClientNetworkConfig
 from common.control import ControlChannel, MemoryChannel
 from common.errors import CloseReason, ConfigError, ControlConnectError, ErrorCode
 from common.participant import MeshParticipant
-from common.protocol import Error, PlayerHello
+from common.protocol import Error, HeartbeatAck, PlayerHello
 from common.pubsub.base import MAX_FRAME_BYTES
 from common.topics import Role, Topic
 from tests.harness import CloudEnd, MemberHarness
@@ -235,6 +235,20 @@ async def test_malformed_control_messages_are_skipped(rig: Rig) -> None:
     )
     await session.robot.publish(Topic.SENSOR, {"state": 1})
     await eventually(lambda: rig.runtime.processed == 1, what="still serving")
+
+
+async def test_a_control_message_meant_for_a_robot_is_ignored_and_the_player_serves_on(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=f"player:{SESSION_ID}")
+    hello = await rig.hello()
+    await rig.cloud.send(HeartbeatAck(seq=1))  # the cloud service sends these to robots only
+    session = await rig.harness.open_session(
+        rig.cloud, public_key=hello.public_key, session_id=SESSION_ID
+    )
+    await session.robot.publish(Topic.SENSOR, {"state": 1})
+    await eventually(lambda: rig.runtime.processed == 1, what="still serving")
+    assert "ignored unexpected heartbeat_ack" in caplog.text
 
 
 async def test_an_unreachable_cloud_is_reported_as_an_exit_code() -> None:

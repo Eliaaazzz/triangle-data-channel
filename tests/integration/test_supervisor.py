@@ -163,6 +163,26 @@ async def test_the_insecure_override_reaches_the_player_only_when_the_server_has
     assert await asyncio.wait_for(handle.wait(), WAIT) == 0
 
 
+async def test_the_advertise_host_of_the_server_reaches_the_player(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The value the server was configured with, not the server's own variable.
+    monkeypatch.setenv("MESH_ADVERTISE_HOST", "stale.example")
+    code = (
+        "import os, sys; "
+        "sys.exit(0 if os.environ.get('MESH_ADVERTISE_HOST') == 'cloud.example' else 9)"
+    )
+    options = PlayerProcessOptions(
+        cloud_url="ws://127.0.0.1:1",
+        bind_host="0.0.0.0",
+        advertise_host="cloud.example",
+        stop_timeout=STOP_TIMEOUT,
+        command=(sys.executable, "-c", code),
+    )
+    handle = await SubprocessPlayerLauncher(options).launch(SPEC)
+    assert await asyncio.wait_for(handle.wait(), WAIT) == 0
+
+
 def test_the_one_time_token_never_shows_up_in_a_repr() -> None:
     assert SPEC.token not in repr(SPEC)
 
