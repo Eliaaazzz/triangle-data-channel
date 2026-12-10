@@ -338,7 +338,8 @@ def test_a_relative_ca_bundle_reaches_the_players_as_an_absolute_path(
     # A Player starts in the project root, where the operator's relative path leads nowhere.
     trustme.CA().cert_pem.write_to_path(str(tmp_path / "ca.pem"))
     monkeypatch.chdir(tmp_path)
-    config = CloudConfig.from_args(["--dev", "--tls-ca", "ca.pem"])
+    argv = ["--dev", "--tls-ca", "ca.pem", "--player-cloud-url", "wss://cloud.example:8765"]
+    config = CloudConfig.from_args(argv)
     assert config.tls_ca is not None
     assert os.path.isabs(config.tls_ca)
     assert os.path.samefile(config.tls_ca, tmp_path / "ca.pem")
@@ -372,6 +373,31 @@ def test_a_wildcard_player_bind_host_without_an_advertise_host_stops_the_server_
     assert "--player-advertise-host" in caplog.text
     advertised = [*argv, "--player-advertise-host", "cloud.example"]
     assert start(monkeypatch, advertised) == (cloud_main.EXIT_OK, True)
+
+
+def test_an_ipv6_player_bind_host_is_refused_at_startup_with_its_own_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert start(monkeypatch, ["--dev", "--player-bind-host", "::1"]) == (
+        cloud_main.EXIT_CONFIG,
+        False,
+    )
+    assert "IPv6" in caplog.text
+    assert "wildcard" not in caplog.text
+
+
+def test_a_ca_bundle_for_players_that_dial_back_over_ws_stops_the_server_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Every Player refuses --tls-ca with a ws:// URL, so every session would fail.
+    path = tmp_path / "ca.pem"
+    trustme.CA().cert_pem.write_to_path(str(path))
+    argv = ["--dev", "--tls-ca", str(path)]
+    assert start(monkeypatch, argv) == (cloud_main.EXIT_CONFIG, False)
+    assert "--tls-ca" in caplog.text
+    assert "ws://" in caplog.text
+    secure = [*argv, "--player-cloud-url", "wss://cloud.example:8765"]
+    assert start(monkeypatch, secure) == (cloud_main.EXIT_OK, True)
 
 
 @pytest.mark.parametrize(

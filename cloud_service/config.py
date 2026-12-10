@@ -11,6 +11,7 @@ import os
 import ssl
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from cloud_service.player.processing import (
     DEFAULT_CRITICAL_THRESHOLD,
@@ -34,7 +35,7 @@ from common.config import (
     require_private_transport,
 )
 from common.errors import ConfigError
-from common.pubsub.zmq_node import ZmqOptions
+from common.pubsub.hosts import advertised_host
 
 # The loopback address that reaches a listener on a wildcard address. asyncio sets IPV6_V6ONLY
 # on an IPv6 listener, so one on "::" takes IPv6 clients only. "" listens on both families.
@@ -141,15 +142,19 @@ class CloudConfig:
         if self.tls_ca:
             # A Player starts in the project root, so it needs a path that works from there.
             object.__setattr__(self, "tls_ca", _load_ca_bundle(self.tls_ca))
+            if urlsplit(self.dial_back_url(0)).scheme != "wss":
+                # A client refuses --tls-ca with a ws:// URL, so every Player would exit.
+                raise ConfigError(
+                    "--tls-ca is for Players that dial back over wss://, and these dial back "
+                    "over ws://: serve TLS with --tls-cert and --tls-key, set a wss:// "
+                    "--player-cloud-url, or drop --tls-ca"
+                )
         try:
-            # The rule that a Robot and a User apply to their own bind host.
-            ZmqOptions(
-                bind_host=self.player_bind_host, advertise_host=self.player_advertise_host
-            ).advertised_host()
+            # The rules that a Robot and a User apply to their own hosts.
+            advertised_host(self.player_bind_host, self.player_advertise_host)
         except ConfigError as exc:
             raise ConfigError(
-                f"--player-bind-host {self.player_bind_host!r} is a wildcard address: set "
-                "--player-advertise-host to an address robots and users can reach"
+                f"Player {exc}. The flags are --player-bind-host and --player-advertise-host"
             ) from exc
 
     def _check_authentication(self) -> None:
