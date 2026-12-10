@@ -27,6 +27,8 @@ filterwarnings = [
 [tool.coverage.run]
 source = ["common", "cloud_service", "robot", "user"]
 branch = true
+# The tests run the programs as subprocesses too. Measure those runs as well.
+patch = ["subprocess"]
 
 [tool.coverage.report]
 show_missing = true

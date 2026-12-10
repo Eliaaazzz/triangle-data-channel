@@ -2,6 +2,7 @@
 pytest>=8.0
 pytest-asyncio>=0.24
 pytest-cov>=5.0
+coverage>=7.10        # patch = ["subprocess"] measures the programs the tests start
 pytest-timeout>=2.3
 trustme>=1.1           # throwaway CA for the TLS control plane test
 ruff>=0.6
