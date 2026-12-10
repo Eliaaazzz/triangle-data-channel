@@ -1,7 +1,13 @@
-"""The listener of the cloud service on real sockets: the address its own Players dial."""
+"""The listener of the cloud service on real sockets.
+
+It serves the address its own Players dial. A connection that never becomes a WebSocket
+leaves one line in the log.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import socket
 
 import pytest
@@ -11,6 +17,7 @@ from cloud_service.config import CloudConfig
 from common.control import connect_websocket
 from common.errors import ErrorCode
 from common.protocol import Error, PlayerHello
+from tests.helpers import eventually
 
 SECRET = "listener-test-secret-0123456789abcdef"
 
@@ -39,3 +46,24 @@ async def test_a_player_reaches_a_server_that_listens_on_the_ipv6_wildcard() -> 
             await channel.close()
     assert isinstance(answer, Error)
     assert answer.code == ErrorCode.UNAUTHORIZED.value
+
+
+def transport_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == "cloud.websocket"]
+
+
+async def test_a_probe_that_connects_and_leaves_is_one_warning_line_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A port scanner or a health check opens the port and leaves without a request.
+    config = CloudConfig(auth_secret=SECRET, host="127.0.0.1", port=0)
+    async with serve(config) as cloud:
+        _, writer = await asyncio.open_connection("127.0.0.1", cloud.port)
+        writer.close()
+        await writer.wait_closed()
+        await eventually(lambda: bool(transport_lines(caplog)), what="the probe logged")
+    [line] = transport_lines(caplog)
+    assert line.levelno == logging.WARNING
+    assert line.getMessage() == "dropped a connection that did not complete the WebSocket handshake"
+    assert line.exc_info is None
+    assert "Traceback" not in caplog.text
