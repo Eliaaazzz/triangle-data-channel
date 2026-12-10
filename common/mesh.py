@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from common.errors import MeshError, ProtocolError, TopicPermissionError
+from common.errors import MeshError, MessageTooLarge, ProtocolError, TopicPermissionError
 from common.logging_utils import entity_logger
 from common.pubsub.base import PubSubNode
 from common.tasks import TaskSet, Teardown, wait_for
@@ -253,12 +253,16 @@ class MeshSession:
     ) -> int:
         """Publish ``payload`` on ``topic``. Return the sequence number used.
 
-        ``ref`` is the sequence number of the message this one answers (section 6.3).
+        ``ref`` is the sequence number of the message this one answers (section 6.3). A
+        payload that cannot be encoded and a message the node refuses as too large use no
+        number, so receivers count no lost message. A cancelled call keeps its number,
+        because its message may have left.
         """
         if not can_publish(self.role, topic):
             raise TopicPermissionError(f"{self.role.value} may not publish {topic.value}")
         if not self._started or self._closed:
             raise MeshError("mesh session is not running")
+        body = json.dumps(payload).encode("utf-8")  # fails before a number is taken
         self._sequence[topic] += 1
         seq = self._sequence[topic]
         header: dict[str, Any] = {
@@ -269,11 +273,18 @@ class MeshSession:
         }
         if ref is not None:
             header["ref"] = ref
-        await self._node.publish(
-            topic_name(self.robot_id, topic),
-            json.dumps(header, separators=(",", ":")).encode("utf-8"),
-            json.dumps(payload).encode("utf-8"),
-        )
+        try:
+            await self._node.publish(
+                topic_name(self.robot_id, topic),
+                json.dumps(header, separators=(",", ":")).encode("utf-8"),
+                body,
+            )
+        except MessageTooLarge:
+            # The node refused before it sent anything: give the number back. That is only
+            # possible while no later publish has taken the next one.
+            if self._sequence[topic] == seq:
+                self._sequence[topic] -= 1
+            raise
         self.stats.sent[topic] += 1
         return seq
 

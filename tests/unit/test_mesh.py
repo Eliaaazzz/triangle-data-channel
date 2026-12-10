@@ -11,8 +11,9 @@ from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
-from common.errors import MeshError, TopicPermissionError
+from common.errors import MeshError, MessageTooLarge, TopicPermissionError
 from common.mesh import MeshMessage, MeshSession, MeshTimings
+from common.pubsub.base import MAX_FRAME_BYTES
 from common.pubsub.memory import MemoryNetwork
 from common.topics import Role, Topic, topic_name
 from tests.helpers import (
@@ -134,6 +135,22 @@ async def test_sequence_numbers_are_per_topic(trio: Trio) -> None:
     assert await trio.robot.publish(Topic.SENSOR, {"state": 2.0}) == 2
     assert trio.robot.stats.sent[Topic.SENSOR] == 2
     assert trio.robot.stats.sent[Topic.STATUS] >= 1
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [({"state": "x" * MAX_FRAME_BYTES}, MessageTooLarge), ({"state": object()}, TypeError)],
+)
+async def test_a_message_that_was_never_sent_uses_no_sequence_number(
+    trio: Trio, payload: dict, error: type[Exception]
+) -> None:
+    assert await trio.robot.publish(Topic.SENSOR, {"state": 1.0}) == 1
+    with pytest.raises(error):
+        await trio.robot.publish(Topic.SENSOR, payload)
+    assert trio.robot.last_sequence(Topic.SENSOR) == 1
+    assert await trio.robot.publish(Topic.SENSOR, {"state": 2.0}) == 2
+    await eventually(lambda: len(trio.inbox[U].payloads(Topic.SENSOR)) == 2)
+    assert trio.user.stats.gaps[(R, Topic.SENSOR)] == 0  # nothing was lost on the way
 
 
 # ------------------------------------------------------- validation on the receive path
