@@ -280,63 +280,61 @@ class ClientNetworkConfig:
 
     @classmethod
     def from_env(cls) -> ClientNetworkConfig:
-        return cls(
-            cloud_url=env_str("CLOUD_URL", DEFAULT_CLOUD_URL) or DEFAULT_CLOUD_URL,
-            bind_host=env_str("BIND_HOST", DEFAULT_BIND_HOST) or DEFAULT_BIND_HOST,
-            advertise_host=env_str("ADVERTISE_HOST"),
-            tls_ca=env_str("TLS_CA"),
-            log_level=env_str("LOG_LEVEL", DEFAULT_LOG_LEVEL) or DEFAULT_LOG_LEVEL,
-            allow_insecure=env_bool("ALLOW_INSECURE", False),
-        )
+        """The settings from their variables, or their defaults."""
+        return cls(**{name: setting.read() for name, setting in _NETWORK.items()})
+
+
+# The variables behind the fields of ``ClientNetworkConfig``. The network flags default to them.
+_NETWORK = {
+    "cloud_url": FromEnv("CLOUD_URL", CLOUD_URL, DEFAULT_CLOUD_URL),
+    "bind_host": FromEnv("BIND_HOST", TEXT, DEFAULT_BIND_HOST),
+    "advertise_host": FromEnv("ADVERTISE_HOST"),
+    "tls_ca": FromEnv("TLS_CA"),
+    "log_level": FromEnv("LOG_LEVEL", TEXT, DEFAULT_LOG_LEVEL),
+    "allow_insecure": FromEnv("ALLOW_INSECURE", BOOLEAN, False),
+}
 
 
 def add_network_arguments(parser: argparse.ArgumentParser) -> None:
-    """Add the flags behind ``ClientNetworkConfig``. Defaults come from the environment."""
-    env = ClientNetworkConfig.from_env()
+    """Add the flags behind ``ClientNetworkConfig``. Each one defaults to its variable."""
     group = parser.add_argument_group("network")
     group.add_argument(
         "--cloud-url",
-        default=env.cloud_url,
+        default=_NETWORK["cloud_url"],
         help=f"cloud service WebSocket URL (env {ENV_PREFIX}CLOUD_URL, default %(default)s)",
     )
     group.add_argument(
         "--bind-host",
-        default=env.bind_host,
+        default=_NETWORK["bind_host"],
         help="interface this entity's pub/sub server binds "
         f"(env {ENV_PREFIX}BIND_HOST, default %(default)s)",
     )
     group.add_argument(
         "--advertise-host",
-        default=env.advertise_host,
+        default=_NETWORK["advertise_host"],
         help="address peers dial to reach this pub/sub server, required when binding a "
         f"wildcard address (env {ENV_PREFIX}ADVERTISE_HOST, default: the bind host)",
     )
     group.add_argument(
         "--tls-ca",
-        default=env.tls_ca,
+        default=_NETWORK["tls_ca"],
         help=f"CA bundle used to verify a wss:// cloud service (env {ENV_PREFIX}TLS_CA)",
     )
     group.add_argument(
         "--allow-insecure",
-        action="store_true",
-        default=env.allow_insecure,
+        action=Switch,
+        default=_NETWORK["allow_insecure"],
         help="allow ws:// to another machine, with or without a token, for trusted networks "
-        f"(env {ENV_PREFIX}ALLOW_INSECURE)",
+        f"(env {ENV_PREFIX}ALLOW_INSECURE, default off)",
     )
     group.add_argument(
         "--log-level",
-        default=env.log_level,
+        default=_NETWORK["log_level"],
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help=f"log verbosity (env {ENV_PREFIX}LOG_LEVEL, default %(default)s)",
     )
 
 
 def network_config_from_args(args: argparse.Namespace) -> ClientNetworkConfig:
-    return ClientNetworkConfig(
-        cloud_url=args.cloud_url,
-        bind_host=args.bind_host,
-        advertise_host=args.advertise_host,
-        tls_ca=args.tls_ca,
-        log_level=args.log_level,
-        allow_insecure=args.allow_insecure,
-    )
+    """The network settings of ``args``. Each one whose flag was absent comes from its variable."""
+    return ClientNetworkConfig(**{name: resolve(getattr(args, name)) for name in _NETWORK})

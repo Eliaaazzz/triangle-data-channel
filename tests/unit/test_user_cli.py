@@ -726,7 +726,7 @@ def test_main_reports_configuration_problems_instead_of_a_traceback(
         if name.startswith("MESH_"):
             monkeypatch.delenv(name)
 
-    # A malformed environment variable is found while the parser is built.
+    # A malformed environment variable is found before any connection is tried.
     monkeypatch.setenv("MESH_REQUEST_TIMEOUT", "soon")
     assert main(["list"]) == EXIT_CONFIG_ERROR
     assert "MESH_REQUEST_TIMEOUT" in capsys.readouterr().out

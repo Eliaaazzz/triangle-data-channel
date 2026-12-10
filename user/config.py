@@ -11,13 +11,18 @@ from dataclasses import dataclass, field
 
 from common.config import (
     ENV_PREFIX,
+    QUIET_HEARTBEATS,
+    TEXT,
     ClientNetworkConfig,
+    FromEnv,
+    Switch,
     add_network_arguments,
     env_bool,
     env_float,
     env_str,
     network_config_from_args,
     require_positive,
+    resolve_environment,
 )
 from common.errors import ConfigError, ProtocolError
 from common.topics import validate_id
@@ -104,14 +109,19 @@ class UserConfig:
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> UserConfig:
-        """Build configuration from parsed CLI arguments and environment variables."""
-        quiet_env = env_bool("QUIET_HEARTBEATS", DEFAULT_QUIET_HEARTBEATS)
-        quiet_flag = bool(getattr(args, "quiet", False))
+        """Build configuration from parsed CLI arguments and environment variables.
+
+        A setting whose flag is absent comes from its variable, or else from its default.
+        """
+        # ``list`` has no --quiet, so there the variable alone decides.
+        settings = resolve_environment(
+            argparse.Namespace(**{"quiet": QUIET_HEARTBEATS, **vars(args)})
+        )
         return cls(
-            user_id=args.user_id,
-            network=network_config_from_args(args),
+            user_id=settings.user_id,
+            network=network_config_from_args(settings),
             token=env_str("TOKEN"),
-            quiet_heartbeats=quiet_flag or quiet_env,
+            quiet_heartbeats=settings.quiet,
             **_timings_from_env(),
         )
 
@@ -122,7 +132,7 @@ def add_user_arguments(parser: argparse.ArgumentParser, *, suppress_defaults: bo
     ``suppress_defaults`` keeps subparsers from overwriting values parsed on the root parser.
     """
     user_default: object = (
-        argparse.SUPPRESS if suppress_defaults else env_str("USER_ID", DEFAULT_USER_ID)
+        argparse.SUPPRESS if suppress_defaults else FromEnv("USER_ID", TEXT, DEFAULT_USER_ID)
     )
     group = parser.add_argument_group("user")
     group.add_argument(
@@ -143,7 +153,7 @@ def _add_suppressed_network_arguments(parser: argparse.ArgumentParser) -> None:
         group.add_argument(flag, default=argparse.SUPPRESS, help="see the top level help")
     group.add_argument(
         "--allow-insecure",
-        action="store_true",
+        action=Switch,
         default=argparse.SUPPRESS,
         help="see the top level help",
     )

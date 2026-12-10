@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from operator import attrgetter
+
 import pytest
 
 from common.config import DEFAULT_BIND_HOST, DEFAULT_CLOUD_URL, DEFAULT_LOG_LEVEL
 from common.errors import ConfigError
-from user.cli import build_parser
+from tests.helpers import ROBOT_ID
+from user.cli import EXIT_CONFIG_ERROR, EXIT_OK, build_parser, main
 from user.config import (
     DEFAULT_ARM_WAIT_TIMEOUT,
     DEFAULT_CONNECT_TIMEOUT,
@@ -25,6 +28,7 @@ _ENV_KEYS = (
     "MESH_ADVERTISE_HOST",
     "MESH_TLS_CA",
     "MESH_LOG_LEVEL",
+    "MESH_ALLOW_INSECURE",
     "MESH_REQUEST_TIMEOUT",
     "MESH_CONNECT_TIMEOUT",
     "MESH_ARM_WAIT_TIMEOUT",
@@ -184,3 +188,125 @@ def test_invalid_environment_number_raises_config_error(monkeypatch: pytest.Monk
     monkeypatch.setenv("MESH_REQUEST_TIMEOUT", "not-a-number")
     with pytest.raises(ConfigError):
         UserConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "argv", "setting", "expected"),
+    [
+        (
+            "MESH_CLOUD_URL",
+            "nonsense",
+            ["--cloud-url", "ws://127.0.0.1:9", "list"],
+            "network.cloud_url",
+            "ws://127.0.0.1:9",
+        ),
+        (
+            "MESH_ALLOW_INSECURE",
+            "maybe",
+            ["--allow-insecure", "list"],
+            "network.allow_insecure",
+            True,
+        ),
+        (
+            "MESH_ALLOW_INSECURE",
+            "maybe",
+            ["list", "--no-allow-insecure"],
+            "network.allow_insecure",
+            False,
+        ),
+        (
+            "MESH_QUIET_HEARTBEATS",
+            "sometimes",
+            ["connect", ROBOT_ID, "--quiet"],
+            "quiet_heartbeats",
+            True,
+        ),
+    ],
+)
+def test_a_flag_wins_over_a_malformed_variable(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    value: str,
+    argv: list[str],
+    setting: str,
+    expected: object,
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv(variable, value)
+    config = UserConfig.from_args(build_parser().parse_args(argv))
+    assert attrgetter(setting)(config) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [
+        (
+            [],
+            "--cloud-url CLOUD_URL cloud service WebSocket URL (env MESH_CLOUD_URL, default ws://",
+        ),
+        (["list"], "--allow-insecure, --no-allow-insecure see the top level help"),
+        (
+            ["connect"],
+            "--quiet, --no-quiet Move periodic status heartbeats to DEBUG logs (env "
+            "MESH_QUIET_HEARTBEATS, default off).",
+        ),
+    ],
+    ids=["top", "list", "connect"],
+)
+def test_the_help_of_each_command_works_whatever_the_environment_holds(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    shown: str,
+) -> None:
+    _clear_env(monkeypatch)
+    for name in ("USER_ID", "CLOUD_URL", "ALLOW_INSECURE", "QUIET_HEARTBEATS", "REQUEST_TIMEOUT"):
+        monkeypatch.setenv(f"MESH_{name}", "nonsense")
+    assert main([*command, "--help"]) == EXIT_OK
+    text = " ".join(capsys.readouterr().out.split())
+    assert shown in text
+    assert "--allow-insecure, --no-allow-insecure" in text
+    assert "(default:" not in text  # Python 3.10 appends it to a BooleanOptionalAction
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "argv"),
+    [
+        ("MESH_CLOUD_URL", "nonsense", ["list"]),
+        ("MESH_ALLOW_INSECURE", "maybe", ["list"]),
+        ("MESH_QUIET_HEARTBEATS", "sometimes", ["connect", ROBOT_ID, "--script", "quit"]),
+    ],
+)
+def test_a_malformed_variable_without_its_flag_is_a_configuration_error_that_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variable: str,
+    value: str,
+    argv: list[str],
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ConfigError, match=variable):
+        UserConfig.from_args(build_parser().parse_args(argv))
+    assert main(argv) == EXIT_CONFIG_ERROR == 2
+    assert variable in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("variable", "argv", "setting"),
+    [
+        ("MESH_QUIET_HEARTBEATS", ["connect", ROBOT_ID, "--no-quiet"], "quiet_heartbeats"),
+        ("MESH_ALLOW_INSECURE", ["--no-allow-insecure", "list"], "network.allow_insecure"),
+        ("MESH_ALLOW_INSECURE", ["list", "--no-allow-insecure"], "network.allow_insecure"),
+    ],
+)
+def test_a_no_flag_turns_off_what_its_variable_turns_on(
+    monkeypatch: pytest.MonkeyPatch, variable: str, argv: list[str], setting: str
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv(variable, "1")
+    parser = build_parser()
+    read = attrgetter(setting)
+    without_flag = [arg for arg in argv if not arg.startswith("--no-")]
+    assert read(UserConfig.from_args(parser.parse_args(without_flag))) is True
+    assert read(UserConfig.from_args(parser.parse_args(argv))) is False

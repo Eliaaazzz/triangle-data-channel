@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import random
+from operator import attrgetter
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -310,3 +312,98 @@ def test_main_returns_what_the_argument_parser_decided(
 
 def test_the_help_names_the_setting_that_has_no_flag() -> None:
     assert "MESH_TOKEN" in build_parser().format_help()
+
+
+# ----------------------------------------------------------------- flags and their variables
+
+
+@pytest.fixture
+def no_mesh_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith("MESH_"):
+            monkeypatch.delenv(name)
+
+
+@pytest.mark.usefixtures("no_mesh_variables")
+@pytest.mark.parametrize(
+    ("variable", "value", "flags", "setting", "expected"),
+    [
+        (
+            "MESH_CLOUD_URL",
+            "nonsense",
+            ["--cloud-url", "ws://127.0.0.1:9"],
+            "network.cloud_url",
+            "ws://127.0.0.1:9",
+        ),
+        ("MESH_ALLOW_INSECURE", "maybe", ["--no-allow-insecure"], "network.allow_insecure", False),
+        ("MESH_QUIET_HEARTBEATS", "sometimes", ["--quiet"], "quiet_heartbeats", True),
+        ("MESH_SENSOR_INTERVAL", "broken", ["--sensor-interval", "0.2"], "sensor_interval", 0.2),
+    ],
+)
+def test_a_flag_wins_over_a_malformed_variable(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    value: str,
+    flags: list[str],
+    setting: str,
+    expected: object,
+) -> None:
+    monkeypatch.setenv(variable, value)
+    config = RobotConfig.from_args(["--robot-id", ROBOT_ID, *flags])
+    assert attrgetter(setting)(config) == expected
+
+
+@pytest.mark.usefixtures("no_mesh_variables")
+def test_the_help_works_whatever_the_environment_holds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("ROBOT_ID", "CLOUD_URL", "ALLOW_INSECURE", "QUIET_HEARTBEATS", "SENSOR_NOISE"):
+        monkeypatch.setenv(f"MESH_{name}", "nonsense")
+    assert cli.main(["--help"]) == cli.EXIT_OK
+    text = " ".join(capsys.readouterr().out.split())
+    # Each flag names its variable, and the default the program has without it.
+    assert "(env MESH_CLOUD_URL, default ws://127.0.0.1:8765)" in text
+    assert "(env MESH_SENSOR_NOISE, default 0.0)" in text
+    assert "--quiet, --no-quiet do not print" in text
+    assert "(env MESH_QUIET_HEARTBEATS, default off)" in text
+    assert "--allow-insecure, --no-allow-insecure allow ws://" in text
+    assert "(env MESH_ALLOW_INSECURE, default off)" in text
+    assert "(default:" not in text  # Python 3.10 appends it to a BooleanOptionalAction
+
+
+@pytest.mark.usefixtures("no_mesh_variables")
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("MESH_CLOUD_URL", "nonsense"),
+        ("MESH_QUIET_HEARTBEATS", "sometimes"),
+        ("MESH_SENSOR_INTERVAL", "broken"),
+    ],
+)
+def test_a_malformed_variable_without_its_flag_is_a_configuration_error_that_names_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, variable: str, value: str
+) -> None:
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(cli, "setup_logging", Mock())
+    with pytest.raises(ConfigError, match=variable):
+        RobotConfig.from_args(["--robot-id", ROBOT_ID])
+    with caplog.at_level(logging.ERROR, logger="robot"):
+        assert cli.main(["--robot-id", ROBOT_ID]) == cli.EXIT_CONFIG == 2
+    assert variable in caplog.text
+
+
+@pytest.mark.usefixtures("no_mesh_variables")
+@pytest.mark.parametrize(
+    ("variable", "flag", "setting"),
+    [
+        ("MESH_QUIET_HEARTBEATS", "--no-quiet", "quiet_heartbeats"),
+        ("MESH_ALLOW_INSECURE", "--no-allow-insecure", "network.allow_insecure"),
+    ],
+)
+def test_a_no_flag_turns_off_what_its_variable_turns_on(
+    monkeypatch: pytest.MonkeyPatch, variable: str, flag: str, setting: str
+) -> None:
+    monkeypatch.setenv(variable, "1")
+    read = attrgetter(setting)
+    assert read(RobotConfig.from_args(["--robot-id", ROBOT_ID])) is True
+    assert read(RobotConfig.from_args(["--robot-id", ROBOT_ID, flag])) is False

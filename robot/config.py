@@ -10,14 +10,17 @@ from dataclasses import dataclass, field
 
 from common.config import (
     ENV_PREFIX,
+    NUMBER,
+    QUIET_HEARTBEATS,
     ClientNetworkConfig,
+    FromEnv,
+    Switch,
     add_network_arguments,
-    env_bool,
-    env_float,
     env_str,
     environment_help,
     network_config_from_args,
     require_positive,
+    resolve_environment,
 )
 from common.errors import ConfigError, ProtocolError
 from common.topics import validate_id
@@ -113,21 +116,17 @@ class RobotConfig:
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> RobotConfig:
-        args = build_parser().parse_args(argv)
+        args = resolve_environment(build_parser().parse_args(argv))
         if not args.robot_id:
             raise ConfigError(
                 f"a robot id is required: pass --robot-id or set {ENV_PREFIX}ROBOT_ID"
             )
-        values = {}
-        for name in _SETTING_HELP:
-            value = getattr(args, name)
-            values[name] = env_float(name.upper(), getattr(cls, name)) if value is None else value
         return cls(
             robot_id=args.robot_id,
             network=network_config_from_args(args),
             token=env_str("TOKEN"),
             quiet_heartbeats=args.quiet,
-            **values,
+            **{name: getattr(args, name) for name in _SETTING_HELP},
         )
 
 
@@ -153,21 +152,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--robot-id",
-        default=env_str("ROBOT_ID"),
+        default=FromEnv("ROBOT_ID"),
         help=f"unique id of this robot (env {ENV_PREFIX}ROBOT_ID)",
     )
     parser.add_argument(
         "--quiet",
-        action="store_true",
-        default=env_bool("QUIET_HEARTBEATS", False),
+        action=Switch,
+        default=QUIET_HEARTBEATS,
         help="do not print the periodic status heartbeats of the peers "
-        f"(env {ENV_PREFIX}QUIET_HEARTBEATS)",
+        f"(env {ENV_PREFIX}QUIET_HEARTBEATS, default off)",
     )
     for name, text in _SETTING_HELP.items():
         default = getattr(RobotConfig, name)
         parser.add_argument(
             "--" + name.replace("_", "-"),
             type=float,
+            default=FromEnv(name.upper(), NUMBER, default),
             help=f"{text} (env {ENV_PREFIX}{name.upper()}, default {default})",
         )
     add_network_arguments(parser)

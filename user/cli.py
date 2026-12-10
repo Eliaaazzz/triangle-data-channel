@@ -21,7 +21,13 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TextIO
 
-from common.config import ENV_PREFIX, environment_help
+from common.config import (
+    ENV_PREFIX,
+    QUIET_HEARTBEATS,
+    Switch,
+    environment_help,
+    resolve_environment,
+)
 from common.control import Connector, websocket_connector
 from common.errors import (
     ChannelClosed,
@@ -413,8 +419,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     connect_parser.add_argument(
         "--quiet",
-        action="store_true",
-        help=f"Move periodic status heartbeats to DEBUG logs (env {ENV_PREFIX}QUIET_HEARTBEATS).",
+        action=Switch,
+        default=QUIET_HEARTBEATS,
+        help="Move periodic status heartbeats to DEBUG logs "
+        f"(env {ENV_PREFIX}QUIET_HEARTBEATS, default off).",
     )
     return parser
 
@@ -595,7 +603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point that wires ZeroMQ, WebSocket control, and logging."""
     console = Console()
     try:
-        args = build_parser().parse_args(argv)
+        args = resolve_environment(build_parser().parse_args(argv))
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_CONFIG_ERROR
     except ConfigError as exc:  # a malformed MESH_* environment variable
