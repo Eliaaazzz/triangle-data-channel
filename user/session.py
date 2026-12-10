@@ -451,9 +451,10 @@ class UserSession:
         interval = self.command_ttl / RENEWAL_DIVISOR
         while True:
             await asyncio.sleep(interval)
+            # Every change of the intent cancels this task. These checks end it also when a
+            # cancellation was lost. A lost robot clears the intent (``_on_peer_lost``), so
+            # the same check covers that loss.
             if self._closed or self._intent_id != intent_id or self._intent is None:
-                return
-            if not self._mesh.peer_alive(Role.ROBOT):
                 return
             try:
                 seq = await self._publish_motion(payload)
