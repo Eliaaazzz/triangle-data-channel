@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. Windows needs a third, `tornado`, which gives pyzmq its asyncio support there. `requirements.txt` handles it.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 987 tests with 96% coverage, branches included. The whole suite takes about 70 s, and most failure cases run without a socket.
+- 1149 tests with 96% coverage, branches included. The whole suite takes about 70 s, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
@@ -14,29 +14,36 @@ python -m pip install -r requirements.txt
 python demo.py
 ```
 
-`demo.py` starts the cloud service, one robot and a scripted operator as three separate programs and relays their output with a prefix. The Player is the fourth process: the cloud service spawns it when the operator connects. The run takes about ten seconds and exits with code 0.
+`demo.py` starts the cloud service and one robot, lists the connected robots with `python -m user list`, and then starts a scripted operator. Each is a separate program, and the demo relays their output with a prefix. The Player is one more process: the cloud service spawns it when the operator connects. The run takes about ten seconds and exits with code 0.
 
 The lines below are from one run, in the order of the assignment's Demonstration section. Timestamps and log levels are cut, most lines are left out, and the lines that start with `#` are comments added for this page. Nothing else is changed.
 
 ```text
- cloud | [cloud] robot jetbot-01 registered (127.0.0.1:51484)
- cloud | [cloud.sessions] session a55d51ff2ae0bcba: setup started, robot=jetbot-01 user=operator
- cloud | [cloud.supervisor] session a55d51ff2ae0bcba: started player pid 51044 for robot jetbot-01
-player | [player:a55d51ff2ae0bcba] session a55d51ff2ae0bcba: pub/sub server listening on tcp://127.0.0.1:51512
- robot | [robot:jetbot-01] session a55d51ff2ae0bcba: pub/sub server listening on tcp://127.0.0.1:51545
-  user | [user:operator] session a55d51ff2ae0bcba: pub/sub server listening on tcp://127.0.0.1:51549
-player | [player:a55d51ff2ae0bcba] mesh ready: links to and from robot, user verified
- cloud | [cloud.sessions] session a55d51ff2ae0bcba: active after 0.401 s
+ cloud | [cloud] robot jetbot-01 registered (127.0.0.1:50422)
+
+# The operator lists the connected robots and connects to one. The Cloud Service spawns a Player.
+  user | jetbot-01  online  idle  operator=-  last_seen=0.3s
+ cloud | [cloud.sessions] session 1b5fa575a13b695d: setup started, robot=jetbot-01 user=operator
+ cloud | [cloud.supervisor] session 1b5fa575a13b695d: started player pid 50644 for robot jetbot-01
+player | [player:1b5fa575a13b695d] session 1b5fa575a13b695d: pub/sub server listening on tcp://127.0.0.1:50496
+ robot | [robot:jetbot-01] session 1b5fa575a13b695d: pub/sub server listening on tcp://127.0.0.1:50529
+  user | [user:operator] session 1b5fa575a13b695d: pub/sub server listening on tcp://127.0.0.1:50533
+
+# The three members hear each other directly, for example the Robot hears the Player.
+ robot | [robot:jetbot-01] RECV robot/jetbot-01/status from=player seq=2 {"entity": "player", "state": "online", "processed": 0, "hears": []}
+player | [player:1b5fa575a13b695d] mesh ready: links to and from robot, user verified
+ cloud | [cloud.sessions] session 1b5fa575a13b695d: active after 0.399 s
 
 # Robot publishes sensor data every second. Player and User both receive it.
-player | [player:a55d51ff2ae0bcba] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
+player | [player:1b5fa575a13b695d] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
   user | [user:operator] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
 
 # Player processes each sample and republishes it. User receives the result.
   user | [user:operator] RECV robot/jetbot-01/processed from=player seq=1 {"state": 25.5, "status": "normal"}
 
-# User publishes data. Player receives it.
-player | [player:a55d51ff2ae0bcba] RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", "hears": ["player", "robot"]}
+# User publishes data. Player and Robot receive it.
+ robot | [robot:jetbot-01] RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", "hears": ["player", "robot"]}
+player | [player:1b5fa575a13b695d] RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", "hears": ["player", "robot"]}
 
 # User publishes commands. Robot receives them and calls the JetBot style API.
  robot | [robot:jetbot-01] RECV robot/jetbot-01/command from=user seq=1 {"command": "forward", "epoch": 0}
@@ -46,12 +53,14 @@ player | [player:a55d51ff2ae0bcba] RECV robot/jetbot-01/status from=user seq=4 {
   user | Stopped (confirmed idle).
 
 # The session ends and the Player process leaves.
- cloud | [cloud.sessions] session a55d51ff2ae0bcba: closed (user_requested)
- cloud | [cloud.supervisor] session a55d51ff2ae0bcba: player pid 51044 exited with code 0
+ cloud | [cloud.sessions] session 1b5fa575a13b695d: closed (user_requested)
+ cloud | [cloud.supervisor] session 1b5fa575a13b695d: player pid 50644 exited with code 0
 ```
 
-- `python demo.py --all` also prints the periodic status heartbeats of all three entities.
+- By default each entity shows the first status message from each of its two peers, and the later heartbeats stay hidden. `python demo.py --all` shows every heartbeat.
 - `python demo.py --script "forward; sleep 2; stop; quit"` runs another operator script.
+- `python demo.py --kill-operator` kills the operator program while the robot drives, with no goodbye, and shows the robot stop by itself. It exits with code 0 when the robot stopped within 5 s.
+- `--host` takes a loopback IPv4 address or host name. The demo runs the cloud service with `--dev`, which has no authentication and serves loopback only.
 
 ## Run it by hand
 
@@ -69,7 +78,7 @@ python -m user list
 python -m user connect jetbot-01
 ```
 
-The Player has no terminal of its own. The Cloud Service spawns it, so its lines appear in terminal 1 under the logger name `player:<session id>`. Every entity also prints the status heartbeat that each peer sends once a second. `--quiet` on the robot and on `connect` hides them, and `MESH_QUIET_HEARTBEATS=1` in the environment does the same for any of the three programs.
+The Player has no terminal of its own. The Cloud Service spawns it, so its lines appear in terminal 1 under the logger name `player:<session id>`. Every entity also prints the status heartbeat that each peer sends once a second. `--quiet` on the robot and on `connect` hides them, and `MESH_QUIET_HEARTBEATS=1` in the environment does the same for any of the three programs. `--no-quiet` shows them even when the variable is set.
 
 Operator commands inside `connect`:
 
@@ -515,7 +524,7 @@ CI runs `ruff` and the full suite on Linux, Windows and macOS: [.github/workflow
 
 ## Configuration
 
-Settings come from flags and from environment variables with the prefix `MESH_`: `--cloud-url` is `MESH_CLOUD_URL`. A flag wins over the environment, the environment wins over the default. `--help` on each program lists its flags with their variables and defaults, and then the settings that exist only as variables. Three flags break the rule: `--quiet` is `MESH_QUIET_HEARTBEATS`, and `--script` and `--json` describe one run and have no variable.
+Settings come from flags and from environment variables with the prefix `MESH_`: `--cloud-url` is `MESH_CLOUD_URL`. A flag wins over the environment, the environment wins over the default, and a variable is read only when its flag is absent. A malformed variable without its flag stops the program with exit code 2 and names the variable. Each boolean flag has a `--no-` form, so `--no-dev`, `--no-allow-insecure` and `--no-quiet` turn a variable off. `--help` on each program lists its flags with their variables and built-in defaults, and then the settings that exist only as variables. Three flags break the naming rule: `--quiet` is `MESH_QUIET_HEARTBEATS`, and `--script` and `--json` describe one run and have no variable.
 
 - `python -m cloud_service`: `--host`, `--port` (8765), `--log-level`, `--dev`, `--allow-insecure`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--max-sessions` (16), `--max-connections` (256), the timing flags (`--heartbeat-interval`, `--heartbeat-timeout`, `--offline-retention`, `--auth-timeout`, `--session-setup-timeout`, `--player-start-timeout`, `--player-stop-timeout`, `--status-interval`, `--handshake-interval`, `--peer-timeout`, `--command-ttl`), and the Player placement flags (`--player-bind-host`, `--player-advertise-host`, `--player-cloud-url`). Variables only, passed on to every Player: `MESH_PLAYER_WARNING_THRESHOLD` (30), `MESH_PLAYER_CRITICAL_THRESHOLD` (40) and `MESH_QUIET_HEARTBEATS`.
 - `python -m robot`: `--robot-id` (required), `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, `--log-level`, `--sensor-interval`, `--sensor-value`, `--sensor-noise`, `--default-speed`, `--max-command-ttl`, `--duplicate-grace`, `--quiet`.

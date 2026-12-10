@@ -400,7 +400,7 @@ Events use the same topic with an `event` field: `command_executed`, `command_re
 
 A peer is lost when nothing has arrived from it for `peer_timeout` (3 s), or when it publishes `state: offline` on a clean exit. It recovers on the next message.
 
-Every entity logs each message it receives. Three entities that each send one heartbeat per second fill a terminal quickly, so `--quiet` or `MESH_QUIET_HEARTBEATS=1` moves the plain heartbeats to DEBUG. Sensor, processed and command messages always print at INFO, and so does every status message that carries an event, a note or a goodbye.
+Every entity logs each message it receives. Three entities that each send one heartbeat per second fill a terminal quickly, so `--quiet` or `MESH_QUIET_HEARTBEATS=1` moves the plain heartbeats to DEBUG, and `--no-quiet` keeps them at INFO even when the variable is set. Sensor, processed and command messages always print at INFO, and so does every status message that carries an event, a note or a goodbye.
 
 ## 7. Safety
 
