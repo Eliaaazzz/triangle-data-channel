@@ -377,7 +377,7 @@ sequenceDiagram
 
 - **Motion lease**: a motion command grants motion for `command_ttl` (3 s). The operator's client renews it every second while the operator wants motion. When renewals stop for any reason, the lease expires and the motors stop.
 - **Fencing epoch**: the robot publishes an epoch and raises it on every safety stop. A motion command must carry the current epoch, so a `forward` that sat in a buffer during a stop is rejected when it arrives. The robot never resumes by itself.
-- **Watchdog thread**: lease expiry runs on a thread inside `MotionGuard`, independent of the event loop. A frozen robot process still stops its motors.
+- **Watchdog thread**: lease expiry runs on a thread inside `MotionGuard`, independent of the event loop. A robot whose event loop is stuck still stops its motors. A suspended or crashed robot process stops nothing, so real hardware also needs a motor controller watchdog (docs/DESIGN.md section 7.3).
 - **Stop is special**: it needs no lease and no epoch, no field of its payload can cause a rejection, and the client repeats it until the robot reports that it executed one of these stop commands and stands still. An `idle` status alone confirms nothing, because the robot may have sent it before the motion began. If the robot does not confirm within 3 s the CLI says so. A motion without a confirmed stop is remembered: when the operator leaves or presses Ctrl+C, the client sends a stop once more, and the CLI exits with code 4 if that one stays unconfirmed too.
 - **A failed stop is never reported as a stop**: if the motor driver raises during a stop, the robot reports `moving` with `fault: stop_failed` and calls the driver again every 50 ms until it succeeds. Until then the status keeps the command and motor values of the last motion, because the wheels may still run them. A robot program that shuts down keeps calling the driver for 2 s more. If the driver never confirms, the program says that the motors may still be running and exits with code 4.
 - **The robot owns the upper limit of the lease**: it refuses a session whose `command_ttl` is longer than its own `--max-command-ttl` (10 s).
@@ -485,7 +485,8 @@ Whole system, with real Player processes:
 
 Measured by hand on the three running programs on Windows, outside the benchmark program:
 
-- **Stop after the operator's process is killed**: the robot logs its safety stop about 5 ms after the kill call (three runs: 5, 5 and 4 ms).
+- **Stop after the operator's process is killed**: the robot logs its safety stop about 5 ms after the kill call (three runs: 5, 5 and 4 ms). The Cloud Service sees the dead process's socket close and ends the session at once.
+- **Stop after the operator goes silent**: the operator's process is frozen with `psutil.Process(pid).suspend()` while the robot drives. Its sockets stay open, so the Cloud Service sees no disconnect. The robot stopped by itself 3.05, 3.01 and 3.01 s after the freeze, each time with `lease_expired`. The Cloud Service closed the session 10.4 to 10.6 s after the freeze, when its WebSocket keepalive gave up. The robot stops at most `command_ttl` plus one 50 ms watchdog tick after the last renewal it received, whatever the cloud knows.
 - **Interpreter start**: 29 ms for a bare interpreter and 257 ms with the Player's imports, the median of 15 starts of `python -c "import cloud_service.player.__main__"`. This is most of the session setup time.
 - **Memory per process** (working set): Cloud Service 29 MB, Player 36 MB, Robot 37 MB, User 37 MB.
 
