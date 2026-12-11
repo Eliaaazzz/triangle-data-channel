@@ -69,7 +69,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG
     except SystemExit as exc:  # argparse: --help, or a flag it cannot parse
         return EXIT_OK if exc.code == EXIT_OK else EXIT_CONFIG
-    setup_logging(config.network.log_level)
+    # The motion guard logs while it holds the lock its watchdog needs (common/logging_utils.py).
+    setup_logging(config.network.log_level, background=True)
     interrupt_on_break()
     outcome = _Outcome()
     code = _serve(config, outcome)

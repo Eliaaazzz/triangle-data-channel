@@ -8,7 +8,7 @@ import os
 import random
 from operator import attrgetter
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -302,6 +302,17 @@ def test_main_closes_agent_on_exit(
     monkeypatch.setattr(cli, "setup_logging", Mock())
     assert cli.main(["--robot-id", ROBOT_ID]) == code
     agent.close.assert_awaited_once()
+
+
+def test_main_writes_its_log_from_a_thread_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The motion guard logs while it holds the lock that its watchdog needs.
+    guard = Mock(snapshot=Mock(return_value=Mock(stop_failed=False)))
+    agent = Mock(run=AsyncMock(), close=AsyncMock(), guard=guard)
+    monkeypatch.setattr(cli, "RobotAgent", Mock(return_value=agent))
+    setup = Mock()
+    monkeypatch.setattr(cli, "setup_logging", setup)
+    assert cli.main(["--robot-id", ROBOT_ID]) == 0
+    setup.assert_called_once_with(ANY, background=True)
 
 
 @pytest.mark.parametrize("failure", [None, KeyboardInterrupt()])

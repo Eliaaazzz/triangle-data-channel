@@ -16,7 +16,9 @@ tick. ``close`` goes on retrying after the watchdog has ended, and returns False
 driver never confirmed.
 
 Assumption: driver calls return promptly. A driver call that blocks forever blocks the
-guard, because the guard holds its lock while it talks to the motors.
+guard, because the guard holds its lock while it talks to the motors. The lines logged under
+the lock never wait on stderr: the Robot writes its log from a thread of its own
+(``common.logging_utils``).
 
 Reference: docs/DESIGN.md section 7.
 """

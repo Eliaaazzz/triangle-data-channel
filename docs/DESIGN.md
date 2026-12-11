@@ -499,6 +499,8 @@ The same holds when the Robot program shuts down. The watchdog thread ends with 
 
 A process crash is outside the reach of software in that process. Real hardware needs a motor controller watchdog for that case. `FakeJetBot` stops its motors at interpreter exit, as the real SDK does. The guard assumes that driver calls return promptly, because it holds its lock while it talks to the motors.
 
+The guard also logs while it holds its lock, and `FakeJetBot` logs inside every driver call. A write to stderr blocks while the terminal is paused with Ctrl+S, while a console window has a text selection, or while the reader of a pipe has stalled, and a write made under the lock keeps the lock that long. The Robot therefore writes its log from a thread of its own (`BackgroundHandler` in `common/logging_utils.py`). A thread that logs puts the formatted line on a queue, which never blocks. A stderr that takes no output then holds back only the log, and the watchdog stops the motors at the deadline. Up to 10,000 lines, about 9 MB, wait in memory meanwhile. Later lines are dropped, and a line in the log says how many. The other programs write stderr directly: none of them holds a lock that a safety thread needs, and the Player's forced exit (`os._exit`) would lose the lines still in a queue.
+
 ### 7.4 Triggers
 
 Each of these stops the motors and increments the epoch:
