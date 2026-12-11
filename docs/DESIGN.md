@@ -43,6 +43,33 @@ flowchart LR
 - **Control plane** (dashed gray): low rate, request and response plus server push. Robot, User and Player each hold one WebSocket to the Cloud Service and speak the same JSON protocol.
 - **Data plane** (solid blue): the triangle. Every edge is two TCP connections, one per direction, each encrypted and mutually authenticated with CurveZMQ.
 
+Both planes run over TCP. Above it they differ in framing and in how each end proves who it is:
+
+```mermaid
+flowchart TB
+    subgraph CPS["Control plane: each member to the Cloud Service"]
+        direction TB
+        CA["<b>Messages</b><br/>register · heartbeat · session_offer · ..."]
+        CF["<b>Framing</b>: WebSocket<br/>one JSON text message, at most 64 KiB"]
+        CS["<b>Security</b>: TLS (wss://) proves the server<br/>an HMAC token in the first message proves the client"]
+        CA --> CF --> CS
+    end
+    subgraph DPS["Data plane: member to member"]
+        direction TB
+        DA["<b>Messages</b><br/>{#quot;command#quot;: #quot;forward#quot;, #quot;epoch#quot;: 0}"]
+        DF["<b>Framing</b>: ZeroMQ<br/>three frames: topic · header · payload, each at most 64 KiB"]
+        DS["<b>Security</b>: CurveZMQ<br/>both ends prove their Curve25519 key<br/>every message is encrypted"]
+        DA --> DF --> DS
+    end
+    TCP["<b>TCP over IP</b><br/>the demo uses 127.0.0.1, so the bytes stay inside the kernel"]
+    CS --> TCP
+    DS --> TCP
+    style CPS fill:transparent,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:6 4
+    style DPS fill:transparent,stroke:#0ea5e9,stroke-width:2px
+```
+
+With `--dev` the control plane runs plain `ws://` without tokens and listens on loopback only. CurveZMQ stays on.
+
 Session setup can be slow, auditable and firewall friendly. Topic traffic stays on the shortest path with no broker in the middle, and data volume never loads the control plane.
 
 The control plane is the authority on session membership. If a member loses its control connection, its session ends and the robot stops (section 7). Sessions that survive a control plane restart are listed as future work.
@@ -521,6 +548,46 @@ If the Robot to User direction fails while User to Robot still works, the operat
 A command is `{"command": name, "speed"?: number, "epoch"?: int}`. Names: `forward`, `backward`, `left`, `right`, `stop`. `speed` is optional, defaults to the Robot's configured speed, and must be a number in (0, 1]. NaN, infinity and an integer too large for a float are refused like any other value outside the range. Anything else is rejected with a `command_rejected` event and the motors are left unchanged.
 
 The event names the reason: `invalid_command`, `invalid_speed`, `not_armed`, `missing_epoch`, `stale_epoch` or `driver_error`. A motion command without an epoch is refused, so a client that ignores the fencing protocol cannot move the robot.
+
+### 7.6 One forward command, end to end
+
+The operator types `forward`. This is where each step runs:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    box rgba(37, 99, 235, 0.12) User process
+        participant IN as stdin thread
+        participant UL as event loop<br/>UserSession
+    end
+    box rgba(22, 163, 74, 0.12) Robot process
+        participant RL as event loop<br/>MeshSession, RobotAgent
+        participant G as MotionGuard<br/>(one lock)
+        participant W as watchdog thread
+        participant D as driver
+    end
+    IN->>UL: the line "forward", via call_soon_threadsafe
+    Note over UL: drive() waits until the Robot reports armed,<br/>then copies the epoch from its latest status
+    UL->>RL: topic command, header, payload {"command": "forward", "epoch": 0}<br/>encrypted by CurveZMQ, carried by TCP
+    Note over RL: MeshSession keeps the message only if the session matches,<br/>it came on the link to the User's endpoint,<br/>and the topic table lets the User publish command
+    RL->>G: RobotAgent calls execute(command)
+    Note over G: armed and epoch current?<br/>deadline = now + command_ttl (3 s)
+    G->>D: forward(0.5), the Robot's default speed
+    RL-->>UL: status with event command_executed and command_seq
+    par renewals from the User
+        loop every command_ttl / 3 (1 s) while the operator wants motion
+            UL->>RL: the same command
+            RL->>G: execute(command)
+            Note over G: same motion and speed: no driver call,<br/>the deadline moves to now + 3 s
+        end
+    and the watchdog
+        loop every 50 ms
+            W->>G: check(): stop if now >= deadline
+        end
+    end
+```
+
+Two Robot threads reach the motors: the event loop through `execute()` and the watchdog through `check()`. Both hold the guard's lock while they do, so a renewal and an expiry never overlap. The diagram in section 7.2 shows what happens when the renewals stop.
 
 ## 8. Failure handling
 
