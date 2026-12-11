@@ -10,6 +10,13 @@ Robot, User and Player all run the same four steps, driven by control plane mess
 4. ``session_active`` arms the member. ``session_closed`` tears the session down.
 
 Each entity plugs in its own behavior through three hooks and otherwise shares this code.
+
+Assumption: in "user and robot are also directed to spawn up pub/sub server" (the brief),
+"spawn up" means start. The Robot and the User each start theirs inside their own running
+process when the offer arrives, so a message reaches the code that handles it with no extra
+hop. Only the cloud side starts a new process, the Player, so the Cloud Service never
+carries topic data and a Player crash ends only its own session.
+
 Reference: docs/DESIGN.md section 4.
 """
 

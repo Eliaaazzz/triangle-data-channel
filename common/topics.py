@@ -9,6 +9,12 @@ The matrix is read in three places (docs/DESIGN.md section 6.1):
 Assumption: "User publishes data, player receives data" in the brief is served by the
 ``status`` topic. It is the only topic on which the matrix lets the Player hear the User.
 The CLI command ``say <text>`` publishes a note there.
+
+Assumption: the topic table decides who may command the Robot. The goal section of the brief
+says the Robot can "send/receive data to/from User and Player, and apply those commands to
+robot". The table names only the User as publisher of ``command``, and this code follows
+the table: the Robot takes commands from the User alone and hears the Player on ``status``.
+A compromised Player therefore cannot move the robot (docs/DESIGN.md section 6.2).
 """
 
 from __future__ import annotations

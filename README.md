@@ -540,14 +540,24 @@ Exit codes of the operator CLI and the robot: 0 success, 1 the cloud service ref
 The assignment leaves these open. Each one is also stated in the code where it applies.
 
 - "Pings the cloud server" means the `register` request and its answer. Heartbeats follow.
+- "List connected robots" also shows a robot that went offline less than 30 s ago (`--offline-retention`), marked `offline`. A connect to it gets `ROBOT_OFFLINE`. After that time the Cloud Service forgets the robot, and a connect gets `ROBOT_NOT_FOUND`.
 - The Player is spawned when a user requests a connection and lives as long as the session.
+- "Spawn up pub/sub server" means start one. The Robot and the User start theirs inside their own process. Only the cloud side starts a new process, the Player, so the Cloud Service never carries topic data.
 - "User publishes data, player receives data" uses the `status` topic, the only topic on which the matrix lets the Player hear the User. The CLI command `say` publishes a note there.
+- Only the User commands the Robot. The goal section of the assignment lets the Robot "send/receive data to/from User and Player, and apply those commands to robot". Its topic table names only the User as publisher of `command`, and the code follows the table. The Robot hears the Player on `status`.
 - `state` in the sensor payload is one scalar reading. The Player classifies it against two thresholds: below 30 is `normal`, from 30 on `warning`, from 40 on `critical`. Both are settings of the Cloud Service. A reading that is missing or no finite number is answered with `invalid`, so the User still sees that the pipeline is alive.
 - A motion command carries an `epoch` next to `command`. `{"command": "stop"}` travels exactly as the assignment shows it.
+- The assignment does not say how long `forward` drives. A motion command is a lease of `--command-ttl` seconds (3 by default), and the operator's client renews it while the operator wants motion. When the renewals stop, the Robot stops by itself.
 - "Print all data it receives" means one log line per received message. The Player's lines appear on the output of the Cloud Service that spawned it.
 - One operator per robot at a time.
 - All three hosts can reach each other's advertised addresses: one machine, a LAN or a VPN. Hosts are names or IPv4 addresses. A wildcard bind host (`0.0.0.0`, `::`, `*` or empty) binds every IPv4 interface and needs an advertise host. All three programs check their hosts at startup.
 - The evaluation table of the assignment asks for a README "with all the 5 points mentioned above". I read that as the five functional requirements and the five bonus topics. Both lists are answered under [Requirement traceability](#requirement-traceability).
+
+Three more assumptions belong to the design itself, and the code states them too:
+
+- Tokens do not expire. Rotation means changing the secret.
+- A robot id belongs to one process at a time. The same process may reconnect, and a second live process with that id gets `DUPLICATE_ROBOT_ID`.
+- Motor driver calls return promptly. The motion guard holds its lock while it calls the driver, so a call that never returns blocks it.
 
 ## Limits and next steps
 

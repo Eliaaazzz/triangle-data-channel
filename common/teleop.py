@@ -5,6 +5,11 @@ Both sides import this module, so the field names and the validation rules exist
 Assumption: a motion command carries an ``epoch`` field next to ``command``, and may carry a
 ``speed``. ``{"command": "stop"}`` travels exactly as the brief shows it.
 
+Assumption: the brief does not say how long ``forward`` drives. Here a motion command is a
+lease: the motors run for ``command_ttl`` seconds (3 by default), and the operator's client
+resends the command every ``command_ttl / 3`` while the operator wants motion. When the
+resends stop, the Robot stops by itself. ``robot/safety.py`` enforces the lease.
+
 Reference: docs/DESIGN.md sections 6.5 and 7.
 """
 

@@ -184,7 +184,14 @@ class RobotRegistry:
     # ------------------------------------------------------------------ listing
 
     def list(self) -> list[RobotInfo]:
-        """Every known robot, online first, then by id."""
+        """Every known robot, online first, then by id.
+
+        Assumption: "list connected robots" in the brief also covers a robot that went
+        offline less than ``offline_retention`` seconds ago (30 by default). Its row says
+        ``offline``, which matches the ``ROBOT_OFFLINE`` answer to a connect, so the operator
+        can tell a robot that just dropped from one that never existed. After that time the
+        registry forgets the robot, and a connect gets ``ROBOT_NOT_FOUND``.
+        """
         now = self._clock()
         rows = [
             RobotInfo(
