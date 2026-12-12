@@ -555,6 +555,24 @@ async def test_stdin_line_source_reads_from_stream_and_stops_on_eof() -> None:
     assert collected == ["help", "say hi"]
 
 
+async def test_input_stays_pending_while_more_lines_wait_in_the_queue() -> None:
+    # The reader thread has queued both lines and the end of the input before the first is
+    # read. The test does not depend on how the threads happen to interleave.
+    source = _StdinLineSource(io.StringIO("status\nquit\n"))
+    lines = source.lines()
+    try:
+        await eventually(lambda: source._queue.qsize() == 3, what="two lines and the end")
+        assert await lines.__anext__() == "status\n"
+        assert source._pending.is_set()  # a line still waits
+        assert await lines.__anext__() == "quit\n"
+        with pytest.raises(StopAsyncIteration):
+            await lines.__anext__()
+        assert not source._pending.is_set()
+    finally:
+        source.close()
+        await lines.aclose()
+
+
 def test_main_returns_config_error_on_bad_usage() -> None:
     assert main(["--unknown-flag"]) == EXIT_CONFIG_ERROR
     assert main(["--bind-host", "0.0.0.0", "list"]) == EXIT_CONFIG_ERROR
