@@ -276,8 +276,9 @@ class UserSession:
         confirmation arrived within ``stop_confirm_timeout``: the robot may still be moving
         then, for at most the rest of its motion lease.
 
-        A ``drive()`` that is called while this call waits is a newer order. The result
-        still says whether the robot executed the stop, and ``stop_owed`` is true again.
+        A ``drive()`` that is called while this call waits is a newer order. This call sends
+        no further stop while that motion lasts, and the result still says whether the robot
+        executed a stop of this call. ``stop_owed`` is true again.
         """
         # Clear intent before any await so renewals stop immediately.
         self._clear_intent()
@@ -287,12 +288,15 @@ class UserSession:
         deadline = self._clock() + self._stop_confirm_timeout
         first: int | None = None
         while not self._closed:
-            try:
-                seq = await self._mesh.publish(Topic.COMMAND, payload)
-            except MeshError as exc:
-                self._logger.debug("stop publish failed: %s", exc)
-                return False
-            first = seq if first is None else first
+            # A repeat would cut short the motion of a drive() that came in the meantime. The
+            # call then only waits for a report on the stops it has sent.
+            if first is None or self._intent is None:
+                try:
+                    seq = await self._mesh.publish(Topic.COMMAND, payload)
+                except MeshError as exc:
+                    self._logger.debug("stop publish failed: %s", exc)
+                    return False
+                first = seq if first is None else first
             if await self._wait_for_stop_or_retry(first, deadline):
                 return True
             if self._clock() >= deadline:

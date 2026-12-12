@@ -15,6 +15,7 @@ from common.teleop import (
     EVENT_COMMAND_EXECUTED,
     EVENT_COMMAND_REJECTED,
     EVENT_SAFETY_STOP,
+    STOP,
     CommandError,
     robot_status_fields,
 )
@@ -725,6 +726,32 @@ async def test_a_drive_that_follows_a_stop_is_a_new_order_and_owes_a_stop_again(
         await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=_stops(hs)[0].seq)
         assert await stopping is True  # the robot executed this stop
         assert session.stop_owed  # and may be moving again on the later order
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_waiting_stop_sends_no_repeat_into_the_motion_of_a_later_drive() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=3.0, stop_retry_interval=0.2, stop_confirm_timeout=0.6
+    )
+    try:
+        executed: list[str] = []
+
+        async def obey(message: MeshMessage) -> None:
+            command = message.payload["command"]
+            executed.append(command)
+            state.moving, state.command = command != STOP, command
+            if executed != [STOP]:  # the report of the first stop is lost on its way
+                await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=message.seq)
+
+        hs.robot.on(Topic.COMMAND, obey)
+        stopping = asyncio.create_task(session.stop())
+        await eventually(lambda: executed == [STOP], what="the first stop")
+        await session.drive("forward")  # the latest request wins
+        assert await stopping is False  # no report came on the one stop it sent
+        assert executed == [STOP, "forward"]  # no repeat cut the later motion short
+        assert state.moving
+        assert session.intent is not None
     finally:
         await _shut(harness, client, cloud, hs)
 
