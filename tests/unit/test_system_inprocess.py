@@ -16,7 +16,7 @@ import pytest
 from common import teleop
 from common.control import Connector, ControlChannel
 from common.errors import CloudError, ErrorCode
-from common.protocol import SessionActive
+from common.protocol import SessionActive, SessionClosed
 from common.topics import Role
 from robot.agent import RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
@@ -379,3 +379,27 @@ async def test_a_connect_fails_when_the_robot_is_not_told_it_is_active_and_a_ret
     await eventually(lambda: agent.guard.snapshot().armed, what="robot armed")
     assert len(links) == 1
     await eventually(lambda: cloud.launcher.running == 1, what="only the new player runs")
+
+
+async def test_a_robot_that_misses_session_closed_registers_again_and_can_be_connected(
+    impatient: Deployment,
+) -> None:
+    cloud = impatient.cloud
+    links: list[StallingChannel] = []
+    agent = await impatient.robot(connect=stalling_links(cloud, links))
+    user = await impatient.user()
+    await user.connect_robot(ROBOT_ID)
+    links[0].hold_on = SessionClosed
+    assert await user.disconnect()
+
+    # The cloud service closes the link that missed the notice. The robot leaves the old
+    # session, releases its mesh node and registers again on a new link.
+    await eventually(lambda: len(links) == 2 and agent.registered, what="registered again")
+    assert links[0].closed
+    await eventually(lambda: cloud.network.node_count == 0, what="every mesh node released")
+    await eventually(lambda: cloud.launcher.running == 0, what="the old player stopped")
+
+    session = await user.connect_robot(ROBOT_ID)
+    assert session.active
+    assert cloud.network.node_count == 3
+    assert (cloud.launcher.running, len(cloud.launcher.handles)) == (1, 2)

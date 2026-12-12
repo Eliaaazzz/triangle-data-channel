@@ -166,7 +166,7 @@ class SessionManager:
         self._clock = clock
         self._sessions: dict[str, Session] = {}
         # Tasks that must be awaited at shutdown and never cancelled: setup tasks, Player
-        # watchers and Player stops.
+        # watchers, Player stops and the closes of dropped members.
         self._background: set[asyncio.Task[None]] = set()
         self._players_stopping = 0
         self._stopping = False
@@ -647,13 +647,13 @@ class SessionManager:
                 session_id=session.session_id, reason=reason.value, detail=detail
             )
             timeout = self._config.member_send_timeout
-            await asyncio.gather(
-                *(
-                    member.connection.try_send(notice, timeout)
-                    for member in session.members.values()
-                    if member.offered
-                )
+            told = [member for member in session.members.values() if member.offered]
+            sent = await asyncio.gather(
+                *(member.connection.try_send(notice, timeout) for member in told)
             )
+            for member, delivered in zip(told, sent, strict=True):
+                if not delivered:
+                    self._drop(session, member)
         finally:
             if session.player is not None:
                 # Stopping the process must not delay the reply to the user.
@@ -666,6 +666,35 @@ class SessionManager:
                 reason.value,
                 f": {detail}" if detail else "",
             )
+
+    def _drop(self, session: Session, member: Member) -> None:
+        """Close the control connection of a member whose ``session_closed`` did not go out.
+
+        A send that failed may still have reached the member, so nobody knows whether it holds
+        the session. Every member ends its session when its control connection closes: the
+        Robot then registers again, the User's client reports the loss. Only the connection
+        the member had in this session is closed, so a robot that has registered again keeps
+        its new one. A connection that has joined a newer session in the meantime stays open:
+        a WebSocket send that timed out has written its frame already, so the member reads
+        the notice before the new offer, and that session can work.
+        """
+        connection = member.connection
+        if connection.session_id is not None:
+            _logger.info(
+                "session %s: %s missed session_closed, kept open for session %s",
+                session.session_id,
+                connection.label,
+                connection.session_id,
+            )
+            return
+        _logger.debug(
+            "session %s: %s missed session_closed, closing it", session.session_id, connection.label
+        )
+        # Closing a dead peer can take a while. It must not delay the teardown.
+        self._spawn(
+            connection.close(reason="session_closed not delivered"),
+            f"drop-{session.session_id}-{member.role.value}",
+        )
 
     async def _stop_player(self, session: Session) -> None:
         assert session.player is not None

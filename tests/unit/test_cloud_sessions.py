@@ -18,6 +18,8 @@ from common.protocol import (
     Disconnected,
     DisconnectRobot,
     Error,
+    Heartbeat,
+    HeartbeatAck,
     ListRobots,
     MeshReady,
     PeerDescriptor,
@@ -26,12 +28,13 @@ from common.protocol import (
     Registered,
     RobotList,
     SessionActive,
+    SessionClosed,
     SessionFailed,
     SessionOffer,
     SessionPeers,
     SessionReady,
 )
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import GENEROUS, ROBOT_ID, eventually
 from tests.system import (
     PLAYER_ENDPOINT,
     PLAYER_KEY,
@@ -640,6 +643,60 @@ async def test_a_user_that_misses_session_active_ends_the_session_and_a_retry_wo
 
         user_link.hold_on = None
         await scripted_session(cloud, robot, user, req_id="connect-2")
+
+
+async def test_members_that_miss_session_closed_lose_that_connection_and_no_other() -> None:
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES, **PATIENT)) as cloud:
+        robot, robot_link = await stalling_robot(cloud)
+        user, user_link = await stalling_user(cloud)
+        player, _ = await scripted_session(cloud, robot, user)
+        robot_link.hold_on = user_link.hold_on = SessionClosed
+
+        # The robot process registers again, which ends its old session and retires its old
+        # connection in any case. The notices to that connection and to the user hang until
+        # the cloud service gives up on them, and then the user loses its connection too.
+        again = await scripted_robot(cloud)
+        await closed_with(player, CloseReason.ROBOT_DISCONNECTED)
+        await asyncio.wait_for(user.closed.wait(), GENEROUS)
+        await asyncio.wait_for(robot.closed.wait(), GENEROUS)
+        assert (robot_link.abandoned, user_link.abandoned) == (1, 1)
+        await nothing_left_behind(cloud)
+
+        # The old robot connection was closed after the robot registered again. The robot
+        # keeps its new one.
+        await again.send(Heartbeat(seq=1))
+        await again.expect(HeartbeatAck)
+        bob = await scripted_user(cloud, "bob")
+        await scripted_session(cloud, again, bob, req_id="connect-2")
+
+
+async def test_a_failed_notice_closes_the_connection_unless_a_newer_session_holds_it() -> None:
+    # The first notice must still be held when bob takes the robot, hence the longer timeout.
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=1.0, **PATIENT)) as cloud:
+        robot, robot_link = await stalling_robot(cloud)
+        alice, bob = await scripted_user(cloud, "alice"), await scripted_user(cloud, "bob")
+        _, first = await scripted_session(cloud, robot, alice)
+        robot_link.hold_on = SessionClosed
+        await alice.send(DisconnectRobot(req_id="bye", session_id=first))
+        await closed_with(alice, CloseReason.USER_REQUESTED)
+        await robot_link.holding.wait()
+
+        # Bob takes the robot on the same connection before the first notice fails. That
+        # failure leaves the connection and bob's session alone.
+        _, second = await scripted_session(cloud, robot, bob, req_id="connect-2")
+        await alice.expect(Disconnected)  # sent once the cloud service gave up on the notice
+        assert robot_link.abandoned == 1
+        await robot.send(Heartbeat(seq=1))
+        await robot.expect(HeartbeatAck)
+        assert bob.pending() == []
+
+        # The notice of bob's session is lost as well, and no newer session holds the
+        # connection now, so the cloud service closes it.
+        robot_link.hold_on, robot_link.fail_on = None, SessionClosed
+        await bob.send(DisconnectRobot(req_id="bye", session_id=second))
+        await closed_with(bob, CloseReason.USER_REQUESTED)
+        await asyncio.wait_for(robot.closed.wait(), GENEROUS)
+        await nothing_left_behind(cloud)
 
 
 # ---------------------------------------------------- shutdown and interrupted setups
