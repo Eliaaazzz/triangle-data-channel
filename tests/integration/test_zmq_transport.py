@@ -315,6 +315,15 @@ def test_an_advertised_host_that_peers_cannot_dial_is_refused_at_startup(
         ZmqTransport(options)
 
 
+@pytest.mark.parametrize("bind_host", ["not a host!", "0.1.2.3", "255.255.255.255", "10.0.0.300"])
+def test_a_bind_host_no_socket_can_bind_is_refused_at_startup_with_an_advertise_host_too(
+    bind_host: str,
+) -> None:
+    # Peers dial the advertised host, and the socket binds this one at every session.
+    with pytest.raises(ConfigError, match="no address a socket can bind"):
+        ZmqTransport(ZmqOptions(bind_host=bind_host, advertise_host="robot.example"))
+
+
 async def test_triangle_over_real_sockets_with_curve() -> None:
     """The brief's mesh: three pub/sub servers, six encrypted directed links."""
     trio = await start_trio(ZmqTransport())

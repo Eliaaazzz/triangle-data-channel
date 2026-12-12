@@ -44,7 +44,7 @@ from common.config import (
     resolve_environment,
 )
 from common.errors import ConfigError
-from common.pubsub.hosts import advertised_host
+from common.hosts import advertised_host
 
 # The loopback address that reaches a listener on a wildcard address. asyncio sets IPV6_V6ONLY
 # on an IPv6 listener, so one on "::" takes IPv6 clients only. "" listens on both families.

@@ -7,8 +7,8 @@ import sys
 
 from cloud_service.supervisor import PROJECT_ROOT
 
-# The modules that carry topic data. Only Robot, User and Player load them.
-_DATA_PLANE = ("zmq", "common.mesh", "common.participant", "common.pubsub.zmq_node")
+# The modules of the data plane. Only Robot, User and Player load them.
+_DATA_PLANE = ("zmq", "common.mesh", "common.participant", "common.pubsub")
 _PROBE = """
 import sys
 import cloud_service.__main__

@@ -36,6 +36,7 @@ from zmq.utils import z85
 
 from common.errors import ConfigError, ProtocolError
 from common.event_loop import new_event_loop
+from common.hosts import advertised_host, bind_address
 from common.protocol import _shown, validate_tcp_endpoint
 from common.pubsub.base import (
     MAX_FRAME_BYTES,
@@ -45,7 +46,6 @@ from common.pubsub.base import (
     Transport,
     check_frame_sizes,
 )
-from common.pubsub.hosts import advertised_host, bind_address
 from common.tasks import Teardown
 
 # asyncio's default loop on Windows (Proactor) has no add_reader. pyzmq supports it with a
