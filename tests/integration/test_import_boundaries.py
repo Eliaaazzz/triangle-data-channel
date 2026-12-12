@@ -18,6 +18,7 @@ print(sorted(m for m in sys.modules if any(m == n or m.startswith(n + ".") for n
 
 
 def test_the_cloud_service_loads_no_data_plane_module() -> None:
+    """Importing the cloud service's entry point loads no data plane module, ZeroMQ included."""
     result = subprocess.run(
         [sys.executable, "-c", _PROBE.format(names=_DATA_PLANE)],
         cwd=PROJECT_ROOT,

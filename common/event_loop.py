@@ -44,7 +44,12 @@ def selector_policy() -> asyncio.AbstractEventLoopPolicy:
         base: type[asyncio.AbstractEventLoopPolicy] = asyncio.DefaultEventLoopPolicy
 
     class Policy(base):
+        """The platform's default loop policy, with its loops made by the module level
+        ``new_event_loop``.
+        """
+
         def new_event_loop(self) -> asyncio.AbstractEventLoop:
+            """Return a selector loop from the module's ``new_event_loop``."""
             return new_event_loop()
 
     return Policy()
@@ -55,6 +60,8 @@ def run(main: Coroutine[Any, Any, _T]) -> _T:
     if sys.platform != "win32":
         # Linux and macOS only. asyncio's own signal handlers there use the wakeup descriptor.
         return asyncio.run(main)  # pragma: no cover
+    # Windows: run a selector loop that a signal can wake (see the module docstring). From Python
+    # 3.11 ``asyncio.Runner`` takes the loop factory.
     if sys.version_info >= (3, 11):
         with asyncio.Runner(loop_factory=new_event_loop) as runner:
             return runner.run(_woken_by_signals(main))
@@ -69,6 +76,7 @@ def run(main: Coroutine[Any, Any, _T]) -> _T:
 
 
 async def _woken_by_signals(main: Coroutine[Any, Any, _T]) -> _T:
+    """Await ``main`` with the signal wakeup installed on the running loop."""
     with _signal_wakeup(asyncio.get_running_loop()):
         return await main
 
@@ -79,6 +87,8 @@ def _signal_wakeup(loop: asyncio.AbstractEventLoop) -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield  # Python takes a wakeup descriptor from the main thread only
         return
+    # The loop watches one end of a socket pair, so a byte written to the other end wakes select().
+    # ``_drain`` empties it again.
     reader, writer = socket.socketpair()
     reader.setblocking(False)
     writer.setblocking(False)
@@ -88,6 +98,8 @@ def _signal_wakeup(loop: asyncio.AbstractEventLoop) -> Iterator[None]:
     try:
         yield
     finally:
+        # Put back the previous wakeup descriptor before the pair is closed. Then stop watching the
+        # pair and close both ends.
         signal.set_wakeup_fd(previous)
         loop.remove_reader(reader.fileno())
         reader.close()
@@ -95,6 +107,7 @@ def _signal_wakeup(loop: asyncio.AbstractEventLoop) -> Iterator[None]:
 
 
 def _drain(reader: socket.socket) -> None:
+    """Read and discard what waits on the wakeup socket. The bytes only served to wake the loop."""
     try:
         while reader.recv(4096):
             pass

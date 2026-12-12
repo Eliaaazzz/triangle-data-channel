@@ -1,6 +1,6 @@
 """Sensor classification: the Player's business logic, kept free of I/O.
 
-The Player receives ``{"state": 25.5}`` and republishes ``{"state": 25.5, "status": "normal"}``.
+Example: ``{"state": 25.5}`` becomes ``{"state": 25.5, "status": "normal"}``.
 Everything in this module is a pure function, so the rules are tested without a mesh.
 
 Assumption: "processes" in the brief means classifying the reading against two thresholds
@@ -38,6 +38,10 @@ class Thresholds:
     critical: float = DEFAULT_CRITICAL_THRESHOLD
 
     def __post_init__(self) -> None:
+        """Raise ``ConfigError`` for thresholds that cannot classify a reading.
+
+        Both must be finite, and ``warning`` must lie below ``critical``.
+        """
         if not (math.isfinite(self.warning) and math.isfinite(self.critical)):
             raise ConfigError("thresholds must be finite numbers")
         if self.warning >= self.critical:

@@ -26,6 +26,9 @@ PATIENT = {"heartbeat_timeout": 30.0}
 
 
 async def test_a_player_is_admitted_while_robots_and_users_fill_every_connection() -> None:
+    """A Player gets in even when robots and users fill every connection, because Players count
+    against ``max_sessions``.
+    """
     async with InProcessCloud(fast_cloud_config(max_connections=2, max_sessions=4)) as cloud:
         robot = await scripted_robot(cloud)
         user = await scripted_user(cloud)
@@ -37,27 +40,43 @@ async def test_a_player_is_admitted_while_robots_and_users_fill_every_connection
 
 
 async def test_robots_and_users_beyond_the_limit_are_told_to_try_later() -> None:
+    """A robot or a user that arrives when ``max_connections`` is reached gets a capacity error and
+    a close that asks it to try later. Closing a connection frees a slot.
+    """
     async with InProcessCloud(fast_cloud_config(max_connections=2, **PATIENT)) as cloud:
+        # Fill both connection slots with a robot and a user.
         await scripted_robot(cloud)
         user = await scripted_user(cloud)
+        # Try a new user and then a new robot while the cloud service is full.
         for introduction in (
             Hello(user_id="bob", public_key=USER_KEY),
             Register(robot_id="jetbot-02", instance_id="i-2", public_key=ROBOT_KEY),
         ):
+            # Give each newcomer its own channel pair, which records how it is closed, and let a
+            # close finish at once.
             client, server_end = GatedCloseChannel.pair("client", "cloud")
             client.close_gate.set()
             server_end.close_gate.set()
             extra = await cloud.scripted_on(client, server_end)
+            # Introduce the newcomer. It gets a capacity error and is closed with the code that asks
+            # it to try later.
             await extra.send(introduction)
             await refused(extra, ErrorCode.CAPACITY_EXCEEDED)
             assert server_end.close_calls == [(CLOSE_TRY_LATER, "CAPACITY_EXCEEDED")]
+        # The refused robot is missing from the directory.
         assert await listed(user) == [(ROBOT_ID, "online", False)]  # jetbot-02 is not listed
+        # Closing the user frees one slot, so a new user can join.
         await user.close()
         await eventually(lambda: cloud.server.connection_count == 1, what="slot freed")
         await scripted_user(cloud, "bob")  # the freed slot is usable
 
 
 async def test_connections_wait_for_their_introduction_up_to_both_limits_together() -> None:
+    """Up to ``max_connections`` plus ``max_sessions`` connections may wait for their introduction.
+
+    The next one is refused, and those already waiting stay connected and can still introduce
+    themselves.
+    """
     config = fast_cloud_config(max_connections=2, max_sessions=1, **PATIENT)
     async with InProcessCloud(config) as cloud:
         waiting = [await cloud.scripted() for _ in range(3)]

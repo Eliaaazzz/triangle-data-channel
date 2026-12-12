@@ -18,19 +18,23 @@ windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Proactor is W
 
 
 async def answer() -> int:
+    """A coroutine that returns 42, to run through ``event_loop.run``."""
     return 42
 
 
 async def running_loop() -> asyncio.AbstractEventLoop:
+    """A coroutine that returns the event loop it runs on."""
     return asyncio.get_running_loop()
 
 
 def test_run_returns_what_the_coroutine_returns() -> None:
+    """``run`` returns the value that its coroutine returns."""
     assert event_loop.run(answer()) == 42
 
 
 @windows_only
 def test_on_windows_the_programs_run_on_a_selector_loop() -> None:
+    """On Windows ``run`` uses a selector loop, and the loop is closed when ``run`` returns."""
     loop = event_loop.run(running_loop())
     assert isinstance(loop, asyncio.SelectorEventLoop)
     assert loop.is_closed()
@@ -39,14 +43,18 @@ def test_on_windows_the_programs_run_on_a_selector_loop() -> None:
 async def seconds_until_a_signal_is_handled() -> float:
     """Raise SIGINT from another thread while the loop sleeps. Measure until its handler ran."""
     loop = asyncio.get_running_loop()
+    # The handler resolves this future with the time at which it ran.
     handled: asyncio.Future[float] = loop.create_future()
 
     def on_signal(signum: int, frame: object) -> None:
+        """Record the time at which the signal handler first ran."""
         if not handled.done():
             handled.set_result(time.monotonic())
 
+    # Install the handler for SIGINT and restore the old one at the end.
     previous = signal.signal(signal.SIGINT, on_signal)
     try:
+        # Schedule a SIGINT from another thread in 0.2 seconds, and note when it is due.
         sent = time.monotonic() + 0.2
         threading.Timer(0.2, signal.raise_signal, (signal.SIGINT,)).start()
         # The only timer of the loop is this timeout. Without a wakeup, select() sleeps
@@ -59,11 +67,15 @@ async def seconds_until_a_signal_is_handled() -> float:
 
 @windows_only
 def test_a_signal_wakes_the_loop_at_once() -> None:
+    """A signal that arrives while the loop sleeps is handled within a second, without waiting for
+    the next timer of the loop.
+    """
     assert event_loop.run(seconds_until_a_signal_is_handled()) < 1.0
 
 
 @windows_only
 def test_run_puts_back_the_wakeup_it_found() -> None:
+    """``run`` restores the signal wakeup descriptor that was set before it started."""
     before = signal.set_wakeup_fd(-1)
     signal.set_wakeup_fd(before)
     event_loop.run(answer())
@@ -71,6 +83,9 @@ def test_run_puts_back_the_wakeup_it_found() -> None:
 
 
 def test_run_works_outside_the_main_thread() -> None:
+    """``run`` also works in a thread other than the main one,
+    where it installs no signal wakeup.
+    """
     # Only the main thread may install a wakeup. Elsewhere run() goes on without one.
     results: list[int] = []
     worker = threading.Thread(target=lambda: results.append(event_loop.run(answer())))
@@ -80,6 +95,9 @@ def test_run_works_outside_the_main_thread() -> None:
 
 
 def test_the_drain_reads_every_byte_and_stops_where_a_closed_writer_ends_the_stream() -> None:
+    """The drain reads every byte that was sent and stops at the end of the stream that a closed
+    writer makes.
+    """
     # A closed writer ends the stream with an empty read, and the drain stops there. A drain
     # that kept reading would spin. The loop removes its reader before it closes the writer.
     reader, writer = socket.socketpair()
@@ -95,5 +113,8 @@ def test_the_drain_reads_every_byte_and_stops_where_a_closed_writer_ends_the_str
 
 
 def send_and_close(writer: socket.socket, data: bytes) -> None:
+    """Send all of ``data``, then shut down the writing side so that the reader sees the end of the
+    stream.
+    """
     writer.sendall(data)
     writer.shutdown(socket.SHUT_WR)

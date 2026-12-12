@@ -91,10 +91,15 @@ class UserSession:
         clock: Callable[[], float] = time.monotonic,
         logger: logging.Logger | None = None,
     ) -> None:
+        """Listen on ``mesh`` for the robot's status and for lost and recovered peers.
+
+        Raise ``ConfigError`` for a ``command_ttl`` that is zero, negative, infinite or NaN.
+        """
         self.robot_id = mesh.robot_id
         self.session_id = mesh.session_id
         # Renewals are paced by this value, so a broken one must fail the session setup.
         self.command_ttl = require_positive("command_ttl", command_ttl)
+        # The mesh, how long ``drive`` and ``stop`` wait for the robot, the clock and the logger.
         self._mesh = mesh
         self._arm_wait_timeout = arm_wait_timeout
         self._stop_retry_interval = stop_retry_interval
@@ -102,11 +107,13 @@ class UserSession:
         self._clock = clock
         self._logger = logger or entity_logger(Role.USER.value, mesh.robot_id)
 
+        # The session is inactive until ``mark_active`` and open until ``close``.
         self._active = False
         self._closed = False
         self._close_reason: str | None = None
         self._close_detail = ""
         self._closed_event = asyncio.Event()
+        # The robot's latest status: None before the first one and after a loss of the robot.
         self._robot: RobotStatus | None = None
         # When ``_robot`` arrived. Sensor data keeps the robot alive in the mesh, and only a
         # status says what its wheels do: a status older than the peer timeout counts as none.
@@ -120,18 +127,23 @@ class UserSession:
         # Commands are numbered in the order they leave. This is the number of the last
         # motion command, and 0 before the first one.
         self._motion_sent = 0
+        # Events that ``_notify_status_waiters`` sets, to wake the calls that wait for a status.
         self._status_waiters: set[asyncio.Event] = set()
 
+        # The motion the operator wants, or None. Each clear of the intent takes a new
+        # ``_intent_id``, which tells a waiting ``drive`` or a renewal task that it was replaced.
         self._intent: Command | None = None
         self._intent_id = 0
         # The number of the first command of the intent. The intent's commands, the first and
         # its renewals, have this number or a higher one, and no other command does.
         self._intent_floor = 0
+        # The lease renewal task, the tasks that ``close`` releases, and the event listeners.
         self._renewal_task: asyncio.Task[Any] | None = None
         self._tasks = TaskSet(self._logger)
         self._release = Teardown(self._tasks.close, name=f"user-session-close-{mesh.session_id}")
         self._listeners: list[SessionListener] = []
 
+        # Every status message and every lost or recovered peer reach the session here.
         mesh.on(Topic.STATUS, self._on_status)
         mesh.on_peer_lost(self._on_peer_lost)
         mesh.on_peer_recovered(self._on_peer_recovered)
@@ -145,10 +157,15 @@ class UserSession:
 
     @property
     def closed(self) -> bool:
+        """True once ``close`` was called, for whatever reason.
+
+        A closed session never opens again.
+        """
         return self._closed
 
     @property
     def close_reason(self) -> str | None:
+        """The reason the first ``close`` call gave, or None while the session is open."""
         return self._close_reason
 
     @property
@@ -168,6 +185,11 @@ class UserSession:
 
     @property
     def intent(self) -> Command | None:
+        """The motion command the operator wants now, or None.
+
+        ``drive`` sets it, and a stop, a later ``drive`` or a cancellation, such as a new epoch or a
+        lost robot, clears it.
+        """
         return self._intent
 
     @property
@@ -239,25 +261,32 @@ class UserSession:
         ends a call whose motion was cancelled while the command was on its way: the
         command may have reached the robot, nothing renews it, and ``stop_owed`` stays true.
         """
+        # A bad command or a session that cannot drive fails here, before the intent is touched.
         validated = _validate_motion_command(name, speed)
         self._require_ready_for_drive()
         # A new intent id for this request, before it waits: two calls that wait for the
         # robot must not share one, or the one that wakes first wins.
         self._clear_intent()
         requested_at = self._intent_id
+        # Wait for a status that lets the command go out. A stop or drive that came meanwhile took a
+        # new intent id, and this request gives way to it. The session must still be able to drive.
         robot = await self._wait_until_ready_to_move()
         if self._intent_id != requested_at:
             raise SessionNotReady("a later stop or drive request replaced this one")
         self._require_ready_for_drive()
 
+        # The command names the epoch of that status. The robot rejects a command from an older
+        # epoch, so a delayed one cannot restart motion.
         command = Command(name=validated.name, speed=validated.speed, epoch=robot.epoch)
         payload = command.to_payload()
+        # Make the command the intent, under an intent id of its own.
         self._clear_intent()
         intent_id = self._intent_id
         self._intent = command
         # Set before the publish: the robot's answer can come back before the publish returns.
         self._intent_floor = self._mesh.last_sequence(Topic.COMMAND) + 1
 
+        # Send the first command. ``_publish_motion`` notes that the robot may move from now on.
         try:
             await self._publish_motion(payload)
         except BaseException:
@@ -270,6 +299,8 @@ class UserSession:
             # the session came while the command was on its way. The caller must not take it
             # for motion.
             raise SessionNotReady("the motion was cancelled while its command was on the way")
+        # Keep the motion alive: a task resends the command, marked as a renewal, until the intent
+        # changes or a publish fails.
         self._renewal_task = self._tasks.spawn(
             self._renew_loop(intent_id, replace(command, renewal=True).to_payload()),
             name=f"renew-{self.session_id}",
@@ -290,8 +321,10 @@ class UserSession:
         """
         # Clear intent before any await so renewals stop immediately.
         self._clear_intent()
+        # A closed session sends nothing.
         if self._closed:
             return False
+        # One deadline for all repeats. ``first`` will hold the number of this call's first stop.
         payload = Command(STOP).to_payload()
         deadline = self._clock() + self._stop_confirm_timeout
         first: int | None = None
@@ -305,6 +338,7 @@ class UserSession:
                     self._logger.debug("stop publish failed: %s", exc)
                     return False
                 first = seq if first is None else first
+            # Wait for the confirmation until the next repeat is due, and give up at the deadline.
             if await self._wait_for_stop_or_retry(first, deadline):
                 return True
             if self._clock() >= deadline:
@@ -338,6 +372,12 @@ class UserSession:
     # ------------------------------------------------------------------ mesh handlers
 
     def _on_status(self, message: MeshMessage) -> None:
+        """Act on a status message if the robot sent it.
+
+        Keep it, note a stop it confirms, wake the waiters, pass its event to the listeners and
+        check the intent.
+        """
+        # Only the robot's status says what the wheels do. Status from the Player is ignored here.
         if message.sender is not Role.ROBOT:
             return
         status = RobotStatus.from_payload(message.payload)
@@ -345,9 +385,13 @@ class UserSession:
             # A goodbye has its own state, offline, in place of the robot's. It tells nothing
             # about the wheels, and the loss of the robot has already cleared what it said.
             return
+        # Keep the status, its arrival time and whether it says the robot moves. ``robot`` and the
+        # renewals judge the status's age by that time.
         self._robot = status
         self._status_at = self._clock()
         self._last_seen_moving = status.moving
+        # Only the robot's report that it executed a stop command and stands idle confirms a stop.
+        # Its command number tells which stop it was.
         if (
             status.event == EVENT_COMMAND_EXECUTED
             and status.command == STOP
@@ -355,6 +399,7 @@ class UserSession:
             and status.command_seq is not None
         ):
             self._stop_executed = status.command_seq
+        # Wake the calls that wait for a status, then pass the robot's events to the listeners.
         self._notify_status_waiters()
         if status.event in _ROBOT_EVENTS:
             self._emit(
@@ -366,15 +411,24 @@ class UserSession:
                     command_seq=status.command_seq,
                 )
             )
+        # Last, cancel the intent on a new epoch or a rejection of one of its commands.
         self._check_intent_against_status(status)
 
     def _check_intent_against_status(self, status: RobotStatus) -> None:
+        """Cancel the intent when ``status`` shows that the robot will not run its commands.
+
+        That is an epoch other than the intent's, or a rejection of one of the intent's commands.
+        """
         intent = self._intent
         if intent is None:
             return
+        # The robot rejects every command of another epoch. A status with a new epoch, after a
+        # safety stop for example, therefore ends the intent.
         if intent.epoch != status.epoch:
             self._cancel_intent(CANCEL_EPOCH_CHANGED, epoch=status.epoch)
             return
+        # A rejection counts only for a command of this intent: numbered from its first command up
+        # to the last command sent.
         if (
             status.event == EVENT_COMMAND_REJECTED
             and status.command_seq is not None
@@ -388,6 +442,10 @@ class UserSession:
             )
 
     def _on_peer_lost(self, role: Role) -> None:
+        """Tell the listeners that a peer is lost.
+
+        For a lost robot, also forget its status, wake the status waiters and cancel the intent.
+        """
         if role is Role.ROBOT:
             # What the robot said before the outage is history: it may have stopped by itself
             # and begun a new epoch. A drive after its return waits for a new status.
@@ -398,11 +456,13 @@ class UserSession:
             self._cancel_intent(CANCEL_ROBOT_LOST)
 
     def _on_peer_recovered(self, role: Role) -> None:
+        """Tell the listeners that a lost peer is heard again."""
         self._emit(SessionEvent(kind=EVENT_PEER_RECOVERED, detail=role.value))
 
     # ------------------------------------------------------------------ helpers
 
     def _require_ready_for_drive(self) -> None:
+        """Raise ``SessionNotReady`` unless the session is active, open, and hears the robot."""
         if self._closed:
             raise SessionNotReady("session is closed")
         if not self._active:
@@ -417,6 +477,7 @@ class UserSession:
         """
         deadline = self._clock() + self._arm_wait_timeout
         while True:
+            # Return the status if it lets a motion command go out. Otherwise name what is missing.
             robot = self.robot
             if robot is None:
                 problem = "no recent status from the robot"
@@ -426,10 +487,13 @@ class UserSession:
                 problem = "the robot does not hear this operator"
             else:
                 return robot
+            # A closed session or a lost robot ends the wait at once.
             self._require_ready_for_drive()
+            # At the deadline, report what was still missing.
             remaining = deadline - self._clock()
             if remaining <= 0:
                 raise SessionNotReady(problem)
+            # Sleep until a new status, a lost robot, the end of the session or the deadline.
             await self._wait_status_change(remaining)
 
     def _status_stale(self) -> bool:
@@ -437,6 +501,10 @@ class UserSession:
         return self._robot is None or self._clock() - self._status_at > self._status_timeout
 
     async def _wait_for_stop_or_retry(self, first: int, deadline: float) -> bool:
+        """Wait for the robot to confirm a stop numbered ``first`` or later.
+
+        Return True once it does, or False on a closed session, a due repeat or the deadline.
+        """
         next_retry = min(self._clock() + self._stop_retry_interval, deadline)
         while True:
             if self._closed:
@@ -453,6 +521,9 @@ class UserSession:
         return self._stop_executed is not None and self._stop_executed >= first
 
     async def _wait_status_change(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for a status of the robot, a lost robot or the end of the
+        session. Return True when one of them came, False on timeout.
+        """
         waiter = asyncio.Event()
         self._status_waiters.add(waiter)
         try:
@@ -464,6 +535,7 @@ class UserSession:
             self._status_waiters.discard(waiter)
 
     def _notify_status_waiters(self) -> None:
+        """Wake every call that waits in ``_wait_status_change``."""
         for waiter in list(self._status_waiters):
             waiter.set()
 
@@ -481,10 +553,16 @@ class UserSession:
             # is published from now on carries a higher number and answers for it.
             self._motion_sent = max(self._motion_sent, number)
             raise
+        # The command left: a stop is owed until the robot confirms one with a higher number.
         self._motion_sent = max(self._motion_sent, seq)
         return seq
 
     async def _renew_loop(self, intent_id: int, payload: dict[str, Any]) -> None:
+        """Resend the intent's command, marked as a renewal, every ``command_ttl / 3`` to keep the
+        robot's lease alive. End when the intent changes, the session closes, the status goes stale
+        (which also cancels the intent) or the mesh refuses a publish.
+        """
+        # At three renewals per lease, the lease outlasts one lost renewal.
         interval = self.command_ttl / RENEWAL_DIVISOR
         while True:
             await asyncio.sleep(interval)
@@ -498,6 +576,7 @@ class UserSession:
                 # after a loss of the robot, the renewals end, and the lease stops the wheels.
                 self._cancel_intent(CANCEL_STATUS_STALE)
                 return
+            # A publish the mesh refuses ends the renewals, and the robot's lease then runs out.
             try:
                 await self._publish_motion(payload)
             except MeshError as exc:
@@ -505,6 +584,10 @@ class UserSession:
                 return
 
     def _clear_intent(self) -> None:
+        """Forget the intent and cancel its renewal task.
+
+        The new ``_intent_id`` tells a waiting ``drive`` and a late renewal that they were replaced.
+        """
         self._intent_id += 1
         self._intent = None
         task, self._renewal_task = self._renewal_task, None
@@ -519,8 +602,14 @@ class UserSession:
         epoch: int | None = None,
         command_seq: int | None = None,
     ) -> None:
+        """Clear the intent and report a ``motion_cancelled`` event that names ``reason``.
+
+        Do nothing when there is no intent.
+        """
+        # Without an intent there is nothing to cancel and nothing to report.
         if self._intent is None:
             return
+        # Clear the intent, then tell the listeners why it ended.
         self._clear_intent()
         self._emit(
             SessionEvent(
@@ -533,6 +622,10 @@ class UserSession:
         )
 
     def _emit(self, event: SessionEvent) -> None:
+        """Hand ``event`` to every listener.
+
+        An exception from one listener is logged, and the others still get the event.
+        """
         for listener in list(self._listeners):
             try:
                 listener(event)
@@ -541,6 +634,11 @@ class UserSession:
 
 
 def _validate_motion_command(name: str, speed: float | None) -> Command:
+    """Return ``name`` and ``speed`` as a ``Command`` without an epoch, once both are valid.
+
+    Raise ``CommandError`` for a name that is no motion command, or a speed that is not a number in
+    (0, 1].
+    """
     if not isinstance(name, str) or name not in MOTION_COMMANDS:
         raise CommandError(
             REJECT_INVALID_COMMAND,

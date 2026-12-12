@@ -66,8 +66,14 @@ async def cloud() -> AsyncIterator[InProcessCloud]:
 async def test_a_ready_report_after_the_setup_is_ignored_with_a_warning(
     cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A ``SessionReady`` that arrives after the setup is finished is ignored with a warning, and
+    the active session keeps the endpoints it has.
+    """
+    # Connect a robot and a user and take them through the whole handshake, so the session is
+    # active.
     robot, user = await scripted_robot(cloud), await scripted_user(cloud)
     _, session_id = await scripted_session(cloud, robot, user)
+    # The robot reports an endpoint again, long after the setup ended.
     await robot.send(SessionReady(session_id=session_id, endpoint="tcp://10.9.9.9:1"))
     await eventually(lambda: len(out_of_order(caplog)) == 1, what="one warning")
     line = out_of_order(caplog)[0]
@@ -75,6 +81,7 @@ async def test_a_ready_report_after_the_setup_is_ignored_with_a_warning(
     assert "the robot" in line
     assert "not in setup" in line
 
+    # Wait a moment, then check that the late report changed nothing and the user heard nothing.
     await asyncio.sleep(QUIET)
     session = cloud.server.sessions.get(session_id)
     assert session is not None
@@ -86,8 +93,13 @@ async def test_a_ready_report_after_the_setup_is_ignored_with_a_warning(
 async def test_a_second_ready_report_of_a_member_is_ignored_with_a_warning(
     cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A member that sends ``SessionReady`` twice is ignored the second time with a warning, and the
+    endpoint of its first report stands.
+    """
     robot, user = await scripted_robot(cloud), await scripted_user(cloud)
+    # Bring the session to the point where the robot and the user hold their offers.
     player, session_id = await offered_members(cloud, robot, user)
+    # The robot reports its endpoint twice, the second time with another endpoint.
     await robot.send(SessionReady(session_id=session_id, endpoint=ROBOT_ENDPOINT))
     await robot.send(SessionReady(session_id=session_id, endpoint="tcp://10.9.9.9:1"))
     await eventually(lambda: len(out_of_order(caplog)) == 1, what="one warning")
@@ -96,6 +108,7 @@ async def test_a_second_ready_report_of_a_member_is_ignored_with_a_warning(
     assert "the robot" in line
     assert "already reported" in line
 
+    # The user reports too. The Player then hears the endpoint of the robot's first report.
     await user.send(SessionReady(session_id=session_id, endpoint=USER_ENDPOINT))
     peers = (await player.expect(SessionPeers)).peers
     assert peers["robot"] == PeerDescriptor(ROBOT_KEY, ROBOT_ENDPOINT)  # the first report stands
@@ -105,7 +118,14 @@ async def test_a_second_ready_report_of_a_member_is_ignored_with_a_warning(
 async def test_a_member_cannot_fail_a_session_it_does_not_belong_to(
     cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A member cannot fail a session it does not belong to.
+
+    A ``SessionFailed`` for someone else's session is ignored, and that session still becomes
+    active.
+    """
     caplog.set_level(logging.DEBUG, logger="cloud.sessions")
+    # Set up a first session for alice and a robot, then start a second one for bob and another
+    # robot.
     robot, alice = await scripted_robot(cloud), await scripted_user(cloud)
     _, first = await scripted_session(cloud, robot, alice)
     other_robot = await scripted_robot(cloud, "jetbot-02", instance="instance-2")
@@ -118,10 +138,12 @@ async def test_a_member_cannot_fail_a_session_it_does_not_belong_to(
     await alice.send(SessionFailed(session_id=spec.session_id, reason="forged"))
 
     def ignored() -> list[str]:
+        """The log lines that say a stale report was ignored."""
         return [r.getMessage() for r in caplog.records if "ignoring stale" in r.getMessage()]
 
     await eventually(lambda: bool(ignored()), what="the report ignored")
     assert ignored()[0].startswith("user:alice#")
+    # Finish the second session. It becomes active, and the first one is untouched.
     members = {Role.PLAYER: player, Role.ROBOT: other_robot, Role.USER: bob}
     await report(members, spec.session_id, ROUTABLE)
     await finish_setup(members, spec.session_id)  # the second session became active
@@ -182,13 +204,21 @@ async def finish_setup(
 async def test_a_loopback_endpoint_fails_the_setup_when_a_member_is_on_another_machine(
     cloud: InProcessCloud, remote: Role, advertiser: Role
 ) -> None:
+    """A loopback endpoint fails the setup when any member connects from another machine, whichever
+    member advertises it and whichever member is remote. Nobody is told to dial it.
+    """
     endpoint = "tcp://127.0.0.1:22"
+    # Start a session in which the member in the role ``remote`` connects from another machine.
     members, session_id = await start_session(cloud, remote)
     reporting = ROLES[: ROLES.index(advertiser) + 1]  # a failed setup hears no further report
+    # The members report in the order of the handshake, up to the advertiser. The advertiser names a
+    # loopback address and the members before it name routable ones.
     await report(
         members, session_id, {role: ROUTABLE[role] for role in reporting} | {advertiser: endpoint}
     )
 
+    # The user hears that the setup failed. The error names the advertiser and the member on another
+    # machine.
     user = members[Role.USER]
     if advertiser is not Role.PLAYER:
         await closed_with(user, CloseReason.SETUP_FAILED)  # only offered members are told
@@ -197,6 +227,8 @@ async def test_a_loopback_endpoint_fails_the_setup_when_a_member_is_on_another_m
     assert f"the {name} advertised '{endpoint}'" in error.message
     assert f"reachable only on the {name}'s own host" in error.message
     assert f"on another machine: {remote.value}" in error.message
+    # Wait a moment for any message sent by mistake, then check that no offer or peer notice carries
+    # the loopback endpoint.
     await asyncio.sleep(QUIET)
     for peer in members.values():  # no offer and no peer notice tells anybody to dial it
         dialing = [m for m in peer.pending() if isinstance(m, SessionOffer | SessionPeers)]
@@ -208,6 +240,10 @@ async def test_a_loopback_endpoint_fails_the_setup_when_a_member_is_on_another_m
 async def test_a_local_user_cannot_point_a_remote_robot_at_its_own_host(
     cloud: InProcessCloud, endpoint: str
 ) -> None:
+    """A user on the cloud service's own machine cannot point a robot on another machine at the
+    robot's own host: a link local or ``localhost`` endpoint of the user fails the setup, and the
+    robot gets no peer notice.
+    """
     members, session_id = await start_session(cloud, Role.ROBOT)
     robot = members[Role.ROBOT]
     await report(members, session_id, {**ROUTABLE, Role.USER: endpoint})
@@ -222,14 +258,21 @@ async def test_a_local_user_cannot_point_a_remote_robot_at_its_own_host(
 async def test_a_session_of_local_members_accepts_loopback_and_link_local_endpoints(
     cloud: InProcessCloud,
 ) -> None:
+    """When every member connects from the cloud service's own machine, loopback, ``localhost`` and
+    link local endpoints are accepted and passed on to the peers.
+    """
+    # Start a session in which every member is local.
     members, session_id = await start_session(cloud, None)
+    # Each member reports an endpoint that points at its own host.
     endpoints = {
         Role.PLAYER: "tcp://127.0.0.1:5003",
         Role.ROBOT: "tcp://localhost:5001",
         Role.USER: "tcp://169.254.7.7:5002",
     }
+    # Run the handshake to the end and collect what each member heard about the others.
     await report(members, session_id, endpoints)
     heard = await finish_setup(members, session_id)
+    # The Player hears the robot and the user. The robot and the user each hear the other one.
     assert heard[Role.PLAYER].peers == {
         "robot": PeerDescriptor(ROBOT_KEY, endpoints[Role.ROBOT]),
         "user": PeerDescriptor(USER_KEY, endpoints[Role.USER]),
@@ -245,6 +288,7 @@ async def test_a_session_of_local_members_accepts_loopback_and_link_local_endpoi
 async def test_a_session_with_a_member_on_another_machine_runs_on_routable_endpoints(
     cloud: InProcessCloud, remote: Role
 ) -> None:
+    """A session with a member on another machine becomes active when every endpoint is routable."""
     members, session_id = await start_session(cloud, remote)
     await report(members, session_id, ROUTABLE)
     await finish_setup(members, session_id)

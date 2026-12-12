@@ -11,6 +11,7 @@ _ELLIPSIS = "..."
 
 
 def _escaped(character: str) -> str:
+    """Return ``character`` as the ASCII escape that Python writes for it in a string literal."""
     return character.encode("unicode_escape").decode("ascii")
 
 

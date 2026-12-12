@@ -61,6 +61,7 @@ class UnreadFailures:
     """
 
     def __init__(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Collect what earlier tests left behind, and clear the captured records."""
         self._caplog = caplog
         gc.collect()
         caplog.clear()
@@ -83,11 +84,16 @@ class Inbox:
     """Collects the messages a mesh session receives, per topic."""
 
     def __init__(self, session: MeshSession) -> None:
+        """Register this inbox for every topic of ``session``, replacing earlier handlers."""
         self.messages: list[MeshMessage] = []
         for topic in Topic:
             session.on(topic, self.messages.append)
 
     def payloads(self, topic: Topic, sender: Role | None = None) -> list[dict]:
+        """The payloads received on ``topic``, as plain dicts in arrival order.
+
+        With ``sender``, only that peer's.
+        """
         return [
             dict(m.payload)
             for m in self.messages
@@ -103,20 +109,24 @@ class Trio:
     """Three mesh sessions on one transport: the triangle of the brief."""
 
     def __init__(self, sessions: dict[Role, MeshSession], endpoints: dict[Role, str]) -> None:
+        """Keep the three sessions and their endpoints, and give each session an ``Inbox``."""
         self.sessions = sessions
         self.endpoints = endpoints
         self.inbox = {role: Inbox(session) for role, session in sessions.items()}
 
     @property
     def robot(self) -> MeshSession:
+        """The ``MeshSession`` in the Robot's role."""
         return self.sessions[Role.ROBOT]
 
     @property
     def user(self) -> MeshSession:
+        """The ``MeshSession`` in the User's role."""
         return self.sessions[Role.USER]
 
     @property
     def player(self) -> MeshSession:
+        """The ``MeshSession`` in the Player's role."""
         return self.sessions[Role.PLAYER]
 
     async def connect_all(self) -> None:
@@ -127,9 +137,11 @@ class Trio:
                     await session.connect_peer(other, self.endpoints[other])
 
     async def wait_ready(self, timeout: float = GENEROUS) -> None:
+        """Wait until every member hears both peers and is heard by both, ``timeout`` at most."""
         await asyncio.gather(*(s.wait_ready(timeout) for s in self.sessions.values()))
 
     async def close(self) -> None:
+        """Close all three sessions together."""
         await asyncio.gather(*(s.close() for s in self.sessions.values()))
 
 
@@ -143,7 +155,9 @@ async def start_trio(
     connect: bool = True,
 ) -> Trio:
     """Start robot, user and player sessions. With ``connect``, also link every pair."""
+    # A fresh identity per role, unless the test brings its own.
     identities = identities or {role: transport.new_identity() for role in Role}
+    # Each member trusts the keys of the other two.
     sessions = {
         role: MeshSession(
             role=role,
@@ -156,8 +170,10 @@ async def start_trio(
         )
         for role in Role
     }
+    # Starting binds each node and returns the endpoint that its peers dial.
     endpoints = {role: await session.start() for role, session in sessions.items()}
     trio = Trio(sessions, endpoints)
+    # Link every pair, unless the test wants to link them itself.
     if connect:
         await trio.connect_all()
     return trio
@@ -170,37 +186,47 @@ class GatedCloseTransport(Transport):
     """
 
     def __init__(self, inner: Transport, gate: asyncio.Event) -> None:
+        """Wrap ``inner``. Each node this transport makes holds its close until ``gate`` is set."""
         self._inner = inner
         self.gate = gate
         self.closing = asyncio.Event()  # set when the first node began to close
         self.closed_nodes = 0
 
     def new_identity(self) -> NodeIdentity:
+        """A key pair from the wrapped transport."""
         return self._inner.new_identity()
 
     def create_node(self, identity: NodeIdentity) -> PubSubNode:
+        """A node of the wrapped transport, whose close waits for the gate."""
         return _GatedCloseNode(self._inner.create_node(identity), self)
 
 
 class _GatedCloseNode(PubSubNode):
+    """A wrapped node whose ``close`` waits for the gate. Other calls pass straight through."""
+
     def __init__(self, inner: PubSubNode, owner: GatedCloseTransport) -> None:
+        """Wrap ``inner``, and report to ``owner`` when the close begins and when it ends."""
         self._inner = inner
         self._owner = owner
 
     async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
+        """Start the wrapped node and return its endpoint."""
         return await self._inner.start(authorized_keys=authorized_keys, on_message=on_message)
 
     async def connect(
         self, *, peer_id: str, endpoint: str, public_key: str, topics: Collection[str]
     ) -> None:
+        """Subscribe the wrapped node to a peer."""
         await self._inner.connect(
             peer_id=peer_id, endpoint=endpoint, public_key=public_key, topics=topics
         )
 
     async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
+        """Publish through the wrapped node, without waiting for the gate."""
         await self._inner.publish(topic, header, payload)
 
     async def close(self) -> None:
+        """Set ``closing``, wait for the gate, then close the wrapped node and count it."""
         self._owner.closing.set()
         await self._owner.gate.wait()
         await self._inner.close()

@@ -76,6 +76,8 @@ def watch_lifeline(
     Return None when stdin is a terminal or unusable: the Player was started by hand, so
     there is no parent to watch.
     """
+    # Find the lifeline's descriptor. A terminal, or a stdin without one, means there is no
+    # lifeline.
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return None
@@ -84,6 +86,10 @@ def watch_lifeline(
         return None
 
     def watch() -> None:
+        """Body of the lifeline thread: wait until stdin reaches end of file or fails.
+
+        Then call ``on_closed`` on the loop and force the exit ``grace`` seconds later.
+        """
         # os.read on the raw descriptor: a daemon thread blocked inside sys.stdin's buffered
         # reader would hold its lock and abort the interpreter at shutdown.
         try:
@@ -101,6 +107,8 @@ def watch_lifeline(
         )
         # A healthy runtime exits long before this. A frozen one must not live on.
         time.sleep(grace)
+        # Still alive after the grace: give the last log line up to ``LAST_LINE_TIMEOUT`` to go out,
+        # then exit with ``EXIT_FORCED``.
         _log_aside(
             _logger.error,
             "shutdown took longer than %.1f s, exiting now",
@@ -109,12 +117,17 @@ def watch_lifeline(
         )
         force_exit(EXIT_FORCED)
 
+    # A daemon thread never holds up the exit of the process.
     thread = threading.Thread(target=watch, name=LIFELINE_THREAD, daemon=True)
     thread.start()
     return thread
 
 
 async def _run(config: PlayerConfig) -> int:
+    """Run one Player over ZeroMQ and WebSocket and return its exit code.
+
+    SIGTERM, where asyncio receives it, and the closing lifeline both stop it.
+    """
     network = config.network
     runtime = PlayerRuntime(
         config,
@@ -130,6 +143,11 @@ async def _run(config: PlayerConfig) -> int:
 
 
 def main() -> int:
+    """Run the Player process and return its exit code.
+
+    Every setting comes from the environment that the Cloud Service prepared.
+    """
+    # A bad setting exits with ``EXIT_CONFIG``.
     try:
         config = PlayerConfig.from_env()
     except ConfigError as exc:
@@ -138,11 +156,14 @@ def main() -> int:
         return EXIT_CONFIG
     # The token is single use and now in memory. No child of this process may inherit it.
     os.environ.pop(PLAYER_TOKEN_ENV, None)
+    # Then logging, at the level the Cloud Service passed on.
     setup_logging(config.network.log_level)
     # Ctrl+C in a terminal reaches every process of the group. The Cloud Service handles it
     # and stops its Players in order, so a Player must not die from the same key press.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     ignore_break()
+    # Run until the session ends. Settings that the transports refuse, such as the hosts or the CA
+    # bundle, also exit with ``EXIT_CONFIG``.
     try:
         return event_loop.run(_run(config))
     except ConfigError as exc:

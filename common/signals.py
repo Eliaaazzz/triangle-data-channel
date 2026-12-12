@@ -16,6 +16,7 @@ BREAK_SIGNAL: signal.Signals | None = getattr(signal, "SIGBREAK", None)
 
 
 def _as_interrupt(signum: int, frame: FrameType | None) -> None:
+    """Handle Ctrl+Break by raising SIGINT in this process."""
     # Whatever handles Ctrl+C in this process now handles Ctrl+Break the same way.
     signal.raise_signal(signal.SIGINT)
 

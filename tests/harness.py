@@ -61,6 +61,10 @@ class CloudEnd:
     """
 
     def __init__(self, channel: MemoryChannel) -> None:
+        """Start the background reader on ``channel``.
+
+        Heartbeats are answered until a test sets ``ack_heartbeats`` to False.
+        """
         self.channel = channel
         self.ack_heartbeats = True
         self.heartbeats: list[Heartbeat] = []
@@ -69,18 +73,27 @@ class CloudEnd:
         self._reader = asyncio.create_task(self._pump(), name="harness-cloud-end")
 
     async def _pump(self) -> None:
+        """Read until the channel closes.
+
+        Heartbeats are recorded and answered, and every other message waits for ``expect``.
+        """
         try:
             while True:
+                # Skip a message that cannot be decoded. The channel stays usable.
                 try:
                     message = await self.channel.receive()
                 except ProtocolError:
                     continue
+                # A heartbeat never reaches ``expect``. It is recorded, and answered unless the test
+                # turned that off.
                 if isinstance(message, Heartbeat):
                     self.heartbeats.append(message)
                     if self.ack_heartbeats:
                         await self.channel.send(HeartbeatAck(seq=message.seq))
                     continue
+                # Every other message waits in the queue for ``expect``.
                 self._inbox.put_nowait(message)
+        # A closed channel ends the reader, and ``closed`` tells the test.
         except ChannelClosed:
             self.closed.set()
 
@@ -98,6 +111,7 @@ class CloudEnd:
         return list(self._inbox._queue)  # type: ignore[attr-defined]
 
     async def send(self, message: Message) -> None:
+        """Send ``message`` to the other end of the connection."""
         await self.channel.send(message)
 
     async def close(self) -> None:
@@ -120,24 +134,30 @@ class HarnessSession:
         endpoint: str,
         endpoints: dict[Role, str] | None = None,
     ) -> None:
+        """Keep the session's details and its two played members, each with an ``Inbox``."""
+        # The session's id, its robot and ``command_ttl``, and the two played members by role.
         self.session_id = session_id
         self.robot_id = robot_id
         self.command_ttl = command_ttl
         self.peers = peers
         self.endpoint = endpoint  # the endpoint announced by the entity under test
         self.endpoints = endpoints or {}  # the endpoints of the two played members
+        # Record what each played member receives, so the test can check it.
         self.inbox = {role: Inbox(session) for role, session in peers.items()}
 
     @property
     def robot(self) -> MeshSession:
+        """The Robot the test plays. Only a test of the User or the Player has one."""
         return self.peers[Role.ROBOT]
 
     @property
     def user(self) -> MeshSession:
+        """The User the test plays. Only a test of the Robot or the Player has one."""
         return self.peers[Role.USER]
 
     @property
     def player(self) -> MeshSession:
+        """The Player the test plays. Only a test of the Robot or the User has one."""
         return self.peers[Role.PLAYER]
 
     def answer_stops(self) -> None:
@@ -150,6 +170,7 @@ class HarnessSession:
         record = self.inbox[Role.ROBOT].messages.append
 
         async def answer(message: MeshMessage) -> None:
+            """Record the command, and report a stop as executed under its sequence number."""
             record(message)
             if message.payload.get("command") == teleop.STOP:
                 await self.robot.publish_status(
@@ -159,6 +180,7 @@ class HarnessSession:
         self.robot.on(Topic.COMMAND, answer)
 
     async def close(self) -> None:
+        """Close both played members together."""
         await asyncio.gather(*(peer.close() for peer in self.peers.values()))
 
 
@@ -174,14 +196,25 @@ class MemberHarness:
         command_ttl: float = DEFAULT_COMMAND_TTL,
         robot_id: str = ROBOT_ID,
     ) -> None:
+        """Set up the in memory network and the settings that every session offer carries.
+
+        Nothing runs yet.
+        """
+        # The role of the entity under test, and the in memory network that its transport shares
+        # with the played members.
         self.role = role
         self.network = network or MemoryNetwork()
         self.transport = self.network.transport()
+        # Settings that every session offer carries.
         self.timings = timings
         self.command_ttl = command_ttl
         self.robot_id = robot_id
+        # A test sets ``refuse_connections`` to make ``connect`` fail, and reads
+        # ``connect_attempts``.
         self.refuse_connections = False
         self.connect_attempts = 0
+        # What ``close`` releases, the connections that wait for ``accept``, and the source of
+        # session ids.
         self.sessions: list[HarnessSession] = []
         self._ends: list[CloudEnd] = []
         self._accepted: asyncio.Queue[CloudEnd] = asyncio.Queue()
@@ -212,9 +245,15 @@ class MemberHarness:
     async def _start_peers(
         self, session_id: str, public_key: str
     ) -> tuple[dict[Role, MeshSession], dict[Role, str], dict[Role, str]]:
+        """Create and start the two played members of ``session_id``.
+
+        Return them, their endpoints and the keys of all three members.
+        """
+        # A fresh identity for each played member. The entity's key is the one it announced.
         others = [role for role in Role if role is not self.role]
         identities: dict[Role, NodeIdentity] = {r: self.transport.new_identity() for r in others}
         keys = {**{r: i.public_key for r, i in identities.items()}, self.role: public_key}
+        # Each played member trusts the keys of its two peers and uses the harness timings.
         peers = {
             role: MeshSession(
                 role=role,
@@ -227,12 +266,18 @@ class MemberHarness:
             )
             for role in others
         }
+        # Starting binds each node and returns the endpoint that its peers dial.
         endpoints = {role: await peer.start() for role, peer in peers.items()}
         return peers, endpoints, keys
 
     def _build_offer(
         self, session_id: str, keys: dict[Role, str], endpoints: dict[Role, str]
     ) -> SessionOffer:
+        """Build the ``session_offer`` that the cloud service would send the entity.
+
+        It names the keys of both peers, the Player's endpoint when the Player is a peer, the
+        timings and ``command_ttl``.
+        """
         # The offer names the Player's endpoint.
         # The third member's endpoint follows in session_peers.
         others = [role for role in Role if role is not self.role]
@@ -262,11 +307,19 @@ class MemberHarness:
         endpoints: dict[Role, str],
         entity_endpoint: str,
     ) -> None:
+        """Close the triangle: link the played members to each other and to the entity.
+
+        Then send the entity the endpoints that its offer left out.
+        """
+        # The two played members link to each other.
         first, second = list(peers)
         await peers[first].connect_peer(second, endpoints[second])
         await peers[second].connect_peer(first, endpoints[first])
+        # Both link to the entity, at the endpoint it reported in ``session_ready``.
         for peer in peers.values():
             await peer.connect_peer(self.role, entity_endpoint)
+        # The offer carried at most the Player's endpoint. ``session_peers`` delivers the endpoints
+        # of the played members that are not the Player.
         late = [role for role in peers if role is not Role.PLAYER]
         if late:
             await cloud.send(
@@ -294,20 +347,27 @@ class MemberHarness:
         ``player_hello``). With ``activate`` the entity also receives ``session_active``,
         carrying ``req_id`` (pass the ``req_id`` of a user's ``connect_robot``).
         """
+        # Pick a session id, bring up the two played members and offer the session to the entity.
         session_id = session_id or f"session-{next(self._session_ids)}"
         peers, endpoints, keys = await self._start_peers(session_id, public_key)
         await cloud.send(self._build_offer(session_id, keys, endpoints))
+        # The entity starts its node and reports its endpoint.
         ready = await cloud.expect(SessionReady)
         assert ready.session_id == session_id
         validate_tcp_endpoint(ready.endpoint)
+        # Record the session, so that ``close`` stops its played members.
         session = HarnessSession(
             session_id, self.robot_id, self.command_ttl, peers, ready.endpoint, endpoints
         )
         self.sessions.append(session)
+        # Close the triangle, then wait for the entity's ``mesh_ready`` and for both played members
+        # to be ready.
         await self._connect_peers(cloud, session_id, peers, keys, endpoints, ready.endpoint)
         mesh_ready = await cloud.expect(MeshReady)
         assert mesh_ready.session_id == session_id
         await asyncio.gather(*(peer.wait_ready(GENEROUS) for peer in peers.values()))
+        # Send ``session_active`` last, as the cloud service does, unless the test turned
+        # ``activate`` off.
         if activate:
             await cloud.send(SessionActive(session_id=session_id, req_id=req_id))
         return session

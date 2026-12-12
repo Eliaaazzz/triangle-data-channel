@@ -58,6 +58,10 @@ async def _wait_for_compat(awaitable: Awaitable[_T], timeout: float) -> _T:
 
 
 async def _cancel_and_wait(inner: asyncio.Future[Any]) -> None:
+    """Cancel ``inner`` and wait until it has ended.
+
+    Its result or error stays in ``inner`` for the caller to read.
+    """
     inner.cancel()
     await asyncio.wait({inner})
 
@@ -87,19 +91,29 @@ class Teardown:
     """
 
     def __init__(self, cleanup: Callable[[], Coroutine[Any, Any, None]], *, name: str) -> None:
+        """Hold ``cleanup`` until the first call starts it in a task named ``name``."""
         self._cleanup = cleanup
         self._name = name
         self._task: asyncio.Task[None] | None = None
         self._begun: asyncio.Task[Any] | None = None  # the run that took its first step
 
     async def _run(self) -> None:
+        """Mark this task as the run that began, then run the cleanup.
+
+        A run cancelled before this point released nothing.
+        """
         self._begun = asyncio.current_task()
         await self._cleanup()
 
     def _never_ran(self, task: asyncio.Task[None]) -> bool:
+        """True if ``task`` was cancelled before its first step, so it released nothing."""
         return task.cancelled() and task is not self._begun
 
     async def __call__(self) -> None:
+        """Wait for the one run of the cleanup, and start it if there is none.
+
+        A run cancelled before its first step does not count. Raise what the cleanup raised.
+        """
         while True:
             task = self._task
             if task is None or self._never_ran(task):
@@ -116,6 +130,7 @@ class TaskSet:
     """A group of tasks with one owner."""
 
     def __init__(self, logger: logging.Logger) -> None:
+        """Start an empty, open set that logs its tasks' failures to ``logger``."""
         self._logger = logger
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
@@ -131,6 +146,10 @@ class TaskSet:
         return task
 
     def _on_done(self, task: asyncio.Task[Any]) -> None:
+        """Forget a finished task, and log its exception if it raised one.
+
+        A cancelled task logs nothing.
+        """
         self._tasks.discard(task)
         if task.cancelled():
             return
@@ -146,9 +165,13 @@ class TaskSet:
         (see ``wait_for`` above), and the libraries this project uses may call it. One lost
         cancellation must not hang whoever closes the set, and never without a trace.
         """
+        # From now on ``spawn`` refuses new tasks.
         self._closed = True
+        # A task of this set that closes the set does not wait for itself.
         current = asyncio.current_task()
         pending = {task for task in self._tasks if task is not current}
+        # Cancel and wait. Tasks still running after ``RECANCEL_INTERVAL`` are named in the log and
+        # cancelled again, until none is left.
         while pending:
             for task in pending:
                 task.cancel()
@@ -162,4 +185,5 @@ class TaskSet:
                 )
 
     def __len__(self) -> int:
+        """The number of tasks that have not finished yet."""
         return len(self._tasks)

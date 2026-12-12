@@ -41,6 +41,7 @@ class Stage:
     """Starts programs and stops whatever is still running when the test ends."""
 
     def __init__(self) -> None:
+        """Pick a free port for the cloud service. No program runs yet."""
         self.port = free_port(HOST)
         self.url = f"ws://{HOST}:{self.port}"
         self._started: list[ManagedProcess] = []
@@ -48,11 +49,19 @@ class Stage:
     def start(
         self, label: str, module: str, *arguments: str, env: dict[str, str] | None = None
     ) -> ManagedProcess:
+        """Start ``python -m module`` under ``label``, with heartbeat lines silenced and no echo.
+
+        ``close`` kills it later.
+        """
         process = ManagedProcess(label, module, arguments, env={**QUIET, **(env or {})}, echo=False)
         self._started.append(process)
         return process
 
     def cloud(self, *extra: str, env: dict[str, str] | None = None) -> ManagedProcess:
+        """Start the cloud service on the stage's port and wait until it listens.
+
+        It runs in dev mode unless ``extra`` gives flags of its own.
+        """
         flags = extra or ("--dev",)
         cloud = self.start(
             "cloud", "cloud_service", "--host", HOST, "--port", str(self.port), *flags, env=env
@@ -61,6 +70,7 @@ class Stage:
         return cloud
 
     def robot(self, cloud: ManagedProcess, env: dict[str, str] | None = None) -> ManagedProcess:
+        """Start the robot ``jetbot-01`` and wait until ``cloud`` logs that it registered."""
         robot = self.start(
             "robot", "robot", "--robot-id", ROBOT_ID, "--cloud-url", self.url, env=env
         )
@@ -68,15 +78,21 @@ class Stage:
         return robot
 
     def user(self, *arguments: str, env: dict[str, str] | None = None) -> ManagedProcess:
+        """Start ``python -m user`` with ``arguments``, pointed at the stage's cloud service.
+
+        This waits for no output.
+        """
         return self.start("user", "user", "--cloud-url", self.url, *arguments, env=env)
 
     def close(self) -> None:
+        """Kill every program the stage started, the last one first."""
         for process in reversed(self._started):
             process.kill()
 
 
 @pytest.fixture
 def stage() -> Iterator[Stage]:
+    """A ``Stage`` whose programs are killed when the test ends."""
     stage = Stage()
     try:
         yield stage
@@ -85,10 +101,15 @@ def stage() -> Iterator[Stage]:
 
 
 def text(process: ManagedProcess) -> str:
+    """All the output lines of ``process`` read so far, as one string."""
     return "\n".join(process.lines)
 
 
 def run_demo(*arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run ``demo.py`` with ``arguments`` to its end and capture its output.
+
+    A run over 90 s raises ``TimeoutExpired``.
+    """
     return subprocess.run(
         [sys.executable, "demo.py", *arguments],
         cwd=ROOT,
@@ -103,6 +124,7 @@ class NoProgram:
     """Stands in for ``demo.ManagedProcess`` where the demo must start no program at all."""
 
     def __init__(self, label: str, *_: object, **__: object) -> None:
+        """Fail the test at once: the demo tried to start the ``label`` program."""
         raise AssertionError(f"the demo started the {label} program")
 
 
@@ -113,20 +135,25 @@ class FakeProgram:
     """
 
     def __init__(self, label: str, module: str, arguments: Sequence[str], **_: object) -> None:
+        """Keep the label, with a made up pid and no lines read. Nothing starts."""
         self.label = label
         self.pid = 4242
         self.line_count = 0
 
     def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+        """Return ``fragment`` at once, as if the line had just come."""
         return fragment
 
     def wait(self, timeout: float | None = None) -> int:
+        """Report an exit with code 0 at once."""
         return 0
 
     def stop(self) -> int:
+        """Report a stop with exit code 0."""
         return 0
 
     def kill(self) -> None:
+        """Do nothing: no process runs."""
         pass
 
 
@@ -171,6 +198,12 @@ def demo_run() -> subprocess.CompletedProcess[str]:
 def test_the_demo_script_shows_every_step_of_the_brief(
     demo_run: subprocess.CompletedProcess[str],
 ) -> None:
+    """One run of the demo shows each data flow between Robot, Player and User.
+
+    The output holds the sensor sample, the processed sample, the operator's note, the commands and
+    the confirmed stop.
+    """
+    # The demo ran to its end with exit code 0.
     output = demo_run.stdout
     assert demo_run.returncode == 0, output + demo_run.stderr
     # Robot -> Player and User: the sensor sample of the brief.
@@ -187,6 +220,7 @@ def test_the_demo_script_shows_every_step_of_the_brief(
     assert "forward(speed=0.50) -> motors left=+0.50 right=+0.50" in output
     assert '{"command": "stop"}' in output
     assert "stop() -> motors left=+0.00 right=+0.00" in output
+    # The operator is told that the robot stopped, and the Player leaves in order.
     assert "Stopped (confirmed idle)." in output
     assert "exited with code 0" in output  # the Player left in order
 
@@ -194,6 +228,7 @@ def test_the_demo_script_shows_every_step_of_the_brief(
 def test_the_demo_lists_the_connected_robots_before_the_operator_connects(
     demo_run: subprocess.CompletedProcess[str],
 ) -> None:
+    """The demo lists the robot as online, idle and without operator before the setup starts."""
     assert demo_run.returncode == 0, demo_run.stdout + demo_run.stderr
     lines = demo_run.stdout.splitlines()
     listing = first_line(lines, f"  user | {ROBOT_ID}  online  idle  operator=-")
@@ -203,12 +238,17 @@ def test_the_demo_lists_the_connected_robots_before_the_operator_connects(
 def test_each_entity_shows_the_first_status_from_each_peer_and_no_later_heartbeat(
     demo_run: subprocess.CompletedProcess[str],
 ) -> None:
+    """Each of the six links shows exactly one heartbeat in the demo's output.
+
+    Later ones stay hidden.
+    """
     assert demo_run.returncode == 0, demo_run.stdout + demo_run.stderr
     # Six lines: the robot among them shows what it receives from the Player.
     assert heartbeats_shown(demo_run.stdout) == dict.fromkeys(LINKS, 1)
 
 
 def test_all_shows_every_status_heartbeat() -> None:
+    """With ``--all`` the demo shows every heartbeat, so each of the six links shows several."""
     # A status repeats every 0.1 s until the mesh is ready, then every second. The session
     # outlasts one second, so every link carries several heartbeats either way.
     result = run_demo("--all", "--script", "sleep 1.5; quit")
@@ -219,8 +259,13 @@ def test_all_shows_every_status_heartbeat() -> None:
 
 
 def test_the_demo_hides_a_heartbeat_once_its_link_has_shown_a_status() -> None:
+    """``HeartbeatFilter`` shows the first status of each link and hides its later heartbeats.
+
+    Notes, events, goodbyes, bodies that are no JSON object and every other line always show.
+    """
     show = demo.HeartbeatFilter()
     beat = '{"entity": "player", "state": "online", "hears": ["robot"]}'
+    # The first heartbeat on a link shows, and the same heartbeat again is hidden.
     assert show(received("robot:jetbot-01", "player", beat))
     assert not show(received("robot:jetbot-01", "player", beat))
     # Each link counts on its own: another sender, another receiver, the Player of a new session.
@@ -244,32 +289,46 @@ def test_the_demo_hides_a_heartbeat_once_its_link_has_shown_a_status() -> None:
 
 
 def test_list_connect_errors_and_exit_codes(stage: Stage) -> None:
+    """The user program exits with 3 when the cloud service is unreachable, with 1 when the robot is
+    unknown, and with 0 for a listing or a session that works.
+    """
+    # With no cloud service yet, the listing fails with exit code 3.
     unreachable = stage.user("list")
     assert unreachable.wait(WAIT) == 3  # no cloud service yet
 
+    # A cloud service without robots still answers the listing, with exit code 0.
     cloud = stage.cloud()
     empty = stage.user("list")
     assert empty.wait(WAIT) == 0
 
+    # A registered robot shows in the list as online.
     stage.robot(cloud)
     listing = stage.user("list")
     assert listing.wait(WAIT) == 0
     assert ROBOT_ID in text(listing)
     assert "online" in text(listing)
 
+    # Connecting to an unknown robot fails with ``ROBOT_NOT_FOUND`` and exit code 1.
     missing = stage.user("connect", "no-such-robot", "--script", "quit")
     assert missing.wait(WAIT) == 1
     assert "ROBOT_NOT_FOUND" in text(missing)
 
+    # A short session drives, stops with confirmation and exits with 0.
     session = stage.user("connect", ROBOT_ID, "--script", "forward 0.8; sleep 0.3; stop; quit")
     assert session.wait(WAIT) == 0
     assert "Stopped (confirmed idle)." in text(session)
 
 
 def test_tokens_gate_the_command_line_programs(stage: Stage) -> None:
+    """Tokens decide whom the cloud service serves, and no program prints a secret or a token.
+
+    Without a secret and without ``--dev`` the service does not start at all.
+    """
+    # The cloud service and the token tool share this secret.
     secret = {"MESH_AUTH_SECRET": SECRET}
 
     def token(role: str, identity: str) -> str:
+        """Derive the token of ``identity`` in ``role`` with ``python -m cloud_service.tokens``."""
         result = subprocess.run(
             [sys.executable, "-m", "cloud_service.tokens", role, identity],
             cwd=ROOT,
@@ -281,17 +340,22 @@ def test_tokens_gate_the_command_line_programs(stage: Stage) -> None:
         )
         return result.stdout.strip()
 
+    # Without a secret and without ``--dev`` the cloud service refuses to start, and names the
+    # variable.
     refused = stage.start("cloud", "cloud_service", "--host", HOST, "--port", str(stage.port))
     assert refused.wait(WAIT) == 2  # no secret and no --dev: the server refuses to start
     assert "MESH_AUTH_SECRET" in text(refused)
 
+    # With the secret it starts, and admits a robot that presents its token.
     cloud = stage.cloud("--log-level", "INFO", env=secret)
     stage.robot(cloud, env={"MESH_TOKEN": token("robot", ROBOT_ID)})
 
+    # A user without a token is refused with ``UNAUTHORIZED``.
     anonymous = stage.user("list")
     assert anonymous.wait(WAIT) == 1
     assert "UNAUTHORIZED" in text(anonymous)
 
+    # With its token the operator lists the robots and runs a session.
     operator = {"MESH_TOKEN": token("user", "operator")}
     listing = stage.user("list", env=operator)
     assert listing.wait(WAIT) == 0
@@ -306,6 +370,12 @@ def test_tokens_gate_the_command_line_programs(stage: Stage) -> None:
 
 
 def test_a_cloud_crash_takes_its_player_down_and_the_robot_recovers(stage: Stage) -> None:
+    """A killed cloud service takes its Player down, and the robot stops and comes back.
+
+    The operator exits with code 3. A new cloud service on the same port gets the same robot
+    process, and a new session works.
+    """
+    # Start a session, and wait until the robot drives forward.
     cloud = stage.cloud()
     robot = stage.robot(cloud)
     user = stage.user("connect", ROBOT_ID, "--script", "forward; sleep 60; quit")
@@ -324,6 +394,7 @@ def test_a_cloud_crash_takes_its_player_down_and_the_robot_recovers(stage: Stage
     # The operator is told and gets a distinct exit code.
     assert user.wait(WAIT) == 3
 
+    # A new cloud service on the same port gets the same robot back, and a new session works.
     again = stage.cloud()
     again.wait_for_line(f"robot {ROBOT_ID} registered", WAIT)  # the same robot process is back
     retry = stage.user("connect", ROBOT_ID, "--script", "forward; stop; quit")
@@ -333,20 +404,34 @@ def test_a_cloud_crash_takes_its_player_down_and_the_robot_recovers(stage: Stage
 def test_the_demo_asks_every_process_to_stop_even_when_one_fails(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The demo asks every program it started to stop, even when stopping one of them fails.
+
+    It reports each failure on stderr and still exits with 0.
+    """
+    # Fake programs record each stop, and the stops of the robot and the user programs fail.
     stops: list[str] = []
 
     class FakeProcess(FakeProgram):
+        """A fake program whose stop fails for the robot and the user programs."""
+
         def stop(self) -> int:
+            """Record the stop.
+
+            For the robot and the user programs, raise ``ProcessLookupError``, as for a process that
+            already exited.
+            """
             stops.append(self.label)
             if self.label in ("robot", "user"):
                 raise ProcessLookupError(f"{self.label} exited before the signal")
             return 0
 
+    # Run the whole demo on the fakes. It exits with 0.
     monkeypatch.setattr(demo, "ManagedProcess", FakeProcess)
     assert demo.main(["--script", "quit"]) == 0
     # The last one started goes first, and none is skipped: the operator, the robot listing,
     # the robot and the cloud service.
     assert stops == ["user", "user", "robot", "cloud"]
+    # Each failed stop is reported on stderr, and the cloud service is not named there.
     error = capsys.readouterr().err
     assert "could not stop user" in error
     assert "could not stop robot" in error
@@ -366,36 +451,56 @@ def test_the_operator_does_not_connect_when_the_robot_listing_fails(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A robot listing that fails or hangs makes the demo exit with 1 before the operator connects.
+
+    The error says why.
+    """
+    # Fake programs end the listing as this case says, and record each program started to connect.
     connects: list[str] = []
 
     class Listing(FakeProgram):
         """The listing ends with code ``listing``, or runs on when that is None."""
 
         def __init__(self, label: str, module: str, arguments: Sequence[str], **_: object) -> None:
+            """Note whether this program lists robots, and record a program that connects."""
             super().__init__(label, module, arguments)
             self.lists = "list" in arguments
             if "connect" in arguments:
                 connects.append(label)
 
         def wait(self, timeout: float | None = None) -> int:
+            """End the listing with code ``listing``, or time out when that is None.
+
+            Every other program ends with 0.
+            """
             if not self.lists:
                 return 0
             if listing is None:
                 raise subprocess.TimeoutExpired("python -m user list", timeout or 0.0)
             return listing
 
+    # Run the demo on fakes with that listing. It fails with exit code 1.
     monkeypatch.setattr(demo, "ManagedProcess", Listing)
     assert demo.main(["--script", "quit"]) == 1
+    # The error says why, and no program ever connected.
     assert error in capsys.readouterr().err
     assert connects == []
 
 
 def test_killing_the_operator_while_the_robot_drives_makes_the_robot_stop_by_itself() -> None:
+    """Killing the operator while the robot drives makes the robot stop by itself.
+
+    The robot logs why, the cloud service closes the session as ``user_disconnected``, and the
+    operator never says goodbye.
+    """
+    # Run the demo's kill scenario to its end.
     result = run_demo("--kill-operator")
     assert result.returncode == 0, result.stdout + result.stderr
+    # The robot drove forward before the demo killed the operator.
     lines = result.stdout.splitlines()
     killed = first_line(lines, "  demo | ", "killing the operator")
     assert first_line(lines, " robot | ", "forward(speed=0.50)") < killed
+    # Read only the lines that came after the kill.
     after = lines[killed + 1 :]
     # The robot stops its motors through the JetBot style API and says why.
     assert has_line(after, " robot | ", "stop() -> motors left=+0.00 right=+0.00")
@@ -410,20 +515,30 @@ def test_killing_the_operator_while_the_robot_drives_makes_the_robot_stop_by_its
 def test_the_kill_scenario_fails_when_the_robot_does_not_stop_by_itself(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The kill scenario fails when the robot never stops, and says why the wait ended."""
+    # Fake programs record each kill, and the robot never logs a stop.
     kills: list[str] = []
 
     class RobotThatDrivesOn(FakeProgram):
+        """A fake program whose robot never logs a stop, so the wait for one times out."""
+
         def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+            """Raise ``TimeoutError`` when the robot is asked to wait for a line that contains
+            ``stop``. Any other wait returns ``fragment`` at once.
+            """
             if self.label == "robot" and "stop" in fragment:
                 raise TimeoutError(f"robot: no output containing {fragment!r} (timeout)")
             return fragment
 
         def kill(self) -> None:
+            """Record which program was killed."""
             kills.append(self.label)
 
+    # Run the kill scenario on the fakes. Only the operator is killed, and the demo fails.
     monkeypatch.setattr(demo, "ManagedProcess", RobotThatDrivesOn)
     assert demo.main(["--kill-operator"]) == 1
     assert kills == ["user"]
+    # The error names the time limit and why the wait ended.
     error = capsys.readouterr().err
     assert f"the robot did not stop within {demo.SELF_STOP_LIMIT:g} s" in error
     assert "robot: no output containing" in error  # and why the wait ended
@@ -434,7 +549,13 @@ def robot_with_safety_stop(reason: str, *, was_moving: bool) -> type[FakeProgram
     stop = f"safety stop reason={reason} epoch=1 was_moving={was_moving}"
 
     class RobotWithSafetyStop(FakeProgram):
+        """A fake program whose robot answers the wait for a safety stop with that line."""
+
         def wait_for_line(self, fragment: str, timeout: float = 0.0, **_: object) -> str:
+            """Return the safety stop line when the robot is asked to wait for a ``safety stop``.
+
+            Any other wait returns ``fragment``.
+            """
             if self.label == "robot" and "safety stop" in fragment:
                 return f"12:00:00.000 WARNING [robot.safety] {stop}"
             return fragment
@@ -457,6 +578,7 @@ def test_the_kill_scenario_fails_when_the_robot_was_not_driving_or_stopped_for_a
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """The kill scenario fails when the robot was not driving, or stopped for another reason."""
     fake = robot_with_safety_stop(reason, was_moving=was_moving)
     monkeypatch.setattr(demo, "ManagedProcess", fake)
     assert demo.main(["--kill-operator"]) == 1
@@ -467,6 +589,7 @@ def test_the_kill_scenario_fails_when_the_robot_was_not_driving_or_stopped_for_a
 def test_the_kill_scenario_names_the_reason_the_robot_stopped_by_itself(
     reason: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """For each way a robot stops by itself, the kill scenario passes and names that reason."""
     monkeypatch.setattr(demo, "ManagedProcess", robot_with_safety_stop(reason, was_moving=True))
     assert demo.main(["--kill-operator"]) == 0
     assert f"after the kill ({reason})" in capsys.readouterr().out
@@ -475,6 +598,10 @@ def test_the_kill_scenario_names_the_reason_the_robot_stopped_by_itself(
 def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A robot that exits at startup fails the demo at once, and the error names its exit code.
+
+    The demo does not wait out the timeout for the registration line.
+    """
     begun = time.monotonic()
     code = demo.main(["--robot-id", "bad/id", "--script", "quit"])
     elapsed = time.monotonic() - begun
@@ -490,6 +617,10 @@ def test_the_demo_does_not_wait_for_a_cloud_line_when_the_robot_exits(
 def test_only_the_cloud_service_relays_lines_under_the_player_label(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A robot line that quotes ``[player:x]`` stays under the robot label.
+
+    Only the cloud service's output can show Player lines.
+    """
     # The robot quotes the id it refuses. Only a Player line may carry the Player label.
     assert demo.main(["--robot-id", "[player:x]", "--script", "quit"]) == 1
     lines = capsys.readouterr().out.splitlines()
@@ -506,6 +637,7 @@ def test_only_the_cloud_service_relays_lines_under_the_player_label(
 def test_the_demo_refuses_an_ipv6_host_before_it_starts_a_program(
     arguments: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """An IPv6 ``--host`` ends the demo with code 2 and an IPv4 hint before any program starts."""
     monkeypatch.setattr(demo, "ManagedProcess", NoProgram)
     with pytest.raises(SystemExit) as refused:
         demo.main(arguments)
@@ -519,6 +651,10 @@ def test_the_demo_refuses_an_ipv6_host_before_it_starts_a_program(
 def test_the_demo_refuses_a_host_beyond_loopback_because_dev_mode_has_no_authentication(
     host: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """A ``--host`` beyond loopback ends the demo with code 2 before any program starts.
+
+    The demo runs the cloud service in dev mode, which has no authentication.
+    """
     monkeypatch.setattr(demo, "ManagedProcess", NoProgram)
     with pytest.raises(SystemExit) as refused:
         demo.main(["--host", host])
@@ -529,12 +665,17 @@ def test_the_demo_refuses_a_host_beyond_loopback_because_dev_mode_has_no_authent
 
 
 def test_the_demo_runs_on_a_loopback_host_name() -> None:
+    """The demo runs with ``--host localhost``, and the cloud service listens under that name."""
     result = run_demo("--host", "localhost", "--script", "quit")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "cloud service listening on ws://localhost:" in result.stdout
 
 
 def test_a_wait_for_a_line_can_skip_the_lines_read_before() -> None:
+    """A wait with ``since`` skips the lines read before it.
+
+    Here no new line comes, and the wait fails with the program's exit code.
+    """
     process = ManagedProcess("robot", "robot", ["--robot-id", "bad/id"], echo=False)
     try:
         process.wait_for_line("invalid robot id", WAIT)
@@ -547,12 +688,21 @@ def test_a_wait_for_a_line_can_skip_the_lines_read_before() -> None:
 def test_the_relay_keeps_reading_when_the_terminal_breaks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """When writes to the terminal fail, the relay keeps reading the program's output.
+
+    A wait still sees each line, and the end of the output.
+    """
+
     class BrokenTerminal(io.StringIO):
+        """A terminal whose every write fails, as when the reader of the demo's output has gone."""
+
         def write(self, text: str) -> int:
+            """Fail with ``BrokenPipeError``."""
             raise BrokenPipeError(32, "the reader of the demo's output has gone")
 
     # A relay that stopped reading would leave the program on a full pipe and every wait hanging.
     monkeypatch.setattr(sys, "stdout", BrokenTerminal())
+    # A robot with an invalid id prints a refusal and exits.
     process = ManagedProcess("robot", "robot", ["--robot-id", "bad/id"])
     try:
         assert "invalid robot id" in process.wait_for_line("invalid robot id", WAIT)
@@ -564,6 +714,10 @@ def test_the_relay_keeps_reading_when_the_terminal_breaks(
 def test_a_character_the_terminal_cannot_encode_prints_as_a_question_mark(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A character the terminal cannot encode prints as a question mark.
+
+    The rest of the line is kept.
+    """
     terminal = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="\n")
     monkeypatch.setattr(sys, "stdout", terminal)
     demo.print_line("user", "Said: turn → left")
@@ -571,6 +725,7 @@ def test_a_character_the_terminal_cannot_encode_prints_as_a_question_mark(
 
 
 def test_a_process_that_exits_before_its_line_is_reported_with_its_exit_code() -> None:
+    """A program that exits before the awaited line fails the wait with its label and exit code."""
     process = ManagedProcess("broken", "module_that_does_not_exist_for_this_test", [], echo=False)
     try:
         with pytest.raises(TimeoutError, match=r"broken: .*exited with code 1"):

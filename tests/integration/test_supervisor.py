@@ -52,6 +52,10 @@ sys.exit(0 if ok else 9)
 
 
 async def launch(code: str) -> SubprocessPlayerHandle:
+    """Start a process that runs the Python ``code`` in place of the Player, launched for ``SPEC``.
+
+    Return its handle.
+    """
     options = PlayerProcessOptions(
         cloud_url="ws://127.0.0.1:1",
         bind_host="127.0.0.1",
@@ -64,6 +68,9 @@ async def launch(code: str) -> SubprocessPlayerHandle:
 
 
 async def test_the_exit_code_of_a_player_is_reported() -> None:
+    """The handle reports the exit code of a Player that exits by itself, and a description that
+    names its pid. A stop after the exit is harmless.
+    """
     handle = await launch(EXIT_WITH_7)
     assert await asyncio.wait_for(handle.wait(), WAIT) == 7
     assert handle.description == f"pid {handle.pid}"
@@ -71,9 +78,12 @@ async def test_the_exit_code_of_a_player_is_reported() -> None:
 
 
 def test_a_player_starts_from_a_selector_loop() -> None:
+    """A Player starts, and reports its exit code, from a selector loop."""
+
     # asyncio starts subprocesses on Windows only from its Proactor loop. The tests run the
     # Cloud Service on a selector loop there (common/event_loop.py).
     async def exit_code() -> int:
+        """Launch a Player that exits with 7, and return its exit code."""
         handle = await launch(EXIT_WITH_7)
         return await asyncio.wait_for(handle.wait(), WAIT)
 
@@ -81,6 +91,7 @@ def test_a_player_starts_from_a_selector_loop() -> None:
 
 
 async def test_a_command_that_cannot_start_raises_a_spawn_error() -> None:
+    """A Player command that does not exist raises ``PlayerSpawnError`` that names it."""
     options = PlayerProcessOptions(
         cloud_url="ws://127.0.0.1:1",
         bind_host="127.0.0.1",
@@ -91,6 +102,7 @@ async def test_a_command_that_cannot_start_raises_a_spawn_error() -> None:
 
 
 async def test_closing_the_lifeline_stops_a_healthy_player() -> None:
+    """Closing the lifeline makes a healthy Player exit with 0 before the stop timeout."""
     handle = await launch(WAIT_FOR_LIFELINE)
     await asyncio.sleep(0.3)  # let the interpreter start and block on stdin
     started = time.monotonic()
@@ -100,6 +112,7 @@ async def test_closing_the_lifeline_stops_a_healthy_player() -> None:
 
 
 async def test_a_player_that_ignores_the_lifeline_is_terminated() -> None:
+    """A Player that ignores its closed lifeline is terminated once the stop timeout has passed."""
     handle = await launch(IGNORE_LIFELINE)
     started = time.monotonic()
     await handle.stop()
@@ -108,6 +121,9 @@ async def test_a_player_that_ignores_the_lifeline_is_terminated() -> None:
 
 
 async def test_concurrent_and_repeated_stops_share_one_shutdown() -> None:
+    """Three stops at once and a fourth after them all return, and the Player exits with 0 as after
+    a single stop.
+    """
     handle = await launch(WAIT_FOR_LIFELINE)
     await asyncio.gather(handle.stop(), handle.stop(), handle.stop())
     await handle.stop()
@@ -115,6 +131,7 @@ async def test_concurrent_and_repeated_stops_share_one_shutdown() -> None:
 
 
 async def test_a_cancelled_stop_still_stops_the_player() -> None:
+    """A stop whose caller is cancelled still runs to its end, and the Player exits with 0."""
     handle = await launch(WAIT_FOR_LIFELINE)
     await asyncio.sleep(0.3)
     stopping = asyncio.create_task(handle.stop())
@@ -125,15 +142,18 @@ async def test_a_cancelled_stop_still_stops_the_player() -> None:
 
 
 async def test_a_stop_that_is_itself_cancelled_still_kills_the_player() -> None:
+    """A Player that ignores its lifeline is still killed when its stop task is cancelled."""
     # asyncio cancels every task when the interpreter is interrupted, the task that runs the
     # stop included. A Player that ignores the closed lifeline must not outlive that.
     handle = await launch(IGNORE_LIFELINE)
     try:
+        # Start a stop, and wait until its teardown task ``player-stop`` runs.
         stopping = asyncio.create_task(handle.stop())
         await eventually(
             lambda: any(task.get_name() == "player-stop" for task in asyncio.all_tasks()),
             what="stop running",
         )
+        # Cancel that teardown task itself. The Player still ends, with a code other than 0.
         [teardown] = [task for task in asyncio.all_tasks() if task.get_name() == "player-stop"]
         teardown.cancel()
         await asyncio.gather(teardown, stopping, return_exceptions=True)
@@ -147,6 +167,13 @@ async def test_a_stop_that_is_itself_cancelled_still_kills_the_player() -> None:
 async def test_the_player_gets_its_own_secrets_and_none_of_the_servers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A Player gets its own token and settings, and none of the server's secrets.
+
+    Variables of other programs pass through, and every other ``MESH_`` variable stays with the
+    server.
+    """
+    # The server holds a secret, an operator token and a stale advertise host, which no Player may
+    # see.
     monkeypatch.setenv("MESH_AUTH_SECRET", "the-server-secret")
     monkeypatch.setenv("MESH_TOKEN", "an-operator-token")
     monkeypatch.setenv("MESH_ADVERTISE_HOST", "stale.example")
@@ -155,13 +182,16 @@ async def test_the_player_gets_its_own_secrets_and_none_of_the_servers(
     monkeypatch.setenv("MESH_DEV", "1")
     monkeypatch.setenv("MESH_ALLOW_INSECURE", "1")
     monkeypatch.setenv("MESH_SOMETHING_NEW", "secret-of-a-later-version")
+    # A setting meant for the Player and a variable of another program both pass through.
     monkeypatch.setenv("MESH_PLAYER_WARNING_THRESHOLD", "31.5")
     monkeypatch.setenv("UNRELATED_SETTING", "kept")
+    # The stand in Player exits with 0 only if its environment is right.
     handle = await launch(CHECK_ENVIRONMENT)
     assert await asyncio.wait_for(handle.wait(), WAIT) == 0
 
 
 async def test_the_insecure_override_reaches_the_player_only_when_the_server_has_it() -> None:
+    """``allow_insecure`` in the launcher options sets ``MESH_ALLOW_INSECURE=1`` for the Player."""
     code = "import os, sys; sys.exit(0 if os.environ.get('MESH_ALLOW_INSECURE') == '1' else 9)"
     options = PlayerProcessOptions(
         cloud_url="ws://10.0.0.5:8765",
@@ -177,12 +207,18 @@ async def test_the_insecure_override_reaches_the_player_only_when_the_server_has
 async def test_the_advertise_host_of_the_server_reaches_the_player(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The Player gets the advertise host from the server's options.
+
+    A stale ``MESH_ADVERTISE_HOST`` in the server's environment stays behind.
+    """
     # The value the server was configured with, not the server's own variable.
     monkeypatch.setenv("MESH_ADVERTISE_HOST", "stale.example")
+    # The stand in Player exits with 0 only if it sees the configured host.
     code = (
         "import os, sys; "
         "sys.exit(0 if os.environ.get('MESH_ADVERTISE_HOST') == 'cloud.example' else 9)"
     )
+    # The Players bind every interface and advertise ``cloud.example``.
     options = PlayerProcessOptions(
         cloud_url="ws://127.0.0.1:1",
         bind_host="0.0.0.0",
@@ -195,6 +231,7 @@ async def test_the_advertise_host_of_the_server_reaches_the_player(
 
 
 def test_the_one_time_token_never_shows_up_in_a_repr() -> None:
+    """The repr of a ``PlayerSpec`` leaves out its one time token."""
     assert SPEC.token not in repr(SPEC)
 
 
@@ -232,6 +269,10 @@ SESSION = {"MESH_PLAYER_SESSION": "session-1", "MESH_PLAYER_TOKEN": "one-time-to
 def test_a_player_with_a_broken_configuration_says_why_and_exits(
     settings: dict[str, str], explanation: str
 ) -> None:
+    """A Player with missing or broken settings exits with code 2 and says why.
+
+    Its output holds no traceback and no token.
+    """
     done = run_player_by_hand(**settings)
     output = done.stdout + done.stderr
     assert done.returncode == 2, output

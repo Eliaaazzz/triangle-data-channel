@@ -33,22 +33,29 @@ def advertised_host(bind_host: str, advertise_host: str | None) -> str:
     "localhost." does. The advertised host must pass the endpoint rule that the cloud service
     and every peer apply.
     """
+    # A colon marks an IPv6 address, which the IPv4 sockets can never bind. The wildcard ``::``
+    # passes, because it is bound as ``*``.
     if ":" in bind_host and bind_host not in WILDCARD_HOSTS:
         raise ConfigError(
             f"bind host {bind_host!r} is an IPv6 address. The data plane uses IPv4 "
             "only: bind an IPv4 address, a host name or 0.0.0.0"
         )
+    # Peers cannot dial a wildcard address, so binding one needs an advertise host.
     if bind_host in WILDCARD_HOSTS:
         if not advertise_host:
             raise ConfigError(
                 f"bind host {bind_host!r} is a wildcard address: "
                 "set the advertise host to an address peers can reach"
             )
+    # With an advertise host set, the socket still binds the bind host, so that host must pass the
+    # endpoint rule too. It never goes on the wire, so a trailing dot is dropped first.
     elif advertise_host and not _passes_endpoint_rule(bind_host.removesuffix(".")):
         raise ConfigError(
             f"bind host {bind_host!r} is no address a socket can bind: "
             "use a host name or an IPv4 address"
         )
+    # Peers dial the advertise host, or the bind host when none is set. It must pass the rule that
+    # the cloud service and every peer apply.
     host = advertise_host or bind_host
     if not _passes_endpoint_rule(host):
         source = "advertise host" if advertise_host else "bind host"
@@ -60,6 +67,10 @@ def advertised_host(bind_host: str, advertise_host: str | None) -> str:
 
 
 def _passes_endpoint_rule(host: str) -> bool:
+    """True if ``host`` passes ``validate_tcp_endpoint`` under a placeholder port.
+
+    Loopback is allowed here.
+    """
     try:
         validate_tcp_endpoint(f"tcp://{host}:{_ANY_PORT}")
     except ProtocolError:

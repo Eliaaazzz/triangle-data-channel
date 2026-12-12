@@ -123,6 +123,7 @@ class ZmqOptions:
 
 
 def _tornado_installed() -> bool:
+    """True if Python can find the tornado package. Nothing is imported."""
     return importlib.util.find_spec("tornado") is not None
 
 
@@ -151,6 +152,11 @@ class ZmqTransport(Transport):
     """Creates CURVE identities and ZeroMQ nodes that share one set of options."""
 
     def __init__(self, options: ZmqOptions | None = None) -> None:
+        """Keep ``options`` for every node.
+
+        Raise ``ConfigError`` at once for a host or an event loop that would fail at the first
+        session.
+        """
         self._options = options or ZmqOptions()
         # Fail at startup, not at the first session.
         self._options.advertised_host()
@@ -163,13 +169,16 @@ class ZmqTransport(Transport):
 
     @property
     def options(self) -> ZmqOptions:
+        """The socket settings that every node of this transport uses."""
         return self._options
 
     def new_identity(self) -> NodeIdentity:
+        """Generate a fresh CURVE key pair, both keys as Z85 text."""
         public, secret = zmq.curve_keypair()
         return NodeIdentity(public_key=public.decode("ascii"), secret_key=secret.decode("ascii"))
 
     def create_node(self, identity: NodeIdentity) -> PubSubNode:
+        """Return an unstarted ``ZmqPubSubNode`` with this transport's options."""
         return ZmqPubSubNode(identity, self._options)
 
 
@@ -177,10 +186,15 @@ class _Allowlist:
     """ZAP credentials provider: accept a CURVE client only if its key is on the list."""
 
     def __init__(self, keys: Collection[str], logger: logging.Logger) -> None:
+        """Hold ``keys`` as the bytes the ZAP callback compares, and log refusals to ``logger``."""
         self._keys = frozenset(key.encode("ascii") for key in keys)
         self._logger = logger
 
     def callback(self, domain: str, key: bytes) -> bool:
+        """Return True if the client's Z85 public ``key`` is on the list.
+
+        A refusal is logged with the first eight characters of the key.
+        """
         # Runs on the authenticator thread. The set is immutable, so no lock is needed.
         allowed = key in self._keys
         if not allowed:
@@ -199,6 +213,7 @@ class _AuthenticationThread(AuthenticationThread):
     """
 
     def run(self) -> None:
+        """Run pyzmq's authenticator on a selector loop, then close the pipe and the loop."""
         loop = new_event_loop()
         try:
             loop.run_until_complete(self._run())
@@ -213,6 +228,10 @@ class _Authenticator(ThreadAuthenticator):
     """``ThreadAuthenticator`` with ``_AuthenticationThread`` as its thread."""
 
     def start(self) -> None:
+        """Start the authenticator as pyzmq does, on ``_AuthenticationThread``.
+
+        Raise RuntimeError if the thread is not up within ``AUTH_START_TIMEOUT``.
+        """
         # The body of pyzmq's start() (pyzmq 26 and 27), with the thread class replaced and
         # the start timeout in AUTH_START_TIMEOUT.
         Authenticator.start(self)
@@ -230,6 +249,8 @@ class _Authenticator(ThreadAuthenticator):
 
 @dataclass
 class _Link:
+    """One outgoing link: the SUB socket to a peer, the task that reads it, the peer's endpoint."""
+
     socket: zmq.asyncio.Socket
     task: asyncio.Task[None]
     endpoint: str
@@ -239,6 +260,10 @@ class ZmqPubSubNode(PubSubNode):
     """See the module docstring."""
 
     def __init__(self, identity: NodeIdentity, options: ZmqOptions) -> None:
+        """Prepare an unstarted node.
+
+        ``start`` creates its context, its authenticator and its PUB socket.
+        """
         self._identity = identity
         self._options = options
         self._logger = logging.getLogger("mesh.zmq")
@@ -252,8 +277,14 @@ class ZmqPubSubNode(PubSubNode):
         self._teardown = Teardown(self._release, name="zmq-node-close")
 
     async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
+        """Bind the PUB socket and return the endpoint peers should dial.
+
+        With ``secure`` on, only ``authorized_keys`` may subscribe. A failure closes the node and
+        releases everything made so far.
+        """
         if self._context is not None or self._closed:
             raise RuntimeError("node was already started")
+        # Refuse a malformed key before anything is created.
         for key in authorized_keys:
             _check_curve_key(key)
         self._on_message = on_message
@@ -270,6 +301,8 @@ class ZmqPubSubNode(PubSubNode):
                     domain=_ZAP_DOMAIN,
                     credentials_provider=_Allowlist(authorized_keys, self._logger),
                 )
+            # The PUB socket, with the shared options and a send queue of at most ``send_hwm``
+            # messages for each subscriber.
             pub = self._context.socket(zmq.PUB)
             self._pub = pub
             self._apply_common_options(pub)
@@ -278,6 +311,8 @@ class ZmqPubSubNode(PubSubNode):
             # subscriptions. Without a cap, one huge subscription prefix from an admitted
             # peer would be buffered in this process.
             pub.setsockopt(zmq.MAXMSGSIZE, _INBOUND_LIMIT_ON_PUB)
+            # Make the socket a CURVE server with this node's key pair. Its ZAP domain selects the
+            # allowlist above.
             if self._options.secure:
                 pub.setsockopt_string(zmq.ZAP_DOMAIN, _ZAP_DOMAIN)
                 pub.setsockopt(zmq.CURVE_SERVER, 1)
@@ -285,9 +320,12 @@ class ZmqPubSubNode(PubSubNode):
                 pub.setsockopt(zmq.CURVE_PUBLICKEY, self._identity.public_key.encode("ascii"))
             # Port 0 semantics: the OS picks a free port, so sessions never collide.
             pub.bind(f"tcp://{self._options.bind_address()}:*")
+            # Peers dial the advertised host at the port the OS chose.
             bound = pub.getsockopt_string(zmq.LAST_ENDPOINT)
             port = bound.rsplit(":", 1)[1]
             self._endpoint = f"tcp://{self._options.advertised_host()}:{port}"
+        # Any failure, a cancellation included, closes the node for good and releases what was
+        # already made.
         except BaseException:
             await self.close()
             raise
@@ -296,11 +334,16 @@ class ZmqPubSubNode(PubSubNode):
     async def connect(
         self, *, peer_id: str, endpoint: str, public_key: str, topics: Collection[str]
     ) -> None:
+        """Dial the peer at ``endpoint`` with a SUB socket of its own, subscribe to ``topics`` and
+        start reading. Raise ``ProtocolError`` for a bad endpoint or key.
+        """
         if self._context is None or self._closed:
             raise RuntimeError("node is not running")
         # Defense in depth: the cloud service validates endpoints too, before relaying them.
         validate_tcp_endpoint(endpoint)
         _check_curve_key(public_key)
+        # One link per peer. A repeated call changes nothing, and a different endpoint for the same
+        # peer is only logged.
         existing = self._links.get(peer_id)
         if existing is not None:
             if existing.endpoint != endpoint:
@@ -311,11 +354,17 @@ class ZmqPubSubNode(PubSubNode):
                     endpoint,
                 )
             return
+        # Each peer gets a SUB socket of its own, so the socket a message arrives on names the
+        # sender.
         sub = self._context.socket(zmq.SUB)
         try:
+            # Common options, then caps on the receive queue and on one incoming frame, with room
+            # for the CURVE overhead.
             self._apply_common_options(sub)
             sub.setsockopt(zmq.RCVHWM, self._options.recv_hwm)
             sub.setsockopt(zmq.MAXMSGSIZE, self._options.max_message_bytes + _WIRE_OVERHEAD_MARGIN)
+            # As a CURVE client the socket proves this node's key and accepts only the server that
+            # holds ``public_key``.
             if self._options.secure:
                 sub.setsockopt(zmq.CURVE_SERVERKEY, public_key.encode("ascii"))
                 sub.setsockopt(zmq.CURVE_PUBLICKEY, self._identity.public_key.encode("ascii"))
@@ -326,13 +375,19 @@ class ZmqPubSubNode(PubSubNode):
             for topic in sorted(wanted):
                 sub.setsockopt(zmq.SUBSCRIBE, topic.encode("utf-8"))
             sub.connect(endpoint)
+        # A socket that fails to set up is closed at once.
         except BaseException:
             sub.close(linger=0)
             raise
+        # One task per link reads the socket and reports each message under ``peer_id``.
         task = asyncio.create_task(self._receive(peer_id, sub, wanted), name=f"zmq-recv-{peer_id}")
         self._links[peer_id] = _Link(socket=sub, task=task, endpoint=endpoint)
 
     async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
+        """Send the topic, header and payload as one message of three frames.
+
+        Raise ``MessageTooLarge``, and send nothing, if a frame is above the limit.
+        """
         if self._pub is None or self._closed:
             raise RuntimeError("node is not running")
         # A receiver disconnects a peer that exceeds ZMQ_MAXMSGSIZE, and libzmq does not
@@ -342,12 +397,18 @@ class ZmqPubSubNode(PubSubNode):
         await self._pub.send_multipart([topic.encode("utf-8"), header, payload])
 
     async def close(self) -> None:
+        """End the node for good and release its sockets, its authenticator thread and its context.
+
+        From the first call on, ``publish`` and ``connect`` raise RuntimeError.
+        """
         # Publishing and dialing end at once. The sockets, the authenticator thread and the
         # context are released once and completely, whoever calls and whoever is cancelled.
         self._closed = True
         await self._teardown()
 
     async def _release(self) -> None:
+        """Cancel the receive tasks, then release the sockets, the authenticator and the context."""
+        # Take the links over, cancel their receive tasks and wait for them to end.
         links, self._links = self._links, {}
         for link in links.values():
             link.task.cancel()
@@ -360,17 +421,20 @@ class ZmqPubSubNode(PubSubNode):
             # even when this very task is cancelled, which asyncio.run does to every task
             # when the interpreter is interrupted.
             terminated = self._release_sockets(links.values())
+        # Wait for the context to end on its executor thread.
         if terminated is not None:
             await terminated
 
     def _release_sockets(self, links: Iterable[_Link]) -> asyncio.Future[None] | None:
         """Close every socket now. Return the future of the context's termination."""
+        # The SUB sockets close at once, with no linger.
         for link in links:
             link.socket.close(linger=0)
         if self._pub is not None:
             # A short linger lets the final status message reach the wire.
             self._pub.close(linger=self._options.close_linger_ms)
             self._pub = None
+        # Stop the ZAP handler's thread.
         if self._authenticator is not None:
             self._authenticator.stop()
             self._authenticator = None
@@ -381,6 +445,7 @@ class ZmqPubSubNode(PubSubNode):
         return asyncio.get_running_loop().run_in_executor(None, context.term)
 
     def _apply_common_options(self, socket: zmq.asyncio.Socket) -> None:
+        """Set what every node socket shares: no linger, the redial pace and ZMTP heartbeats."""
         options = self._options
         socket.setsockopt(zmq.LINGER, 0)
         socket.setsockopt(zmq.RECONNECT_IVL, options.reconnect_interval_ms)
@@ -391,14 +456,20 @@ class ZmqPubSubNode(PubSubNode):
         socket.setsockopt(zmq.HEARTBEAT_TTL, options.heartbeat_timeout_ms)
 
     async def _receive(self, peer_id: str, sub: zmq.asyncio.Socket, topics: frozenset[str]) -> None:
+        """Read the link to ``peer_id`` and pass each well formed message to the handler.
+
+        A socket error ends the link.
+        """
         assert self._on_message is not None
         while True:
+            # A socket error ends this link. It is logged unless the node is closing.
             try:
                 frames = await sub.recv_multipart()
             except zmq.ZMQError as exc:
                 if not self._closed:
                     self._logger.warning("link to %s stopped receiving: %s", peer_id, exc)
                 return
+            # A message has exactly three frames: topic, header and payload.
             if len(frames) != _FRAME_COUNT:
                 self._logger.warning(
                     "dropped a %d frame message from %s (expected %d)",
@@ -407,9 +478,11 @@ class ZmqPubSubNode(PubSubNode):
                     _FRAME_COUNT,
                 )
                 continue
+            # The topic frame must exactly match a topic this link asked for.
             topic = frames[0].decode("utf-8", "replace")
             if topic not in topics:
                 continue  # ZeroMQ filters by prefix; this enforces the exact topic
+            # The handler learns the sender from the link, which CURVE makes unforgeable.
             try:
                 await self._on_message(peer_id, topic, frames[1], frames[2])
             except Exception:

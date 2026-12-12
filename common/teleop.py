@@ -58,6 +58,7 @@ class CommandError(MeshError):
     """A command payload failed validation. ``reason`` is one of the ``REJECT_*`` codes."""
 
     def __init__(self, reason: str, detail: str) -> None:
+        """Keep ``reason`` and ``detail``. The exception reads ``reason: detail``."""
         super().__init__(f"{reason}: {detail}")
         self.reason = reason
         self.detail = detail
@@ -79,6 +80,7 @@ class Command:
 
     @property
     def is_motion(self) -> bool:
+        """True for forward, backward, left and right: the commands that drive the wheels."""
         return self.name in MOTION_COMMANDS
 
     def to_payload(self) -> dict[str, Any]:
@@ -99,6 +101,7 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
     A detail quotes only the start of a value. The Robot publishes it in its status, and a
     frame larger than the transport's limit would never be sent.
     """
+    # The name must be one of the five commands.
     name = payload.get("command")
     if not isinstance(name, str) or name not in ALL_COMMANDS:
         raise CommandError(
@@ -109,6 +112,8 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
         # No field of a stop's payload is read, so none of them can turn a stop into a
         # rejected command (docs/DESIGN.md section 7.1). Only a failing driver rejects one.
         return Command(STOP)
+    # ``speed`` is optional. When present it must be a number in (0, 1]. A bool, NaN, an infinity
+    # and an integer too large for a float all fail.
     speed = payload.get("speed")
     if speed is not None:
         if isinstance(speed, bool) or not isinstance(speed, (int, float)):
@@ -119,11 +124,14 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
             speed = math.inf
         if not 0.0 < speed <= 1.0:
             raise CommandError(REJECT_INVALID_SPEED, "speed must be in (0, 1]")
+    # An ``epoch`` must be a non negative integer when present. ``MotionGuard`` on the Robot checks
+    # that a motion command carries one and that it is current.
     epoch = payload.get("epoch")
     if epoch is not None and (isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0):
         raise CommandError(
             REJECT_STALE_EPOCH, f"epoch must be a non negative integer, got {_shown(epoch)}"
         )
+    # ``renewal`` defaults to false and must be true or false when present.
     renewal = payload.get("renewal", False)
     if not isinstance(renewal, bool):
         raise CommandError(
@@ -161,6 +169,8 @@ def robot_status_fields(
     fault: str | None = None,
 ) -> dict[str, Any]:
     """Fields the Robot adds to every status message it publishes."""
+    # ``state`` is ``moving`` or ``idle``, from the ``moving`` flag. ``motors`` nests the two wheel
+    # values.
     fields: dict[str, Any] = {
         "state": STATE_MOVING if moving else STATE_IDLE,
         "armed": armed,
@@ -168,6 +178,7 @@ def robot_status_fields(
         "command": command,
         "motors": {"left": left, "right": right},
     }
+    # The Robot passes a ``fault`` only while a stop is pending. Otherwise the field is left out.
     if fault is not None:
         fields["fault"] = fault
     return fields
@@ -190,22 +201,28 @@ class RobotStatus:
 
     @property
     def moving(self) -> bool:
+        """True if the Robot reports ``moving``, as it also does while a stop is pending."""
         return self.state == STATE_MOVING
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> RobotStatus | None:
         """Parse a status payload published by the Robot. Return None if it is not one."""
+        # Only a status from the Robot is parsed. Any other entity's status gives None.
         if payload.get("entity") != ENTITY_ROBOT:
             return None
+        # ``state``, ``armed`` and ``epoch`` are required, with their exact types. A bool does not
+        # count as an epoch.
         state, armed, epoch = payload.get("state"), payload.get("armed"), payload.get("epoch")
         if not isinstance(state, str) or not isinstance(armed, bool):
             return None
         if isinstance(epoch, bool) or not isinstance(epoch, int):
             return None
+        # Motor values that are missing or are not numbers read as 0.0.
         motors = payload.get("motors")
         left = right = 0.0
         if isinstance(motors, Mapping):
             left, right = _number(motors.get("left")), _number(motors.get("right"))
+        # Optional fields keep a value of the right type and become None otherwise.
         command, event, reason = payload.get("command"), payload.get("event"), payload.get("reason")
         command_seq, fault = payload.get("command_seq"), payload.get("fault")
         return cls(

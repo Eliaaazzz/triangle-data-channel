@@ -24,6 +24,10 @@ _logger = logging.getLogger("cloud")
 
 
 async def _run(config: CloudConfig) -> None:
+    """Serve until SIGTERM, or until Ctrl+C cancels this task.
+
+    Leaving the ``async with`` block shuts the service down in order.
+    """
     stop = asyncio.Event()
     # Windows has no SIGTERM delivery to asyncio. Ctrl+C works on every platform.
     with contextlib.suppress(NotImplementedError):
@@ -61,12 +65,19 @@ def ensure_open_files(config: CloudConfig) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the cloud service and return its exit code.
+
+    A bad setting, or an ``OSError`` such as a port in use, gives ``EXIT_CONFIG``. Ctrl+C gives
+    ``EXIT_INTERRUPT``.
+    """
+    # Read the settings. A bad one logs one line and exits with ``EXIT_CONFIG``.
     try:
         config = CloudConfig.from_args(argv)
     except ConfigError as exc:
         setup_logging()
         _logger.error("%s", exc)
         return EXIT_CONFIG
+    # Then logging at the configured level, Ctrl+Break handling on Windows, and the open file limit.
     setup_logging(config.log_level)
     interrupt_on_break()
     ensure_open_files(config)

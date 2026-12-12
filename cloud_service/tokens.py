@@ -26,11 +26,17 @@ SECRET_COMMAND = "secret"
 
 
 def _fail(text: str) -> int:
+    """Print ``text`` to stderr and return ``EXIT_USAGE``."""
     sys.stderr.write(f"{text}\n")
     return EXIT_USAGE
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Print a new server secret, or the token of one robot or user id.
+
+    Return ``EXIT_OK``, or ``EXIT_USAGE`` for a missing or invalid id or a missing or short secret.
+    """
+    # The first argument is ``secret``, ``robot`` or ``user``. An identity follows the last two.
     parser = argparse.ArgumentParser(
         prog="python -m cloud_service.tokens",
         description=f"Create a server secret, or derive one identity's token from {SECRET_ENV}.",
@@ -47,6 +53,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.what == SECRET_COMMAND:
         sys.stdout.write(new_secret() + "\n")
         return EXIT_OK
+    # A token needs an identity and a server secret that is long enough.
     if not args.identity:
         return _fail(f"a {args.what} id is required")
     secret = env_str("AUTH_SECRET")
@@ -54,6 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(f"{SECRET_ENV} is not set")
     if len(secret) < MIN_SECRET_CHARS:
         return _fail(f"{SECRET_ENV} must have at least {MIN_SECRET_CHARS} characters")
+    # The id must pass the same rule as in the cloud service.
     try:
         identity = validate_id(args.identity, f"{args.what} id")
     except ProtocolError as exc:
