@@ -9,6 +9,7 @@ Reference: docs/DESIGN.md sections 4, 7.4 and 8.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import random
@@ -198,7 +199,7 @@ class RobotAgent:
         try:
             while not self._closing:
                 try:
-                    channel = await self._interruptible(self._connect())
+                    channel = await self._open_channel()
                     await self._connection(channel)
                 except (
                     ControlConnectError,
@@ -233,6 +234,21 @@ class RobotAgent:
             return await self._input
         finally:
             self._input = None
+
+    async def _open_channel(self) -> ControlChannel:
+        """Connect. A channel that opens just as this task is cancelled is closed here.
+
+        ``_connection`` closes every channel it gets, and a cancellation can come between the
+        end of the connect and that handoff.
+        """
+        connecting = asyncio.ensure_future(self._connect())
+        try:
+            return await self._interruptible(connecting)
+        except asyncio.CancelledError:
+            if connecting.done() and not connecting.cancelled() and connecting.exception() is None:
+                with contextlib.suppress(Exception):
+                    await connecting.result().close()
+            raise
 
     def _begin_shutdown(self) -> None:
         if not self._closing:
