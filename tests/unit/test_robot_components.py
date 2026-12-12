@@ -326,6 +326,25 @@ def test_main_says_with_its_exit_code_that_the_motors_did_not_stop(
     assert cli.main(["--robot-id", ROBOT_ID]) == cli.EXIT_STOP_FAILED == 4
 
 
+@pytest.mark.parametrize("stop_failed", [False, True])
+def test_main_leaves_with_its_exit_code_when_stderr_takes_no_output(
+    monkeypatch: pytest.MonkeyPatch, stop_failed: bool
+) -> None:
+    # The interpreter's exit would wait for the queued log lines without end.
+    guard = Mock(snapshot=Mock(return_value=Mock(stop_failed=stop_failed)))
+    agent = Mock(run=AsyncMock(), close=AsyncMock(), guard=guard)
+    monkeypatch.setattr(cli, "RobotAgent", Mock(return_value=agent))
+    monkeypatch.setattr(cli, "setup_logging", Mock())
+    drain = Mock(return_value=False)
+    monkeypatch.setattr(cli, "drain", drain)
+    exits: list[int] = []
+    monkeypatch.setattr(os, "_exit", exits.append)
+    code = cli.EXIT_STOP_FAILED if stop_failed else cli.EXIT_OK
+    assert cli.main(["--robot-id", ROBOT_ID]) == code  # the stand in for os._exit returns
+    drain.assert_called_once_with(cli.LOG_DRAIN_TIMEOUT)
+    assert exits == [code]
+
+
 @pytest.mark.parametrize(("arguments", "code"), [(["--help"], 0), (["--no-such-flag"], 2)])
 def test_main_returns_what_the_argument_parser_decided(
     arguments: list[str], code: int, capsys: pytest.CaptureFixture[str]

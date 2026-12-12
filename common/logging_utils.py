@@ -7,7 +7,8 @@ INFO, which is how the brief's "print all data it receives" requirement is met i
 The Robot writes its log from a thread of its own (``BackgroundHandler``). Its motion guard
 logs while it holds the lock that the watchdog needs to stop the motors, and a write to a
 stderr that takes no output blocks: a terminal paused with Ctrl+S, a console window with a
-text selection, a pipe whose reader has stalled (docs/DESIGN.md section 7.3).
+text selection, a pipe whose reader has stalled (docs/DESIGN.md section 7.3). At exit the
+Robot waits a bounded time for the lines still queued (``drain``).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import atexit
 import logging
 import queue
 import sys
+import time
 from logging.handlers import QueueHandler, QueueListener
 from typing import TextIO
 
@@ -60,11 +62,14 @@ class BackgroundHandler(QueueHandler):
     only that thread, and at most ``backlog`` lines wait in memory. Later lines are dropped,
     and once the queue has room again a line says how many. ``close`` writes the lines still
     queued. It also runs at interpreter exit, so the last lines of a program reach the stream.
+    That wait has no end while the stream takes no output: ``drain`` gives a program the
+    choice to leave without them.
     """
 
     def __init__(self, stream: TextIO, backlog: int = BACKLOG) -> None:
         lines: queue.Queue[logging.LogRecord] = queue.Queue(backlog)
         super().__init__(lines)
+        self._lines = lines
         self._dropped = 0
         writer = logging.StreamHandler(stream)
         writer.setFormatter(_Formatted())
@@ -94,6 +99,15 @@ class BackgroundHandler(QueueHandler):
         )
         return self.prepare(note)
 
+    def drain(self, timeout: float) -> bool:
+        """Wait until every queued line is written, at most ``timeout`` seconds.
+
+        Return False if a line is still queued then.
+        """
+        done = self._lines.all_tasks_done
+        with done:
+            return done.wait_for(lambda: not self._lines.unfinished_tasks, timeout)
+
     def close(self) -> None:
         listener, self._listener = self._listener, None
         if listener is not None:
@@ -114,6 +128,19 @@ def setup_logging(level: str = "INFO", *, background: bool = False) -> None:
     )
     # The WebSocket library logs every frame at DEBUG. Keep it out of our DEBUG output.
     logging.getLogger("websockets").setLevel(logging.WARNING)
+
+
+def drain(timeout: float) -> bool:
+    """Wait until the root logger's background writers have written every queued line.
+
+    Return False if a line is still queued after ``timeout`` seconds: stderr takes no output.
+    """
+    deadline = time.monotonic() + timeout
+    return all(
+        handler.drain(max(0.0, deadline - time.monotonic()))
+        for handler in logging.getLogger().handlers
+        if isinstance(handler, BackgroundHandler)
+    )
 
 
 def entity_logger(role: str, label: str) -> logging.Logger:
