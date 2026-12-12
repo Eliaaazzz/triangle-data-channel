@@ -127,7 +127,7 @@ flowchart TB
 - `mesh.py`: `MeshSession`. Role based topic rules, message envelopes, status heartbeats, peer liveness and readiness. It is transport agnostic.
 - `participant.py`: `MeshParticipant`. The entity side of the session handshake. Robot, User and Player all reuse it.
 - `control.py`: the control channel (WebSocket or in memory) and request and response correlation.
-- `tasks.py`: `TaskSet`, `wait_for` and `Teardown`, the three shutdown rules of section 9.1.
+- `tasks.py`: `TaskSet`, `wait_for`, `Teardown` and `abandon`, the four shutdown rules of section 9.1.
 - `auth.py`, `config.py`, `errors.py`, `limits.py`, `logging_utils.py`, `text.py`, `signals.py`: small helpers. `limits.py` raises the limit on open files (section 9). `text.py` makes text from a peer safe for one log line. `signals.py` holds the Windows signal handling of section 9.3.
 
 ### 3.2 `cloud_service/`
@@ -152,7 +152,7 @@ flowchart TB
 
 ### 3.4 `user/`
 
-- `client.py`: `UserClient`, usable as a library: list robots, connect, disconnect.
+- `client.py`: `UserClient`, usable as a library: list robots, connect, disconnect. `start()` runs once. A second call raises `MeshError`, also while the first is still connecting, and a start whose connection could not be opened can be tried again.
 - `session.py`: `UserSession`. Holds the motion lease renewal, the confirmed stop and the link verification report.
 - `cli.py`: the operator terminal built on the client, interactive or scripted.
 - `config.py`: `UserConfig`, the client's flags and `MESH_*` variables.
@@ -233,7 +233,7 @@ sequenceDiagram
         U->>C: mesh_ready
         C->>R: session_active (the robot arms its motors)
         C->>P: session_active
-        C->>U: session_active
+        C->>U: session_active (the reply to connect_robot, sent last)
     end
     Note over R,U: From here on, topic data goes straight between the three members
 ```
@@ -255,9 +255,9 @@ ZeroMQ PUB sockets drop messages for subscribers that have not finished subscrib
 - Each node publishes a status heartbeat that includes `hears`, the list of peers it currently receives from.
 - A node is ready when it has heard both peers and both peers list it in `hears`. That covers all four directed links touching the node.
 - Heartbeats go out every `handshake_interval` (0.1 s) until the node is ready, then every `status_interval` (1 s).
-- Each node reports `mesh_ready`. The session becomes `ACTIVE` when all three have reported. Together that covers all six directed links.
+- Each node reports `mesh_ready`. Together the three reports cover all six directed links. The Cloud Service then sends `session_active` to the Robot and the Player, and the session becomes `ACTIVE` once both copies went out. The User's copy goes last, since it is the reply to `connect_robot`. If any of the three copies cannot be sent, the session closes with `setup_failed`, the User gets `PEER_SETUP_FAILED`, and the User can connect again at once.
 - A member that loses a peer after reporting `mesh_ready` and before `session_active` reports `session_failed`, and setup aborts.
-- After `session_active`, a `session_failed` report is logged and changes nothing. From then on each member watches its own links (section 6.5) and the Robot's safety rules apply (section 7). A `session_active` that crosses a member's `session_failed` on the wire still activates that member: the Cloud Service decides, and the member is in the state of a link that dropped right after activation.
+- Once the session is `ACTIVE`, a `session_failed` report is logged and changes nothing. From then on each member watches its own links (section 6.5) and the Robot's safety rules apply (section 7). A `session_active` that crosses a member's `session_failed` on the wire still activates that member: the Cloud Service decides, and the member is in the state of a link that dropped right after activation.
 - The Cloud Service counts a report only when the order of the handshake makes it possible: `session_ready` from a member that was sent an offer, `mesh_ready` from a member that reported its endpoint and was told the endpoints of both peers. Any other report about the current session is ignored with a warning, so no member can talk a session into `ACTIVE` early. A report about another session is stale and is dropped with a debug line.
 - If the mesh does not converge within `session_setup_timeout`, the session fails with `SESSION_SETUP_TIMEOUT` and names the members that did not report.
 
@@ -270,7 +270,7 @@ Phases:
 - Before `session_active`, the members publish only status. The Robot rejects motion commands.
 - At `session_active` the Robot arms and starts publishing sensor data. The User enables motion commands once it has seen an armed status from the Robot.
 
-The Player answers every sample, also one that arrives before its own copy of `session_active`. The Cloud Service sends the three copies at once, and the Robot publishes its first sample as soon as its copy arrives, so that sample can reach the Player first. A review proposed to drop such samples. That would drop the first sample of an honest Robot, and a Robot that publishes early gains nothing from the answer.
+The Player answers every sample, also one that arrives before its own copy of `session_active`. The Cloud Service sends the copies of the Robot and the Player at once, and the Robot publishes its first sample as soon as its copy arrives, so that sample can reach the Player first. A review proposed to drop such samples. That would drop the first sample of an honest Robot, and a Robot that publishes early gains nothing from the answer.
 
 ### 4.5 When the Player starts
 
@@ -331,10 +331,11 @@ Cloud to anyone:
 Rules:
 
 - The first message on a connection must be `register`, `hello` or `player_hello`, and must arrive within `auth_timeout`.
-- Every `connect_robot` gets exactly one terminal reply: `session_active` or `error`, both carrying its `req_id`. If setup fails after the User received its offer, the User first gets the `session_closed` push for that session and then the `error` reply.
+- Every `connect_robot` gets exactly one terminal reply: `session_active` or `error`, both carrying its `req_id`. If setup fails after the User received its offer, the User first gets the `session_closed` push for that session and then the `error` reply. There is one exception. When the User's own `session_active` cannot be sent within `member_send_timeout`, the session closes and the `error` follows. A WebSocket send that timed out has already written its frame, so that `session_active` can still arrive, late and first. The client then ends the session at `session_closed` and drops the `error`, since its request is already answered.
 - A member ignores `session_peers`, `session_active` and `session_closed` for any session other than its current one. A `session_offer` that arrives while it has a session is answered with `session_failed` ("member already has a session"), and the running session goes on.
 - An advertised endpoint must match `tcp://<host>:<port>` with a concrete host and a port from 1 to 65535. The Cloud Service rejects anything else, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback or link local address is accepted only when every member of the session has its control connection over loopback. Otherwise such an address would point a peer on another host at a port on its own host.
 - The Cloud Service never blocks a connection's reader on session setup. Setup runs as its own task.
+- One timeout covers a request of the User: the send and the wait for its reply. A request whose send is unfinished at the deadline may still reach the Cloud Service, so the User closes its control connection, and the Cloud Service ends the session of that connection whatever the request did.
 - `disconnect_robot` ends an active session that belongs to the calling connection. An unknown session and another user's session get the same answer, `SESSION_NOT_FOUND`. During setup the answer is `BAD_REQUEST`: a user cancels a setup by closing its connection.
 - A control message is at most 64 KiB and nests at most 32 levels deep. Client and server both enforce it on what they receive, and the Cloud Service also on what it sends: a robot list that would not fit is cut, and any other reply that would not fit becomes an `INTERNAL_ERROR` with the same `req_id`. The limit on the `req_id` keeps that error within 64 KiB: a request with a longer one is refused with `BAD_REQUEST` before it takes effect. The JSON parser's own depth limit follows the C stack: on Linux and macOS, Python 3.14 parses 20 000 levels, and on Windows it stops much earlier. The explicit limit gives every platform the same rule. The mesh applies the same depth limit to the header and the payload of a topic message.
 - Eight malformed messages in a row close the connection. A request with a malformed field, such as a robot id with a slash, counts as a malformed message.
@@ -467,6 +468,8 @@ stateDiagram-v2
 
 A motion command grants motion for `command_ttl` seconds (3 s in the demo). The User's client renews the lease by resending the command every `command_ttl / 3` while the operator wants motion. When renewals stop for any reason, the lease expires and the Robot stops.
 
+A renewal carries `"renewal": true`, and the Robot accepts one only while it runs the motion that the renewal names. The first command of a motion can be lost in an outage shorter than `peer_timeout`, which the Robot never notices. Its renewals would then reach the Robot once the link returns and start the motion long after the operator asked for it. The Robot rejects such a renewal with `not_running`, and the client ends the intent. The client sends the first command only after a recent status of the Robot says that it is armed and that it hears this operator. It waits up to `arm_wait_timeout` (2 s) for that status and then names what was missing.
+
 This is the same idea as the velocity command timeout on a mobile base. It bounds the damage of every failure on the command path: lost `stop`, frozen operator process, broken link, crashed client.
 
 `stop` needs no lease, no epoch and no arming. The Robot reads no other field of a stop payload, so nothing in the payload can cause a rejection. The one stop the Robot rejects is a stop its motor driver failed to carry out: it answers `command_rejected` with reason `driver_error`, keeps `state: moving` with `fault: stop_failed`, and keeps calling the driver. The client repeats `stop` every `stop_retry_interval` (0.2 s), for at most `stop_confirm_timeout` (3 s), until the Robot confirms one of these commands. A `drive` that comes meanwhile is a newer order, and no repeat goes out while its motion lasts: a late `stop` would end it. A stop already sent can still be confirmed. The confirmation is the Robot's `command_executed` event that carries the sequence number of a stop of this call, with `state: idle`. A plain `idle` status proves nothing: the Robot may have published it before the motion began, and a review found a stop that was confirmed that way while the robot was driving. Without a confirmation the CLI prints `STOP NOT CONFIRMED` together with the time the lease can still run.
@@ -544,13 +547,13 @@ Each of these stops the motors and increments the epoch:
 
 Worst case time to stop after the operator's commands stop arriving is `command_ttl` plus one watchdog tick (50 ms). The common cases are faster: a crashed operator process closes its WebSocket and the Cloud Service notifies the Robot at once, and a clean exit publishes `state: offline`.
 
-If the Robot to User direction fails while User to Robot still works, the operator is blind. The client marks the Robot lost after `peer_timeout`, stops renewing, and the lease expires.
+If the Robot to User direction fails while User to Robot still works, the operator is blind. The client marks the Robot lost after `peer_timeout`, stops renewing, and the lease expires. Any message keeps a peer alive in the mesh, and yet only a status says what the wheels do. The client therefore treats a Robot status older than `peer_timeout` as none, also while sensor data still arrives: it stops renewing, the CLI shows the Robot's state as unknown, and a new `drive` waits for a fresh status.
 
 ### 7.5 Command validation
 
-A command is `{"command": name, "speed"?: number, "epoch"?: int}`. Names: `forward`, `backward`, `left`, `right`, `stop`. `speed` is optional, defaults to the Robot's configured speed, and must be a number in (0, 1]. NaN, infinity and an integer too large for a float are refused like any other value outside the range. Anything else is rejected with a `command_rejected` event and the motors are left unchanged. The client ends the operator's intent when the Robot rejects one of its commands. The commands of an intent are numbered from its first command on, so the client knows them by number, also when the rejection comes back before the publish call of the command has returned.
+A command is `{"command": name, "speed"?: number, "epoch"?: int, "renewal"?: bool}`. Names: `forward`, `backward`, `left`, `right`, `stop`. `speed` is optional, defaults to the Robot's configured speed, and must be a number in (0, 1]. `renewal` must be `true` or `false` when present (section 7.1). NaN, infinity and an integer too large for a float are refused like any other value outside the range. Anything else is rejected with a `command_rejected` event and the motors are left unchanged. The client ends the operator's intent when the Robot rejects one of its commands. The commands of an intent are numbered from its first command on, so the client knows them by number, also when the rejection comes back before the publish call of the command has returned.
 
-The event names the reason: `invalid_command`, `invalid_speed`, `not_armed`, `missing_epoch`, `stale_epoch` or `driver_error`. A motion command without an epoch is refused, so a client that ignores the fencing protocol cannot move the robot.
+The event names the reason: `invalid_command`, `invalid_speed`, `not_armed`, `missing_epoch`, `stale_epoch`, `not_running` or `driver_error`. A motion command without an epoch is refused, so a client that ignores the fencing protocol cannot move the robot.
 
 ### 7.6 One forward command, end to end
 
@@ -570,7 +573,7 @@ sequenceDiagram
         participant D as driver
     end
     IN->>UL: the line "forward", via call_soon_threadsafe
-    Note over UL: drive() waits until the Robot reports armed,<br/>then copies the epoch from its latest status
+    Note over UL: drive() waits for a recent status that says the Robot is armed<br/>and hears the User, then copies the epoch from it
     UL->>RL: topic command, header, payload {"command": "forward", "epoch": 0}<br/>encrypted by CurveZMQ, carried by TCP
     Note over RL: MeshSession keeps the message only if the session matches,<br/>it came on the link to the User's endpoint,<br/>and the topic table lets the User publish command
     RL->>G: RobotAgent calls execute(command)
@@ -579,9 +582,9 @@ sequenceDiagram
     RL-->>UL: status with event command_executed and command_seq
     par renewals from the User
         loop every command_ttl / 3 (1 s) while the operator wants motion
-            UL->>RL: the same command
+            UL->>RL: the same command, with "renewal": true
             RL->>G: execute(command)
-            Note over G: same motion and speed: no driver call,<br/>the deadline moves to now + 3 s
+            Note over G: same motion and speed: no driver call,<br/>the deadline moves to now + 3 s.<br/>A renewal of a motion that does not run is rejected
         end
     and the watchdog
         loop every 50 ms
@@ -615,9 +618,9 @@ A session moves through four states. Setup failure and normal close end in the s
 stateDiagram-v2
     direction LR
     [*] --> SETUP: connect_robot accepted<br/>robot reserved
-    SETUP --> ACTIVE: all three members<br/>report mesh_ready
+    SETUP --> ACTIVE: all three members<br/>report mesh_ready,<br/>Robot and Player told
     SETUP --> CLOSING: setup_failed
-    ACTIVE --> CLOSING: user_requested<br/>user_disconnected<br/>robot_disconnected<br/>robot_heartbeat_timeout<br/>player_exited<br/>server_shutdown
+    ACTIVE --> CLOSING: user_requested<br/>user_disconnected<br/>robot_disconnected<br/>robot_heartbeat_timeout<br/>player_exited<br/>server_shutdown<br/>setup_failed, if the<br/>reply to the User fails
     CLOSING --> CLOSED
     CLOSED --> [*]
     SETUP: SETUP
@@ -649,7 +652,7 @@ Invariants in the Cloud Service:
 
 - A robot is reserved for a session synchronously, before the first `await` of setup. Two concurrent connects cannot both pass the busy check.
 - Cleanup for a closed connection only touches state that still belongs to that connection. A late disconnect of a replaced connection cannot remove the new registration.
-- Session teardown is idempotent and runs the same path for setup failure and normal close. `session_closed` goes to every member that received an offer, concurrently and with a send timeout, so a stalled member cannot delay the Robot's notification.
+- Session teardown is idempotent and runs the same path for setup failure and normal close. `session_closed` goes to every member that received an offer, concurrently and with a send timeout, so a stalled member cannot delay the Robot's notification. A member whose `session_closed` could not be sent loses its control connection: the Cloud Service cannot tell whether that member still holds the session, and every member ends its session when its control connection closes. The Robot then registers again. A connection that has joined a newer session in the meantime stays open.
 - Teardown does its bookkeeping before its first `await`: the session leaves the table, the robot's reservation is released and the capacity count is updated. Then the members are notified, then the Player is stopped in a tracked background task. A user that receives `session_closed` can connect again at once, and a Player that is still exiting keeps counting against `max_sessions`.
 - Every setup step has a timeout.
 - A session that fails does not wait for a slow Player launch. The launch is raced against the session's failure and cancelled when the failure wins. A Player that came up in the meantime is stopped, also when the setup is cancelled in the very turn of the loop in which the launch completed.
@@ -658,6 +661,7 @@ Invariants in the Cloud Service:
 - A Robot that has begun to shut down handles no further control message. An offer that arrives in that moment starts no session, and the shutdown does not wait for a Cloud Service that has stopped reading.
 - A cancelled setup still closes its session. On Python 3.10 Ctrl+C cancels every task at once (section 9.1), and the robot's reservation, the members and the Player must be released on that path too.
 - The heartbeat sweep expires robots concurrently and survives a failed pass. One stalled session cannot delay the others, and one error cannot end liveness checking.
+- The registry decides whether a robot is online by one rule, at the moment of each question: the record is marked online and its last heartbeat is at most `heartbeat_timeout` old. The robot list, `connect_robot` and the duplicate check of `register` therefore see a silent robot go offline at the same instant, also before the sweep runs. The sweep still does the cleanup: it marks the record offline, closes the connection and ends the session.
 
 ## 9. Resource management
 
@@ -670,11 +674,12 @@ Invariants in the Cloud Service:
 
 ### 9.1 Shutdown rules
 
-Three rules live in `common/tasks.py`. Each one exists because a test run or a review found the failure it prevents.
+Four rules live in `common/tasks.py`. Each one exists because a test run or a review found the failure it prevents.
 
 - **A cleanup runs once and to its end** (`Teardown`). Closing a node, a mesh session, a participant's session, a Player handle, a connection of the Cloud Service, the Cloud Service itself or the operator's client starts the cleanup in a task of its own. Every caller waits for that task with `asyncio.wait`, which leaves the task running when the caller is cancelled. A caller that is cancelled stops waiting, and the cleanup carries on. A later caller waits for the same run and returns when everything is released. A run that was cancelled before its first step released nothing, so every caller that was not cancelled itself starts a new one, and so does the next call: `asyncio.run` cancels every task left at its end, a cleanup task that has just been created among them. A run cancelled after its first step is not repeated, because part of it already happened. Sockets and threads are released in a `finally` block, so even a cancelled cleanup task lets go of them.
 - **A timeout never loses a cancellation** (`wait_for`). Before Python 3.12, `asyncio.wait_for` returns normally when its caller is cancelled in the same loop iteration in which the awaited future completes. A loop around such a call then runs forever, and whoever awaits that task hangs. On those versions every timeout in this project goes through a wrapper built on `asyncio.wait`.
 - **A lost cancellation is visible** (`TaskSet.close`). A task that still runs 5 s after its cancellation is named in the log and cancelled again. A library that swallows one cancellation can delay a shutdown by 5 s. It cannot hang it silently.
+- **A future that nothing awaits leaves no unread failure** (`abandon`). A request whose send timed out and a start that gave up on its welcome leave a future that nobody awaits, and the close that follows can fail it. They cancel that future or read the failure it holds, so asyncio does not log it as never retrieved.
 
 Ctrl+C differs between Python versions. From 3.11 on, the first Ctrl+C cancels only the main task, and cleanup runs in order. On 3.10, `asyncio.run` cancels every task at once. Code that waits for another task's cleanup is itself cancelled at that moment. This is why cleanups are shielded and why a cancelled session setup closes its own session (section 8).
 
@@ -710,10 +715,10 @@ stateDiagram-v2
 
 - Each Player holds a lifeline: its stdin is a pipe from the Cloud Service that carries no data. When the pipe closes, the Player shuts down, and a thread forces the exit if the event loop does not finish in time. Closing the pipe is also the graceful stop signal, which works the same on Windows and Linux. `terminate` and `kill` follow after timeouts. A Player that is still alive when the stop sequence ends for any reason, a cancellation included, is killed.
 - A stop request wins inside the Player: it ends a connect that is still under way without a `player_hello`, and it is handled before a control message that is ready at the same moment. A control connection that opened and is no longer needed is closed on every path, a cancellation included.
-- The lifeline watcher is a daemon thread that reads the raw descriptor with `os.read`. At end of file it wakes the event loop, waits 2 s and then calls `os._exit(70)`. The operating system closes the pipe when the Cloud Service dies in any way, including `kill -9`, so the Player needs no polling of its parent.
+- The lifeline watcher is a daemon thread that reads the raw descriptor with `os.read`. At end of file it wakes the event loop, waits 2 s, gives its last log line at most 0.1 s, and then calls `os._exit(70)`. The operating system closes the pipe when the Cloud Service dies in any way, including `kill -9`, so the Player needs no polling of its parent.
 - The Player ignores SIGINT and, on Windows, Ctrl+Break. Ctrl+C in the Cloud Service terminal reaches every process of the terminal, and the Player must leave through the orderly path that the Cloud Service drives.
 - Player exit codes: 0 clean, 2 bad configuration, 3 control connection lost, 4 rejected by the Cloud Service, 70 forced exit.
-- The Player inherits the Cloud Service's stdout and stderr, so there is no log pipe to drain and no way for logging to block the Player.
+- The Player inherits the Cloud Service's stdout and stderr, so it has no log pipe of its own to drain. A write to that stderr still blocks while the stderr takes no output. The lifeline watcher therefore asks the runtime to stop and starts its 2 s clock before it logs, and it writes its two lines from threads of their own. Once the Cloud Service is gone, a stalled stderr can delay the Player's orderly shutdown, and the forced exit still comes on time.
 - Of the Cloud Service's `MESH_*` variables only the Player's own settings reach a Player (section 10).
 
 ### 9.3 Windows
