@@ -29,8 +29,9 @@ def advertised_host(bind_host: str, advertise_host: str | None) -> str:
     The sockets have IPv6 off, so an IPv6 bind address can never be bound. A wildcard bind
     address needs an explicit advertise host. Any other bind address must pass the endpoint
     rule, also when peers dial an advertised host in its place: the socket binds it at every
-    session. The advertised host must pass the endpoint rule that the cloud service and every
-    peer apply.
+    session. It then never goes on the wire, so it may end in the dot of an absolute name, as
+    "localhost." does. The advertised host must pass the endpoint rule that the cloud service
+    and every peer apply.
     """
     if ":" in bind_host and bind_host not in WILDCARD_HOSTS:
         raise ConfigError(
@@ -43,7 +44,7 @@ def advertised_host(bind_host: str, advertise_host: str | None) -> str:
                 f"bind host {bind_host!r} is a wildcard address: "
                 "set the advertise host to an address peers can reach"
             )
-    elif advertise_host and not _passes_endpoint_rule(bind_host):
+    elif advertise_host and not _passes_endpoint_rule(bind_host.removesuffix(".")):
         raise ConfigError(
             f"bind host {bind_host!r} is no address a socket can bind: "
             "use a host name or an IPv4 address"

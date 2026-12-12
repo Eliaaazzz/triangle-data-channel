@@ -16,6 +16,7 @@ import zmq.asyncio
 
 from common import event_loop
 from common.errors import ConfigError, ProtocolError
+from common.hosts import advertised_host
 from common.pubsub import zmq_node
 from common.pubsub.base import PubSubNode, Transport
 from common.pubsub.zmq_node import ZmqOptions, ZmqTransport
@@ -322,6 +323,11 @@ def test_a_bind_host_no_socket_can_bind_is_refused_at_startup_with_an_advertise_
     # Peers dial the advertised host, and the socket binds this one at every session.
     with pytest.raises(ConfigError, match="no address a socket can bind"):
         ZmqTransport(ZmqOptions(bind_host=bind_host, advertise_host="robot.example"))
+
+
+def test_a_bind_host_may_end_in_the_dot_of_an_absolute_name_with_an_advertise_host() -> None:
+    # It never goes on the wire, and libzmq binds "localhost." as it binds "localhost".
+    assert advertised_host("localhost.", "127.0.0.1") == "127.0.0.1"
 
 
 async def test_triangle_over_real_sockets_with_curve() -> None:
