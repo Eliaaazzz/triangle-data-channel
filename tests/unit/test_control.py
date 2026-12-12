@@ -25,10 +25,15 @@ from common.protocol import (
     SessionActive,
     SessionClosed,
 )
-from tests.helpers import eventually
+from tests.helpers import UnreadFailures, eventually
+from tests.system import StallingChannel
 
 # The bound of a wait that the test expects to finish. A slow CI machine needs the margin.
 WAIT = 5.0
+# The timeout of a request, and how long its send is held back. The send ends a second before
+# the deadline, which leaves room for a busy machine.
+BUDGET = 1.5
+SLOW_SEND = 0.5
 
 
 async def test_messages_cross_the_pair_through_the_codec() -> None:
@@ -162,6 +167,71 @@ async def test_request_times_out_and_a_late_reply_is_harmless() -> None:
     await eventually(lambda: len(cloud.pushes) == 1)
     assert cloud.client._pending == {}
     await cloud.client.close()
+
+
+async def test_a_send_blocked_past_the_deadline_ends_the_request_and_closes_the_channel() -> None:
+    channel, server = StallingChannel.pair()
+    channel.hold_on = ListRobots  # the send never finishes, as on a full write buffer
+    client = ControlClient(channel)
+    client.start()
+    request = asyncio.create_task(client.request(ListRobots, timeout=0.05))
+    done, _ = await asyncio.wait({request}, timeout=WAIT)
+    assert done, "the request waited for its send past the deadline"
+    with pytest.raises(asyncio.TimeoutError):
+        request.result()
+    assert channel.abandoned == 1
+    assert client._pending == {}
+    # The request can still go out later. A closed connection makes its outcome known.
+    assert client.is_closed
+    assert server.closed
+
+
+async def test_a_slow_send_leaves_the_reply_only_the_rest_of_the_timeout() -> None:
+    channel, server = StallingChannel.pair()
+    channel.hold_on = ListRobots
+    client = ControlClient(channel)
+    client.start()
+    request = asyncio.create_task(client.request(ListRobots, timeout=BUDGET))
+    await asyncio.wait_for(channel.holding.wait(), WAIT)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + BUDGET  # the request began earlier, so its deadline is no later
+    await asyncio.sleep(SLOW_SEND)
+    channel.release.set()
+    sent = await asyncio.wait_for(server.receive(), WAIT)
+    # The reply comes after the deadline, though less than a whole timeout after the send.
+    await asyncio.sleep(deadline + SLOW_SEND / 2 - loop.time())
+    await server.send(RobotList(req_id=sent.req_id))
+    done, _ = await asyncio.wait({request}, timeout=WAIT)
+    assert done
+    with pytest.raises(asyncio.TimeoutError):
+        request.result()
+    assert not client.is_closed  # the send finished, so the connection stays
+    await client.close()
+
+
+async def test_a_close_during_a_send_leaves_no_failure_that_nobody_reads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unread = UnreadFailures(caplog)
+    channel, _server = StallingChannel.pair()
+    channel.hold_on = ListRobots
+    client = ControlClient(channel)
+    client.start()
+    # The first send times out, and its request closes the client. The close fails the
+    # future of the second request, whose send has not finished.
+    first = asyncio.create_task(client.request(ListRobots, timeout=0.05))
+    second = asyncio.create_task(client.request(ListRobots, timeout=WAIT))
+    await asyncio.wait({first}, timeout=WAIT)
+    assert first.done(), "the first request waited for its send past the deadline"
+    with pytest.raises(asyncio.TimeoutError):
+        first.result()  # it ended once its close was complete
+    channel.release.set()  # the second send goes on and finds the channel closed
+    await asyncio.wait({second}, timeout=WAIT)
+    assert second.done(), "the second request outlived the close"
+    with pytest.raises(ChannelClosed):
+        second.result()
+    del first, second  # their errors refer to the frames that hold the futures
+    assert await unread.collected() == []
 
 
 async def test_pending_requests_fail_when_the_channel_closes() -> None:

@@ -44,7 +44,7 @@ from common.config import (
     resolve_environment,
 )
 from common.errors import ConfigError
-from common.pubsub.hosts import advertised_host
+from common.hosts import advertised_host
 
 # The loopback address that reaches a listener on a wildcard address. asyncio sets IPV6_V6ONLY
 # on an IPv6 listener, so one on "::" takes IPv6 clients only. "" listens on both families.
@@ -205,10 +205,15 @@ class CloudConfig:
         players = _OPEN_FILES_PER_PLAYER * self.max_sessions
         return _OPEN_FILES_BASE + connections + players
 
+    @property
+    def local_host(self) -> str:
+        """Host that reaches the control plane from this machine."""
+        return _LOOPBACK_OF_WILDCARD.get(self.host, self.host)
+
     def local_url(self, port: int) -> str:
         """URL that reaches the control plane on ``port`` from this machine."""
         scheme = "wss" if self.tls_enabled else "ws"
-        host = _LOOPBACK_OF_WILDCARD.get(self.host, self.host)
+        host = self.local_host
         if ":" in host:  # an IPv6 literal needs brackets inside a URL
             host = f"[{host}]"
         return f"{scheme}://{host}:{port}"
@@ -366,5 +371,6 @@ def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
     group.add_argument(
         "--player-cloud-url",
         default=FromEnv("PLAYER_CLOUD_URL", CLOUD_URL),
-        help="URL Players use to dial back to this server, default: this server on loopback",
+        help="URL Players use to dial back to this server, default: the --host address, "
+        "or loopback for a wildcard host",
     )

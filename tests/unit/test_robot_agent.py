@@ -639,6 +639,16 @@ async def test_control_loss_stops_motors_before_reconnecting(rig: Rig) -> None:
     assert rig.agent.session is None
 
 
+async def test_a_robot_that_shuts_down_disarms_before_it_leaves_the_session(rig: Rig) -> None:
+    session = await rig.session()
+    await move(rig, session)
+    await rig.agent.close()
+    stopped = await event(session, t.EVENT_SAFETY_STOP, reason=t.STOP_SHUTDOWN)
+    assert stopped["armed"] is False
+    assert stopped["state"] == t.STATE_IDLE
+    assert not rig.agent.guard.snapshot().armed
+
+
 async def test_heartbeat_loss_disarms_the_guard_while_the_dead_link_is_still_closing() -> None:
     gate = asyncio.Event()
     async with running(close_gate=gate) as rig:
@@ -762,6 +772,48 @@ async def test_concurrent_close_stops_motion_and_releases_agent_resources(rig: R
             for p in session.inbox[Role.USER].payloads(Topic.STATUS, Role.ROBOT)
         )
     )
+
+
+async def test_a_channel_that_opens_as_the_run_is_cancelled_is_closed() -> None:
+    # A caller cancels run() after the connect is done and before run() takes the channel.
+    harness = MemberHarness(Role.ROBOT)
+
+    async def connect() -> ControlChannel:
+        channel = await harness.connect()
+        asyncio.get_running_loop().call_soon(run.cancel)  # comes before run() resumes
+        return channel
+
+    agent = RobotAgent(RobotConfig(ROBOT_ID), transport=harness.transport, connect=connect)
+    run = asyncio.create_task(agent.run())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        cloud = await harness.accept()
+        await asyncio.wait_for(cloud.closed.wait(), WAIT)  # the cloud service sees it close
+    finally:
+        await agent.close()
+        await harness.close()
+
+
+async def test_close_cancels_a_connect_that_hangs_and_ends_the_run() -> None:
+    harness = MemberHarness(Role.ROBOT)
+    connecting = asyncio.Event()
+    never: asyncio.Future[ControlChannel] = asyncio.get_running_loop().create_future()
+
+    async def connect() -> ControlChannel:
+        connecting.set()
+        return await never
+
+    agent = RobotAgent(RobotConfig(ROBOT_ID), transport=harness.transport, connect=connect)
+    run = asyncio.create_task(agent.run())
+    try:
+        await asyncio.wait_for(connecting.wait(), WAIT)
+        await asyncio.wait_for(agent.close(), WAIT)
+        await asyncio.wait_for(run, WAIT)  # run() ends without an error
+        assert never.cancelled()
+    finally:
+        await agent.close()
+        await harness.close()
 
 
 async def test_close_before_run_is_idempotent() -> None:

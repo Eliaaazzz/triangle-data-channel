@@ -14,17 +14,27 @@ from collections.abc import AsyncIterator
 import pytest
 
 from common import teleop
+from common.control import Connector, ControlChannel
 from common.errors import CloudError, ErrorCode
+from common.protocol import SessionActive, SessionClosed
+from common.topics import Role
 from robot.agent import RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
 from tests.helpers import ROBOT_ID, eventually
-from tests.system import InProcessCloud
+from tests.system import InProcessCloud, StallingChannel, fast_cloud_config
 from user.client import UserClient
 from user.config import UserConfig
-from user.session import SessionNotReady
+from user.session import (
+    CANCEL_COMMAND_REJECTED,
+    EVENT_MOTION_CANCELLED,
+    SessionEvent,
+    SessionNotReady,
+)
 
 WAIT = 3.0
+# How long the cloud service waits for a send that a test holds back, before it gives up.
+EXPIRES = 0.3
 
 
 class Deployment:
@@ -37,7 +47,9 @@ class Deployment:
         self.users: list[UserClient] = []
         self._runs: list[asyncio.Task[None]] = []
 
-    async def robot(self, robot_id: str = ROBOT_ID) -> RobotAgent:
+    async def robot(
+        self, robot_id: str = ROBOT_ID, *, connect: Connector | None = None
+    ) -> RobotAgent:
         config = RobotConfig(
             robot_id,
             sensor_interval=0.05,
@@ -48,7 +60,7 @@ class Deployment:
         agent = RobotAgent(
             config,
             transport=self.cloud.network.transport(),
-            connect=self.cloud.connect,
+            connect=connect or self.cloud.connect,
             driver=driver,
         )
         self.robots[robot_id], self.drivers[robot_id] = agent, driver
@@ -85,6 +97,32 @@ async def deployment() -> AsyncIterator[Deployment]:
             yield deployment
         finally:
             await deployment.close()
+
+
+@pytest.fixture
+async def impatient() -> AsyncIterator[Deployment]:
+    """A deployment whose cloud service gives up on a send to a member after ``EXPIRES``."""
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES)) as cloud:
+        deployment = Deployment(cloud)
+        try:
+            yield deployment
+        finally:
+            await deployment.close()
+
+
+def stalling_links(cloud: InProcessCloud, links: list[StallingChannel]) -> Connector:
+    """A connector to ``cloud`` that adds the cloud's end of each new link to ``links``.
+
+    The test holds back a type of message on a link by setting ``hold_on`` on that end.
+    """
+
+    async def connect() -> ControlChannel:
+        client, server_end = StallingChannel.pair("client", "cloud")
+        links.append(server_end)
+        cloud.serve(server_end)
+        return client
+
+    return connect
 
 
 def last(driver: FakeJetBot) -> str | None:
@@ -291,3 +329,77 @@ async def test_cloud_shutdown_stops_players_and_leaves_robots_safe(
     assert await asyncio.wait_for(session.wait_closed(), WAIT) == "server_shutdown"
     await eventually(lambda: last(driver) == teleop.STOP, what="motors stopped")
     assert not agent.guard.snapshot().armed
+
+
+async def test_the_renewals_of_a_lost_command_start_no_motion_once_the_link_returns() -> None:
+    # The outage is much shorter than the peer timeout, so the robot never notices it and
+    # keeps its epoch. Only the renewal flag tells it that the motion never started.
+    async with InProcessCloud(fast_cloud_config(command_ttl=0.3)) as cloud:
+        deployment = Deployment(cloud)
+        try:
+            await deployment.robot()
+            user = await deployment.user()
+            session = await user.connect_robot(ROBOT_ID)
+            await eventually(lambda: all(session.links().values()), what="all six links")
+            events: list[SessionEvent] = []
+            session.add_listener(events.append)
+            members = cloud.server.sessions.get(session.session_id).members
+            path = (members[Role.USER].endpoint, members[Role.ROBOT].endpoint)
+
+            cloud.network.block(*path)
+            await session.drive(teleop.FORWARD)  # it goes out, and it is lost
+            await asyncio.sleep(0.25)  # the renewals of two intervals are lost as well
+            cloud.network.unblock(*path)
+
+            await eventually(lambda: session.intent is None, what="the refusal of a renewal")
+            cancelled = [(e.reason, e.detail) for e in events if e.kind == EVENT_MOTION_CANCELLED]
+            assert cancelled == [(CANCEL_COMMAND_REJECTED, teleop.REJECT_NOT_RUNNING)]
+            history = deployment.drivers[ROBOT_ID].history
+            assert all(call[0] != teleop.FORWARD for call in history)
+        finally:
+            await deployment.close()
+
+
+async def test_a_connect_fails_when_the_robot_is_not_told_it_is_active_and_a_retry_works(
+    impatient: Deployment,
+) -> None:
+    cloud = impatient.cloud
+    links: list[StallingChannel] = []
+    agent = await impatient.robot(connect=stalling_links(cloud, links))
+    user = await impatient.user()
+    links[0].hold_on = SessionActive
+    with pytest.raises(CloudError) as error:
+        await user.connect_robot(ROBOT_ID)
+    assert error.value.code == ErrorCode.PEER_SETUP_FAILED.value
+
+    # The robot was told that the session closed, so it takes the next one on the same link.
+    links[0].hold_on = None
+    session = await user.connect_robot(ROBOT_ID)
+    assert session.active
+    await eventually(lambda: agent.guard.snapshot().armed, what="robot armed")
+    assert len(links) == 1
+    await eventually(lambda: cloud.launcher.running == 1, what="only the new player runs")
+
+
+async def test_a_robot_that_misses_session_closed_registers_again_and_can_be_connected(
+    impatient: Deployment,
+) -> None:
+    cloud = impatient.cloud
+    links: list[StallingChannel] = []
+    agent = await impatient.robot(connect=stalling_links(cloud, links))
+    user = await impatient.user()
+    await user.connect_robot(ROBOT_ID)
+    links[0].hold_on = SessionClosed
+    assert await user.disconnect()
+
+    # The cloud service closes the link that missed the notice. The robot leaves the old
+    # session, releases its mesh node and registers again on a new link.
+    await eventually(lambda: len(links) == 2 and agent.registered, what="registered again")
+    assert links[0].closed
+    await eventually(lambda: cloud.network.node_count == 0, what="every mesh node released")
+    await eventually(lambda: cloud.launcher.running == 0, what="the old player stopped")
+
+    session = await user.connect_robot(ROBOT_ID)
+    assert session.active
+    assert cloud.network.node_count == 3
+    assert (cloud.launcher.running, len(cloud.launcher.handles)) == (1, 2)

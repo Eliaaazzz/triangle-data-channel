@@ -28,7 +28,7 @@ from common.errors import (
     ProtocolError,
 )
 from common.protocol import MAX_MESSAGE_BYTES, Error, Message, decode
-from common.tasks import wait_for
+from common.tasks import abandon, wait_for
 
 DEFAULT_OPEN_TIMEOUT = 5.0
 DEFAULT_PING_INTERVAL = 5.0
@@ -302,19 +302,35 @@ class ControlClient:
     async def request(self, factory: RequestFactory, *, timeout: float) -> Message:
         """Send ``factory(req_id)`` and wait for the reply that carries the same ``req_id``.
 
-        Raise ``CloudError`` if the reply is an ``error``, ``ChannelClosed`` if the channel
-        closes first, ``asyncio.TimeoutError`` if nothing arrives in time.
+        ``timeout`` bounds the send and the wait for the reply together. Raise ``CloudError``
+        if the reply is an ``error``, ``ChannelClosed`` if the channel closes first,
+        ``asyncio.TimeoutError`` if nothing arrives in time.
+
+        A send that is still unfinished at the deadline can deliver the request later, and
+        then nobody knows whether the cloud service acts on it. So the client closes the
+        channel before it raises, which adds the time the channel takes to close. The cloud
+        service ends the session of a closed connection, whatever the request did, and the
+        owner of the client handles a lost connection.
         """
         if self.is_closed:
             raise ChannelClosed("control channel is closed")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         req_id = str(next(self._ids))
-        future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[Message] = loop.create_future()
         self._pending[req_id] = future
         try:
-            await self._channel.send(factory(req_id))
-            reply = await wait_for(future, timeout)
+            try:
+                await wait_for(self._channel.send(factory(req_id)), timeout)
+            except asyncio.TimeoutError:
+                await self.close()
+                raise
+            reply = await wait_for(future, deadline - loop.time())
         finally:
             self._pending.pop(req_id, None)
+            # A close or a lost channel fails every pending future, also the future of a
+            # request whose send has not finished, and nothing awaits that one.
+            abandon(future)
         if isinstance(reply, Error):
             raise CloudError(reply.code, reply.message)
         return reply

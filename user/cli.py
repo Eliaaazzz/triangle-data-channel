@@ -237,9 +237,9 @@ class CommandInterpreter:
             self._console.write(f"Drive error: {exc}")
             return
         if speed is not None:
-            self._console.write(f"Driving {name} (speed {speed}).")
+            self._console.write(f"Sent {name} (speed {speed}).")
         else:
-            self._console.write(f"Driving {name}.")
+            self._console.write(f"Sent {name}.")
 
     async def _run_stop(self, arg: str) -> None:
         if arg:
@@ -391,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for ``python -m user``."""
     # The help of each command ends with the settings that exist only as variables.
     epilog = environment_help(ENVIRONMENT_ONLY)
+    # connect has a flag for the heartbeat setting: --quiet.
+    quiet = f"{ENV_PREFIX}QUIET_HEARTBEATS"
+    connect_epilog = environment_help(
+        {name: text for name, text in ENVIRONMENT_ONLY.items() if name != quiet}
+    )
     raw = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="python -m user",
@@ -408,7 +413,10 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument("--json", action="store_true", help="Print the robot list as JSON.")
 
     connect_parser = subparsers.add_parser(
-        "connect", help="Connect to one robot session.", epilog=epilog, formatter_class=raw
+        "connect",
+        help="Connect to one robot session.",
+        epilog=connect_epilog,
+        formatter_class=raw,
     )
     add_user_arguments(connect_parser, suppress_defaults=True)
     connect_parser.add_argument("robot_id", help="Target robot identifier.")
@@ -612,20 +620,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG_ERROR
     setup_logging(args.log_level)
     interrupt_on_break()
-    try:
-        transport = ZmqTransport.for_hosts(args.bind_host, args.advertise_host)
-        connect = websocket_connector(args.cloud_url, tls_ca=args.tls_ca)
-    except ConfigError as exc:
-        console.write(f"Configuration error: {exc}")
-        return EXIT_CONFIG_ERROR
     outcome = Outcome()
     try:
-        return event_loop.run(
-            run(args, transport=transport, connect=connect, console=console, outcome=outcome)
-        )
+        return event_loop.run(_start(args, console=console, outcome=outcome))
     except KeyboardInterrupt:
         # The robot's program gives the same rule: a stop in doubt outranks the interrupt.
         if outcome.stop_unconfirmed:
             console.write(f"{STOP_UNCONFIRMED} Its motion lease ends by itself.")
             return EXIT_STOP_UNCONFIRMED
         return EXIT_INTERRUPTED
+
+
+async def _start(args: argparse.Namespace, *, console: Console, outcome: Outcome) -> int:
+    """Wire the transports on the running loop and run the command.
+
+    On Windows the ZeroMQ transport checks the event loop it will run on. Before the loop
+    runs, it could only assume asyncio's default, which needs the ``tornado`` package.
+    """
+    try:
+        transport = ZmqTransport.for_hosts(args.bind_host, args.advertise_host)
+        connect = websocket_connector(args.cloud_url, tls_ca=args.tls_ca)
+    except ConfigError as exc:
+        console.write(f"Configuration error: {exc}")
+        return EXIT_CONFIG_ERROR
+    return await run(args, transport=transport, connect=connect, console=console, outcome=outcome)

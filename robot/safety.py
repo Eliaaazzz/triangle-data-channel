@@ -253,6 +253,19 @@ class MotionGuard:
             raise CommandRejected(teleop.REJECT_STALE_EPOCH, f"current epoch is {self._epoch}")
         if self._pending_stop:
             raise CommandRejected(teleop.REJECT_DRIVER_ERROR, "driver stop is pending")
+        if command.renewal and not self._runs(command):
+            # The first command of this motion never arrived, or its motion has ended. A late
+            # resend would start it long after the operator asked for it.
+            raise CommandRejected(
+                teleop.REJECT_NOT_RUNNING, "a renewal extends a running motion and starts none"
+            )
+
+    def _speed_of(self, command: Command) -> float:
+        return self._default_speed if command.speed is None else command.speed
+
+    def _runs(self, command: Command) -> bool:
+        """True while the wheels run the motion that ``command`` names."""
+        return self._command == command.name and self._speed == self._speed_of(command)
 
     def execute(self, command: Command) -> CommandResult:
         """Run one validated command on the motors, or raise ``CommandRejected``."""
@@ -268,8 +281,15 @@ class MotionGuard:
                     result = CommandResult(teleop.STOP, 0.0, self._epoch, False)
                 else:
                     # A late renewal can arrive between the deadline and the next watchdog tick.
+                    # It stops the motors as the tick would, and the stop fences the epoch the
+                    # command was sent under. A command that names the new epoch was not sent in
+                    # answer to any status, so nothing that arrives here may move the motors.
                     if self._expired():
                         event = self._safety_stop_locked(teleop.STOP_LEASE_EXPIRED)
+                        raise CommandRejected(
+                            teleop.REJECT_STALE_EPOCH,
+                            f"the lease had ended, epoch is {self._epoch}",
+                        )
                     self._validate_motion(command)
                     try:
                         result = self._move_locked(command)
@@ -293,8 +313,8 @@ class MotionGuard:
                 self._notify(event)
 
     def _move_locked(self, command: Command) -> CommandResult:
-        speed = self._default_speed if command.speed is None else command.speed
-        renewed = self._command == command.name and self._speed == speed
+        speed = self._speed_of(command)
+        renewed = self._runs(command)
         deadline = self._clock() + self._ttl
         # Recorded before the call: a driver call that raises may have started the wheels.
         self._command, self._speed = command.name, speed

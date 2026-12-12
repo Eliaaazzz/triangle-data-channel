@@ -1,5 +1,5 @@
-"""``common.tasks``: task ownership, the timeout that never loses a cancellation, and the
-cleanup that a cancellation cannot interrupt."""
+"""``common.tasks``: task ownership, the timeout that never loses a cancellation, the cleanup
+that a cancellation cannot interrupt, and the future that nothing awaits any more."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ from typing import Any
 import pytest
 
 from common import tasks
-from common.tasks import TaskSet, Teardown, wait_for
+from common.tasks import TaskSet, Teardown, abandon, wait_for
+from tests.helpers import UnreadFailures
 
 pytestmark = pytest.mark.unit
 
@@ -128,6 +129,23 @@ async def test_cancelling_the_caller_cancels_the_awaitable(bounded: WaitFor) -> 
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cancelled.is_set()
+
+
+async def test_an_abandoned_future_is_cancelled_or_leaves_no_failure_unread(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unread = UnreadFailures(caplog)
+    loop = asyncio.get_running_loop()
+    pending, failed, answered = loop.create_future(), loop.create_future(), loop.create_future()
+    failed.set_exception(ValueError("nobody awaits this"))
+    answered.set_result(42)
+    abandon(pending)
+    abandon(failed)
+    abandon(answered)
+    assert pending.cancelled()  # nothing can fail it later
+    assert answered.result() == 42
+    del pending, failed, answered
+    assert await unread.collected() == []
 
 
 async def test_a_task_set_cancels_and_awaits_its_tasks() -> None:

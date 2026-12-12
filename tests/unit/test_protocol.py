@@ -127,6 +127,18 @@ def test_malformed_messages_are_rejected(raw: str | bytes) -> None:
         decode(raw)
 
 
+@pytest.mark.parametrize("type_name", ["list_robots", "error"])
+def test_a_req_id_has_at_most_its_limit_of_characters(type_name: str) -> None:
+    def raw(req_id: str) -> str:
+        fields = {"code": "BAD_REQUEST", "message": "m"} if type_name == "error" else {}
+        return json.dumps({"type": type_name, "req_id": req_id, **fields})
+
+    longest = "r" * protocol.MAX_REQ_ID_CHARS
+    assert getattr(decode(raw(longest)), "req_id", None) == longest
+    with pytest.raises(ProtocolError, match=f"{type_name}.req_id"):
+        decode(raw(longest + "r"))
+
+
 # Text a hostile peer chooses: a forged log line, a terminal escape, and a great length.
 FORGED = "evil\n00:00:00 INFO [cloud] robot x registered\x1b[2J" + "k" * 5000
 # Room for an error message around the one quoted name, and no more.

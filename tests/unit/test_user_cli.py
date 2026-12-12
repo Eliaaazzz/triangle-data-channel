@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from common.errors import ErrorCode
+from common.errors import ConfigError, ErrorCode
 from common.protocol import (
     ConnectRobot,
     Disconnected,
@@ -26,6 +26,7 @@ from common.protocol import (
     SessionClosed,
     Welcome,
 )
+from common.pubsub.zmq_node import ZmqTransport
 from common.teleop import (
     EVENT_COMMAND_EXECUTED,
     EVENT_COMMAND_REJECTED,
@@ -250,9 +251,9 @@ async def test_drive_commands_report_the_requested_motion(
 ) -> None:
     interp, console = interpreter_env.interp, interpreter_env.console
     assert await interp.execute("forward") is True
-    assert "Driving forward." in console.lines[-1]
+    assert "Sent forward." in console.lines[-1]
     assert await interp.execute("left 0.4") is True
-    assert "Driving left (speed 0.4)." in console.lines[-1]
+    assert "Sent left (speed 0.4)." in console.lines[-1]
     assert await interp.execute("backward 0.5") is True
     assert await interp.execute("right") is True
 
@@ -554,9 +555,52 @@ async def test_stdin_line_source_reads_from_stream_and_stops_on_eof() -> None:
     assert collected == ["help", "say hi"]
 
 
+async def test_input_stays_pending_while_more_lines_wait_in_the_queue() -> None:
+    # The reader thread has queued both lines and the end of the input before the first is
+    # read. The test does not depend on how the threads happen to interleave.
+    source = _StdinLineSource(io.StringIO("status\nquit\n"))
+    lines = source.lines()
+    try:
+        await eventually(lambda: source._queue.qsize() == 3, what="two lines and the end")
+        assert await lines.__anext__() == "status\n"
+        assert source._pending.is_set()  # a line still waits
+        assert await lines.__anext__() == "quit\n"
+        with pytest.raises(StopAsyncIteration):
+            await lines.__anext__()
+        assert not source._pending.is_set()
+    finally:
+        source.close()
+        await lines.aclose()
+
+
 def test_main_returns_config_error_on_bad_usage() -> None:
     assert main(["--unknown-flag"]) == EXIT_CONFIG_ERROR
     assert main(["--bind-host", "0.0.0.0", "list"]) == EXIT_CONFIG_ERROR
+
+
+def test_connect_help_names_the_heartbeat_variable_only_at_its_flag(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["connect", "--help"]) == 0
+    assert capsys.readouterr().out.count("QUIET_HEARTBEATS") == 1  # at --quiet
+    # list has no flag for it.
+    assert main(["list", "--help"]) == 0
+    assert "QUIET_HEARTBEATS" in capsys.readouterr().out.split("environment only")[1]
+
+
+def test_main_builds_the_zeromq_transport_on_the_loop_it_runs_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On Windows the transport checks that loop. Before it runs, only a guess is possible.
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def for_hosts(bind_host: str, advertise_host: str | None = None) -> ZmqTransport:
+        loops.append(asyncio.get_running_loop())
+        raise ConfigError("the test ends the run here")
+
+    monkeypatch.setattr(ZmqTransport, "for_hosts", staticmethod(for_hosts))
+    assert main(["list"]) == EXIT_CONFIG_ERROR
+    assert len(loops) == 1
 
 
 async def test_run_connect_script_without_quit_still_exits_cleanly() -> None:

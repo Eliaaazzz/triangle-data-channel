@@ -86,6 +86,22 @@ async def test_an_invalid_robot_id_is_cut_short_in_the_log_and_the_reply(
     assert_one_short_line(line)
 
 
+async def test_a_version_of_thousands_of_digits_is_cut_short_in_the_log_and_the_reply(
+    cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
+) -> None:
+    peer = await cloud.scripted()
+    digits = "9" * 4000  # within the parser's limit of 4300 digits for an integer
+    await peer.channel.send_raw(
+        '{"type":"hello","user_id":"alice","public_key":"k","v":' + digits + "}"
+    )
+    error = await peer.expect(Error)
+    assert error.code == ErrorCode.UNSUPPORTED_VERSION.value
+    [line] = [r.getMessage() for r in caplog.records if "rejected" in r.getMessage()]
+    for text in (error.message, line):
+        assert text.isprintable()
+        assert len(text) <= MAX_LINE_CHARS
+
+
 async def test_the_session_id_of_a_refused_disconnect_is_cut_short(cloud: InProcessCloud) -> None:
     user = await scripted_user(cloud)
     await user.send(DisconnectRobot(req_id="bye", session_id=HOSTILE_KEY))

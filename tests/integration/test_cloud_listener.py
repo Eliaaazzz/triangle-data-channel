@@ -36,7 +36,21 @@ def ipv6_loopback_works() -> bool:
 async def test_a_player_reaches_a_server_that_listens_on_the_ipv6_wildcard() -> None:
     if not ipv6_loopback_works():
         pytest.skip("this machine has no IPv6 loopback")
-    config = CloudConfig(auth_secret=SECRET, host="::", port=0, allow_insecure=True)
+    await a_player_gets_through(
+        CloudConfig(auth_secret=SECRET, host="::", port=0, allow_insecure=True)
+    )
+
+
+async def test_a_player_reaches_a_server_on_both_families_at_ports_the_system_picks() -> None:
+    # The empty host listens on IPv4 and IPv6, and each of the two listeners gets a port.
+    # asyncio lists them in an order that follows the hash seed: PYTHONHASHSEED=0 puts IPv6
+    # first. The unit test of the choice of port in test_cloud_app.py sees both orders.
+    await a_player_gets_through(
+        CloudConfig(auth_secret=SECRET, host="", port=0, allow_insecure=True)
+    )
+
+
+async def a_player_gets_through(config: CloudConfig) -> None:
     async with serve(config) as cloud:
         channel = await connect_websocket(config.dial_back_url(cloud.port))
         try:

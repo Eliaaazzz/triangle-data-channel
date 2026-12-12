@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. On Windows the programs run asyncio's selector loop, which pyzmq needs. The benchmark keeps asyncio's default loop there and needs a third package, `tornado`, which `requirements.txt` installs on Windows.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 1253 tests with 100% coverage of lines and branches. CI adds up the coverage of its Windows, Linux and macOS jobs and fails below 100%. The whole suite takes about 80 s, and most failure cases run without a socket.
+- 1319 tests with 100% coverage of lines and branches. CI adds up the coverage of its Windows, Linux and macOS jobs and fails below 100%. The whole suite takes about 80 s, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
@@ -58,7 +58,7 @@ player | [player:1b5fa575a13b695d] RECV robot/jetbot-01/status from=user seq=4 {
 ```
 
 - By default each entity shows the first status message from each of its two peers, and the later heartbeats stay hidden. `python demo.py --all` shows every heartbeat.
-- `python demo.py --script "forward; sleep 2; stop; quit"` runs another operator script.
+- `python demo.py --script "forward; sleep 2; stop; quit"` runs another operator script. A line that fails, such as `forward 2` with its speed out of range, prints its error, and the script goes on with the next line. The exit code says how the session ended: 0 means it ended normally, and it can be 0 after a failed line.
 - `python demo.py --kill-operator` kills the operator program while the robot drives, with no goodbye, and shows the robot stop by itself. It exits with code 0 when the robot stopped within 5 s.
 - `--host` takes a loopback IPv4 address or host name. The demo runs the cloud service with `--dev`, which has no authentication and serves loopback only.
 
@@ -207,7 +207,7 @@ sequenceDiagram
         U->>C: mesh_ready
         C->>R: session_active (the robot arms its motors)
         C->>P: session_active
-        C->>U: session_active
+        C->>U: session_active (the reply to connect_robot, sent last)
     end
     Note over R,U: From here on, topic data goes straight between the three members
 ```
@@ -272,7 +272,7 @@ Repository layout:
 ### Functional requirements
 
 1. **The robot pings the cloud at start and sends heartbeats.** `RobotAgent._register` sends `register` and waits for `registered`. `RobotAgent._heartbeat` then sends a heartbeat at the interval the server announced, and treats a missing `heartbeat_ack` as a lost connection.
-2. **The cloud maintains the connection and status of each robot.** `RobotRegistry` records every robot as online or offline with the age of its last heartbeat. `CloudServer._sweep` marks a robot offline when its heartbeats stop, and closes its session.
+2. **The cloud maintains the connection and status of each robot.** `RobotRegistry` records every robot with the age of its last heartbeat, and a robot is online while that age is at most `heartbeat_timeout`. The robot list and `connect_robot` ask the same rule, so they agree at every instant. `CloudServer._sweep` then marks a silent robot offline, closes its connection and ends its session.
 3. **The user lists connected robots and connects to one.** `python -m user list` and `python -m user connect <robot_id>`, served by `list_robots` and `connect_robot` in `CloudServer._dispatch`.
 4. **On connect, the cloud spawns a pub/sub server, then directs user and robot to spawn theirs with the cloud server's information.** `SessionManager._bring_up` does exactly this, in this order. The offer to Robot and User is only sent after the Player has reported its endpoint.
 5. **The three pub/sub servers form a triangle, and each entity publishes and subscribes directly.** `MeshParticipant` starts a `PubSubNode` per entity and connects it to both peers. `MeshSession` proves all six directed links before the session becomes active. `status` in the operator CLI prints the six links.
@@ -335,7 +335,7 @@ Each entry states the decision, the reason, and what it costs.
 
 **asyncio, with three threads of its own on purpose.** Every component is I/O bound, and one event loop per process keeps the application code free of locks. The motion watchdog and the Player's lifeline are threads because they must work when the event loop is stuck, and `MotionGuard` holds the one lock, which it shares with its watchdog. The operator CLI reads the terminal on a thread. Two blocking calls of a shutdown run on the default executor, and pyzmq runs threads of its own.
 
-**Shutdown is a tested path.** A cleanup runs once and to its end even when its caller is cancelled. Every timeout passes a cancellation on. A task that outlives its cancellation is named in the log and cancelled again. Each rule comes from a failure that the Python version matrix or a review found: `asyncio.wait_for` can lose a cancellation before Python 3.12, and Python 3.10 cancels every task at once on Ctrl+C. See [docs/DESIGN.md](docs/DESIGN.md) section 9.1.
+**Shutdown is a tested path.** A cleanup runs once and to its end even when its caller is cancelled. Every timeout passes a cancellation on. A task that outlives its cancellation is named in the log and cancelled again. A future that nothing awaits any more is cancelled or read, so asyncio logs no failure that nobody retrieved. Each rule comes from a failure that the Python version matrix or a review found: `asyncio.wait_for` can lose a cancellation before Python 3.12, and Python 3.10 cancels every task at once on Ctrl+C. See [docs/DESIGN.md](docs/DESIGN.md) section 9.1.
 
 ## Safety when the link drops
 
@@ -375,14 +375,14 @@ sequenceDiagram
     end
 ```
 
-- **Motion lease**: a motion command grants motion for `command_ttl` (3 s). The operator's client renews it every second while the operator wants motion. When renewals stop for any reason, the lease expires and the motors stop.
+- **Motion lease**: a motion command grants motion for `command_ttl` (3 s). The operator's client renews it every second while the operator wants motion. When renewals stop for any reason, the lease expires and the motors stop. A renewal extends a motion that runs and starts none, so the renewals of a lost first command cannot move the robot once the link returns. The client sends a motion command only after a recent status says the robot is armed and hears the operator, and it stops renewing when the robot's status stops arriving, also while sensor data still flows.
 - **Fencing epoch**: the robot publishes an epoch and raises it on every safety stop. A motion command must carry the current epoch, so a `forward` that sat in a buffer during a stop is rejected when it arrives. The robot never resumes by itself.
 - **Watchdog thread**: lease expiry runs on a thread inside `MotionGuard`, independent of the event loop. A robot whose event loop is stuck still stops its motors, unless it is stuck inside a motor driver call. The Robot writes its log from a thread of its own, so a terminal or a pipe that takes no output cannot hold the guard's lock. A suspended or crashed robot process stops nothing, so real hardware also needs a motor controller watchdog (docs/DESIGN.md section 7.3).
 - **Stop is special**: it needs no lease and no epoch, no field of its payload can cause a rejection, and the client repeats it until the robot reports that it executed one of these stop commands and stands still. An `idle` status alone confirms nothing, because the robot may have sent it before the motion began. If the robot does not confirm within 3 s the CLI says so. A motion without a confirmed stop is remembered: when the operator leaves or presses Ctrl+C, the client sends a stop once more, and the CLI exits with code 4 if that one stays unconfirmed too.
 - **A failed stop is never reported as a stop**: if the motor driver raises during a stop, the robot reports `moving` with `fault: stop_failed` and calls the driver again every 50 ms until it succeeds. Until then the status keeps the command and motor values of the last motion, because the wheels may still run them. A robot program that shuts down keeps calling the driver for 2 s more. If the driver never confirms, the program says that the motors may still be running and exits with code 4.
 - **The robot owns the upper limit of the lease**: it refuses a session whose `command_ttl` is longer than its own `--max-command-ttl` (10 s).
 
-What triggers a safety stop: the lease expires, the User goes silent or says goodbye, the Cloud Service closes the session, the control connection drops, the driver raises an error, or the robot program shuts down. The worst case from the operator's last command to stopped motors is `command_ttl` plus one watchdog tick of 50 ms. The common cases are much faster, because a closed operator process is reported by the Cloud Service at once.
+What triggers a safety stop: the lease expires, the User goes silent or says goodbye, the Cloud Service closes the session, the control connection drops, the driver raises an error, or the robot program shuts down. The lease counts from the last motion command or renewal the robot accepted. When the renewals stop arriving, the motors stop within `command_ttl` plus one watchdog tick of 50 ms, provided the watchdog thread gets to run and the driver's stop call returns. The common cases are much faster, because a closed operator process is reported by the Cloud Service at once.
 
 ## Failure handling and resource management
 
@@ -447,7 +447,7 @@ Stated limits: the three members of a session can read all of that session's tra
 
 - **Sessions are isolated.** Each has its own Player process, its own nodes on their own ports, its own key allowlists, and topics namespaced by `robot_id`. A test runs two sessions side by side and checks that nothing crosses.
 - **The control plane is light.** One asyncio process holds one idle WebSocket per robot and user and handles a few messages per second per robot.
-- **The data plane is peer to peer.** Adding sessions adds no load to the Cloud Service. One session costs six TCP connections in total.
+- **The data plane is peer to peer.** The Cloud Service carries no topic traffic. A session costs it a Player process, a few control messages, and the work of supervising and cleaning up, and nothing per sample. One session costs six TCP connections in total.
 - **Player processes are the main cost**, one per active session, bounded by `--max-sessions`.
 - **Measured**: with 8 sessions side by side, each with its own Player process and a 20 Hz sensor, the sensor to processed pipeline has a median of 0.5 ms and a p99 of 0.7 ms on Linux, and 1.0 ms and 1.9 ms on Windows. All 800 samples arrive on both. 8 users that connect at the same moment are all active after 0.22 s on Linux and 0.69 s on Windows. One Player process holds about 36 MB. Details under [Benchmarks](#benchmarks).
 
@@ -527,7 +527,7 @@ Coverage counts lines and branches, including the programs the tests start as pr
 
 ## Configuration
 
-Settings come from flags and from environment variables with the prefix `MESH_`: `--cloud-url` is `MESH_CLOUD_URL`. A flag wins over the environment, the environment wins over the default, and a variable is read only when its flag is absent. A malformed variable without its flag stops the program with exit code 2 and names the variable. Each boolean flag has a `--no-` form, so `--no-dev`, `--no-allow-insecure` and `--no-quiet` turn a variable off. `--help` on each program lists its flags with their variables and built-in defaults, and then the settings that exist only as variables. Three flags break the naming rule: `--quiet` is `MESH_QUIET_HEARTBEATS`, and `--script` and `--json` describe one run and have no variable.
+Settings come from flags and from environment variables with the prefix `MESH_`: `--cloud-url` is `MESH_CLOUD_URL`. A flag wins over the environment, the environment wins over the default, and a variable is read only when its flag is absent. A malformed variable without its flag stops the program with exit code 2 and names the variable. Each boolean flag with a variable has a `--no-` form, so `--no-dev`, `--no-allow-insecure` and `--no-quiet` turn a variable off. `--help` on each program lists its flags with their variables and built-in defaults, and then the settings that exist only as variables. Three flags break the naming rule: `--quiet` is `MESH_QUIET_HEARTBEATS`, and `--script` and `--json` describe one run and have no variable.
 
 - `python -m cloud_service`: `--host`, `--port` (8765), `--log-level`, `--dev`, `--allow-insecure`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--max-sessions` (16), `--max-connections` (256), the timing flags (`--heartbeat-interval`, `--heartbeat-timeout`, `--offline-retention`, `--auth-timeout`, `--session-setup-timeout`, `--player-start-timeout`, `--player-stop-timeout`, `--status-interval`, `--handshake-interval`, `--peer-timeout`, `--command-ttl`), and the Player placement flags (`--player-bind-host`, `--player-advertise-host`, `--player-cloud-url`). Variables only, passed on to every Player: `MESH_PLAYER_WARNING_THRESHOLD` (30), `MESH_PLAYER_CRITICAL_THRESHOLD` (40) and `MESH_QUIET_HEARTBEATS`.
 - `python -m robot`: `--robot-id` (required), `--cloud-url`, `--bind-host`, `--advertise-host`, `--tls-ca`, `--allow-insecure`, `--log-level`, `--sensor-interval`, `--sensor-value`, `--sensor-noise`, `--default-speed`, `--max-command-ttl`, `--duplicate-grace`, `--quiet`.
@@ -571,4 +571,4 @@ Three more assumptions belong to the design itself, and the code states them too
 
 ## AI assistance
 
-The assignment allows AI tools, and I used them throughout: Claude Code as the lead, with Codex and Antigravity as workers and reviewers. The design document came first and every module was written against it. Every decision above is one I made or accepted on purpose, and I can explain each of them.
+The written brief says nothing about AI tools. On the screening call I was told that I need not write the code myself, as long as I understand every design decision and how it works. I used AI tools throughout: Claude Code as the lead, with Codex and Antigravity as workers and reviewers. The design document came first and every module was written against it. Every decision above is one I made or accepted on purpose, and I can explain each of them.

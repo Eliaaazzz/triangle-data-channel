@@ -32,13 +32,33 @@ from common.pubsub.zmq_node import ZmqTransport
 from common.signals import ignore_break
 
 LIFELINE_THREAD = "player-lifeline"
+LIFELINE_LOG_THREAD = "player-lifeline-log"
 LIFELINE_CHUNK = 1024
 # After the lifeline closes, the runtime gets this long to leave the mesh in order. The Cloud
-# Service waits longer than this before it terminates the process (player_stop_timeout).
+# Service waits longer than this and LAST_LINE_TIMEOUT together before it terminates the
+# process (player_stop_timeout).
 FORCED_EXIT_GRACE = 2.0
+# Then the line that reports the forced exit gets this long to reach stderr. A stderr that
+# takes no output loses it.
+LAST_LINE_TIMEOUT = 0.1
 EXIT_FORCED = 70
 
 _logger = logging.getLogger("player")
+
+
+def _log_aside(log: Callable[..., None], *args: object, wait: float = 0.0) -> None:
+    """Make one logging call on a thread of its own, and wait at most ``wait`` seconds for it.
+
+    A write to a stderr that takes no output does not return (docs/DESIGN.md section 7.3),
+    and then holds only that thread. If no thread can start, the line is lost. Either way the
+    lifeline still ends the process on time.
+    """
+    writer = threading.Thread(target=log, args=args, name=LIFELINE_LOG_THREAD, daemon=True)
+    try:
+        writer.start()
+    except RuntimeError:  # the system has no thread to spare
+        return
+    writer.join(wait)
 
 
 def watch_lifeline(
@@ -49,6 +69,9 @@ def watch_lifeline(
     force_exit: Callable[[int], None] = os._exit,
 ) -> threading.Thread | None:
     """Call ``on_closed`` on the loop when stdin reaches end of file.
+
+    A Player that is still alive ``grace`` seconds later ends with ``force_exit``. A stderr
+    that takes no output delays neither step.
 
     Return None when stdin is a terminal or unusable: the Player was started by hand, so
     there is no parent to watch.
@@ -68,12 +91,22 @@ def watch_lifeline(
                 pass
         except OSError:
             pass
-        _logger.info("lifeline closed: the cloud service asks this player to stop, or is gone")
+        # With the Cloud Service gone, only this thread ends the process. It asks the runtime
+        # to stop and starts its clock before anything that can block, and it leaves its log
+        # lines to threads of their own.
         with contextlib.suppress(RuntimeError):  # the loop is already closed
             loop.call_soon_threadsafe(on_closed)
+        _log_aside(
+            _logger.info, "lifeline closed: the cloud service asks this player to stop, or is gone"
+        )
         # A healthy runtime exits long before this. A frozen one must not live on.
         time.sleep(grace)
-        _logger.error("shutdown took longer than %.1f s, exiting now", grace)
+        _log_aside(
+            _logger.error,
+            "shutdown took longer than %.1f s, exiting now",
+            grace,
+            wait=LAST_LINE_TIMEOUT,
+        )
         force_exit(EXIT_FORCED)
 
     thread = threading.Thread(target=watch, name=LIFELINE_THREAD, daemon=True)

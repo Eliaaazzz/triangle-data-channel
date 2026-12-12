@@ -29,6 +29,8 @@ class RobotRecord:
     public_key: str
     connection: object | None
     last_heartbeat: float
+    # False once the connection closed or the sweep took the robot offline. Whether the robot
+    # is online right now also depends on its last heartbeat: see ``RobotRegistry._is_online``.
     online: bool = True
     offline_since: float | None = None
     session_id: str | None = None
@@ -92,8 +94,7 @@ class RobotRegistry:
         replaced: object | None = None
         orphaned: str | None = None
         if existing is not None:
-            alive = existing.online and now - existing.last_heartbeat <= self._heartbeat_timeout
-            if alive and existing.instance_id != instance_id:
+            if self._is_online(existing, now) and existing.instance_id != instance_id:
                 raise CloudError(
                     ErrorCode.DUPLICATE_ROBOT_ID,
                     f"robot id {robot_id!r} is already registered by a live robot",
@@ -140,7 +141,7 @@ class RobotRegistry:
         now = self._clock()
         expired: list[ExpiredRobot] = []
         for record in list(self._robots.values()):
-            if record.online and now - record.last_heartbeat > self._heartbeat_timeout:
+            if record.online and not self._is_online(record, now):
                 expired.append(ExpiredRobot(record.robot_id, record.connection, record.session_id))
                 self._mark_offline(record)
             elif (
@@ -162,8 +163,7 @@ class RobotRegistry:
         record = self._robots.get(robot_id)
         if record is None:
             raise CloudError(ErrorCode.ROBOT_NOT_FOUND, f"no robot is registered as {robot_id!r}")
-        stale = self._clock() - record.last_heartbeat > self._heartbeat_timeout
-        if not record.online or record.connection is None or stale:
+        if not self._is_online(record, self._clock()):
             raise CloudError(ErrorCode.ROBOT_OFFLINE, f"robot {robot_id!r} is offline")
         if record.session_id is not None:
             raise CloudError(
@@ -196,7 +196,7 @@ class RobotRegistry:
         rows = [
             RobotInfo(
                 robot_id=record.robot_id,
-                status=STATUS_ONLINE if record.online else STATUS_OFFLINE,
+                status=STATUS_ONLINE if self._is_online(record, now) else STATUS_OFFLINE,
                 busy=record.session_id is not None,
                 operator=record.operator,
                 last_seen_age=round(max(now - record.last_heartbeat, 0.0), 3),
@@ -206,6 +206,17 @@ class RobotRegistry:
         return sorted(rows, key=lambda row: (row.status != STATUS_ONLINE, row.robot_id))
 
     # ------------------------------------------------------------------ helpers
+
+    def _is_online(self, record: RobotRecord, now: float) -> bool:
+        """Whether the robot is online at ``now``.
+
+        ``list``, ``reserve``, ``register`` and ``expire`` all decide by this rule, so they
+        agree at every instant. A robot whose heartbeats stopped is offline once its last
+        heartbeat is older than ``heartbeat_timeout``, also before the sweep has run. Asking
+        changes nothing: the sweep (``expire``) still marks the record offline and hands over
+        its connection and session for cleanup.
+        """
+        return record.online and now - record.last_heartbeat <= self._heartbeat_timeout
 
     def _owned(self, robot_id: str, connection: object) -> RobotRecord | None:
         record = self._robots.get(robot_id)

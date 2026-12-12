@@ -8,7 +8,8 @@ Assumption: a motion command carries an ``epoch`` field next to ``command``, and
 Assumption: the brief does not say how long ``forward`` drives. Here a motion command is a
 lease: the motors run for ``command_ttl`` seconds (3 by default), and the operator's client
 resends the command every ``command_ttl / 3`` while the operator wants motion. When the
-resends stop, the Robot stops by itself. ``robot/safety.py`` enforces the lease.
+resends stop, the Robot stops by itself. ``robot/safety.py`` enforces the lease. A resend
+carries ``"renewal": true``: it extends the motion it renews and starts none.
 
 Reference: docs/DESIGN.md sections 6.5 and 7.
 """
@@ -41,6 +42,7 @@ REJECT_NOT_ARMED = "not_armed"
 REJECT_MISSING_EPOCH = "missing_epoch"
 REJECT_STALE_EPOCH = "stale_epoch"
 REJECT_DRIVER_ERROR = "driver_error"
+REJECT_NOT_RUNNING = "not_running"
 
 
 # Reasons carried by a ``safety_stop`` event.
@@ -63,11 +65,17 @@ class CommandError(MeshError):
 
 @dataclass(frozen=True)
 class Command:
-    """A validated command. ``speed`` and ``epoch`` are optional on the wire."""
+    """A validated command. ``speed``, ``epoch`` and ``renewal`` are optional on the wire.
+
+    ``renewal`` marks a resend of a motion command. The Robot accepts one only while it runs
+    that motion. The first command of a motion may be lost, and a resend that arrives once
+    the link returns must not start the motion late.
+    """
 
     name: str
     speed: float | None = None
     epoch: int | None = None
+    renewal: bool = False
 
     @property
     def is_motion(self) -> bool:
@@ -80,6 +88,8 @@ class Command:
             payload["speed"] = self.speed
         if self.epoch is not None:
             payload["epoch"] = self.epoch
+        if self.renewal:
+            payload["renewal"] = True
         return payload
 
 
@@ -114,7 +124,12 @@ def parse_command(payload: Mapping[str, Any]) -> Command:
         raise CommandError(
             REJECT_STALE_EPOCH, f"epoch must be a non negative integer, got {_shown(epoch)}"
         )
-    return Command(name=name, speed=speed, epoch=epoch)
+    renewal = payload.get("renewal", False)
+    if not isinstance(renewal, bool):
+        raise CommandError(
+            REJECT_INVALID_COMMAND, f"renewal must be true or false, got {_shown(renewal)}"
+        )
+    return Command(name=name, speed=speed, epoch=epoch, renewal=renewal)
 
 
 # ------------------------------------------------------------------------- status payloads

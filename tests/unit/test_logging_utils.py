@@ -17,6 +17,7 @@ from common.logging_utils import (
     LOG_FORMAT,
     BackgroundHandler,
     SingleLineFormatter,
+    drain,
     setup_logging,
 )
 from robot.jetbot import FakeJetBot
@@ -100,6 +101,11 @@ def test_a_robot_whose_stderr_takes_no_output_still_stops_its_motors(
         stopped = wait_until(lambda: calls(driver) == [teleop.FORWARD, teleop.STOP], STOP_WITHIN)
         assert stopped, calls(driver)
         assert stalled.getvalue() == ""  # stderr took no output while the motors stopped
+        # The Robot's exit asks the same question and leaves when the answer is no.
+        assert not drain(0.05)
+        stalled.resume()
+        assert drain(STALL)
+        assert "accepted forward" in stalled.getvalue()
     finally:
         stalled.resume()
         caller.join(STALL)

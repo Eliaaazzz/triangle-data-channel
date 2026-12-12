@@ -113,6 +113,27 @@ def test_renewal_extends_deadline_without_driver_call(rig: Rig) -> None:
     assert len(rig.driver.history) == 1
 
 
+def test_a_renewal_extends_the_motion_it_names_and_starts_none(rig: Rig) -> None:
+    rig.guard.arm()
+    # The first command of this motion was lost. Its renewal comes once the link returns.
+    late = t.Command(t.FORWARD, epoch=0, renewal=True)
+    with pytest.raises(CommandRejected) as error:
+        rig.guard.execute(late)
+    assert error.value.reason == t.REJECT_NOT_RUNNING
+    assert rig.driver.history == []
+    assert rig.guard.snapshot().epoch == 0  # nothing moved, so there is nothing to fence
+
+    rig.guard.execute(t.Command(t.FORWARD, epoch=0))
+    assert rig.guard.execute(late).renewed  # a default speed is the speed it runs at
+    assert rig.guard.execute(t.Command(t.FORWARD, SPEED, 0, renewal=True)).renewed
+    for other in (t.Command(t.LEFT, epoch=0, renewal=True), t.Command(t.FORWARD, 1.0, 0, True)):
+        with pytest.raises(CommandRejected) as error:
+            rig.guard.execute(other)
+        assert error.value.reason == t.REJECT_NOT_RUNNING
+    assert rig.driver.history == [(t.FORWARD, SPEED, SPEED)]
+    assert rig.guard.snapshot().command == t.FORWARD  # the motion it runs goes on
+
+
 def test_changed_motion_or_speed_calls_driver(rig: Rig) -> None:
     rig.move()
     for name, speed in [(t.LEFT, SPEED), (t.LEFT, 1.0)]:
@@ -137,6 +158,18 @@ def test_late_renewal_before_next_tick_is_fenced(rig: Rig) -> None:
     with pytest.raises(CommandRejected) as error:
         rig.guard.execute(t.Command(t.FORWARD, epoch=0))
     assert error.value.reason == t.REJECT_STALE_EPOCH
+    assert rig.events == [SafetyStop(t.STOP_LEASE_EXPIRED, 1, True)]
+
+
+def test_a_command_on_an_ended_lease_never_moves_the_motors(rig: Rig) -> None:
+    # The epoch that the expiry begins was in no status yet, so no command can rightly name it.
+    rig.move()
+    rig.now = TTL
+    with pytest.raises(CommandRejected) as error:
+        rig.guard.execute(t.Command(t.BACKWARD, epoch=1))
+    assert error.value.reason == t.REJECT_STALE_EPOCH
+    assert rig.driver.history[-1] == (t.STOP, 0, 0)
+    assert not rig.guard.snapshot().moving
     assert rig.events == [SafetyStop(t.STOP_LEASE_EXPIRED, 1, True)]
 
 

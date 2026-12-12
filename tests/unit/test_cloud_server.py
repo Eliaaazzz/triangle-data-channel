@@ -354,6 +354,34 @@ async def test_a_peer_that_only_sends_garbage_is_disconnected(cloud: InProcessCl
     await asyncio.wait_for(user.closed.wait(), 2.0)
 
 
+async def test_a_request_with_a_malformed_field_counts_as_a_malformed_message(
+    cloud: InProcessCloud,
+) -> None:
+    # Valid JSON of a known type does not reset the count when one of its fields is malformed.
+    user = await scripted_user(cloud)
+    for number in range(MAX_CONSECUTIVE_BAD_MESSAGES):
+        if number % 2:
+            await user.send(ConnectRobot(req_id=f"c-{number}", robot_id="no spaces allowed"))
+        else:
+            await user.channel.send_raw("garbage")
+        assert (await user.expect(Error)).code == ErrorCode.BAD_REQUEST.value
+    await asyncio.wait_for(user.closed.wait(), 2.0)
+
+
+async def test_a_well_formed_request_ends_a_run_of_malformed_messages(
+    cloud: InProcessCloud,
+) -> None:
+    user = await scripted_user(cloud)
+    for _ in range(2):
+        for _ in range(MAX_CONSECUTIVE_BAD_MESSAGES - 1):
+            await user.channel.send_raw("garbage")
+            await user.expect(Error)
+        # Refused, and well formed all the same: no robot of this id is registered.
+        await user.send(ConnectRobot(req_id="c-1", robot_id="absent"))
+        assert (await user.expect(Error)).code == ErrorCode.ROBOT_NOT_FOUND.value
+    assert await listed(user) == []
+
+
 # --------------------------------------------------------------------------------- shutdown
 # The limits on connections are tested in test_cloud_capacity.py.
 

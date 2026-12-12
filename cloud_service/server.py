@@ -43,6 +43,7 @@ from common.protocol import (
     SessionFailed,
     SessionReady,
     Welcome,
+    _shown,
 )
 from common.tasks import TaskSet, Teardown, wait_for
 from common.topics import Role, validate_id
@@ -298,16 +299,17 @@ class CloudServer:
             try:
                 message = await connection.channel.receive()
             except ProtocolError as exc:
-                bad_in_a_row += 1
                 await connection.send(Error(code=ErrorCode.BAD_REQUEST.value, message=str(exc)))
-                if bad_in_a_row >= MAX_CONSECUTIVE_BAD_MESSAGES:
-                    _logger.warning("%s: too many malformed messages", connection.label)
-                    return
-                continue
-            bad_in_a_row = 0
-            await self._dispatch(connection, message)
+                well_formed = False
+            else:
+                well_formed = await self._dispatch(connection, message)
+            bad_in_a_row = 0 if well_formed else bad_in_a_row + 1
+            if bad_in_a_row >= MAX_CONSECUTIVE_BAD_MESSAGES:
+                _logger.warning("%s: too many malformed messages", connection.label)
+                return
 
-    async def _dispatch(self, connection: Connection, message: Message) -> None:
+    async def _dispatch(self, connection: Connection, message: Message) -> bool:
+        """Handle ``message``. Return False if a field of it was malformed."""
         req_id = getattr(message, "req_id", None)
         try:
             await self._route(connection, message)
@@ -315,8 +317,10 @@ class CloudServer:
             await connection.send(
                 Error(code=ErrorCode.BAD_REQUEST.value, message=str(exc), req_id=req_id)
             )
+            return False
         except CloudError as exc:
             await connection.send(Error(code=exc.code, message=exc.message, req_id=req_id))
+        return True
 
     async def _route(self, connection: Connection, message: Message) -> None:
         """Hand ``message`` to its handler. A message its sender may not send is a bad request."""
@@ -392,8 +396,8 @@ class CloudServer:
                 CloseReason.ROBOT_HEARTBEAT_TIMEOUT,
                 "the robot stopped sending heartbeats",
             )
-        # Only a robot that is online expires, and its record holds the connection it
-        # registered on.
+        # Only a robot whose record is still marked online expires, and that record holds the
+        # connection it registered on.
         assert isinstance(expired.connection, Connection)
         # The peer may be gone. A close handshake with it must not stall the sweep.
         self._tasks.spawn(
@@ -450,14 +454,13 @@ _EMPTY_ROBOT_LIST = _encoded_size(RobotList(req_id=""))
 
 
 def _short_error_for(message: Message) -> Error:
-    """The ``error`` that goes out in place of ``message``. It keeps the ``req_id`` if it fits."""
+    """The ``error`` that goes out in place of ``message``, with the ``req_id`` of ``message``.
+
+    It always fits: ``decode`` refuses a request whose ``req_id`` passes ``MAX_REQ_ID_CHARS``.
+    """
     text = f"the {message.TYPE} message is larger than {MAX_MESSAGE_BYTES} bytes"
     req_id = getattr(message, "req_id", None)
-    error = Error(code=ErrorCode.INTERNAL_ERROR.value, message=text, req_id=req_id)
-    if _encoded_size(error) <= MAX_MESSAGE_BYTES:
-        return error
-    # Only a req_id can make this error too long, and then no message can carry it back.
-    return Error(code=ErrorCode.INTERNAL_ERROR.value, message=text)
+    return Error(code=ErrorCode.INTERNAL_ERROR.value, message=text, req_id=req_id)
 
 
 def _robot_list(req_id: str, robots: Sequence[RobotInfo]) -> RobotList:
@@ -487,7 +490,8 @@ def _check_version(version: int) -> None:
     if version != PROTOCOL_VERSION:
         raise CloudError(
             ErrorCode.UNSUPPORTED_VERSION,
-            f"protocol version {version} is not supported, this server speaks {PROTOCOL_VERSION}",
+            f"protocol version {_shown(version)} is not supported, "
+            f"this server speaks {PROTOCOL_VERSION}",
         )
 
 

@@ -1,10 +1,11 @@
-"""Three rules for asyncio code that has to shut down cleanly.
+"""Four rules for asyncio code that has to shut down cleanly.
 
 - ``TaskSet``: every long lived component owns its background tasks. Closing the component
   cancels and awaits them, so nothing keeps running after ``close()`` returns and no
   exception is lost silently.
 - ``wait_for``: a timeout that never loses a cancellation.
 - ``Teardown``: a cleanup that a cancellation cannot interrupt halfway.
+- ``abandon``: a future that nothing awaits any more leaves no failure that nobody read.
 """
 
 from __future__ import annotations
@@ -59,6 +60,16 @@ async def _wait_for_compat(awaitable: Awaitable[_T], timeout: float) -> _T:
 async def _cancel_and_wait(inner: asyncio.Future[Any]) -> None:
     inner.cancel()
     await asyncio.wait({inner})
+
+
+def abandon(future: asyncio.Future[Any]) -> None:
+    """Let go of a future that nothing awaits any more, or of a task that has ended.
+
+    A pending future is cancelled, so nothing can fail it later. A failure that it already
+    holds is read here. asyncio logs a failure that nobody read when it collects the future.
+    """
+    if not future.cancel() and not future.cancelled():
+        future.exception()
 
 
 class Teardown:

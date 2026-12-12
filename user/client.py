@@ -36,7 +36,7 @@ from common.protocol import (
     Welcome,
 )
 from common.pubsub.base import Transport
-from common.tasks import TaskSet, Teardown, wait_for
+from common.tasks import TaskSet, Teardown, abandon, wait_for
 from common.topics import Role, validate_id
 from user.config import UserConfig
 from user.session import UserSession
@@ -75,6 +75,7 @@ class UserClient:
         self._tasks = TaskSet(self._logger)
         self._teardown = Teardown(self._release, name=f"user-close-{config.user_id}")
 
+        self._start_called = False
         self._started = False
         self._connecting = False
         self._closed = False
@@ -111,10 +112,22 @@ class UserClient:
     # ------------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:
-        """Open the control channel and complete the ``hello`` -> ``welcome`` handshake."""
-        if self._started or self._closed:
+        """Open the control channel and complete the ``hello`` -> ``welcome`` handshake.
+
+        A client starts once. Every later call raises ``MeshError``, also one that comes
+        while the first is still under way. A start whose connection could not be opened
+        leaves the client as it was, so it may be called again.
+        """
+        if self._start_called or self._closed:
             raise MeshError("user client was already started")
-        channel = await self._connect()
+        # Set before the first await. A second start in the meantime would open a connection
+        # of its own and overwrite this call's control client and welcome.
+        self._start_called = True
+        try:
+            channel = await self._connect()
+        except BaseException:
+            self._start_called = False  # nothing was opened
+            raise
         if self._closed:
             # close() ran while the connection was being opened: nobody will release it.
             await channel.close()
@@ -132,19 +145,15 @@ class UserClient:
             quiet_heartbeats=self._config.quiet_heartbeats,
             logger=self._logger,
         )
-        self._welcome_future = asyncio.get_running_loop().create_future()
+        welcome = self._welcome_future = asyncio.get_running_loop().create_future()
         self._control.start()
         self._tasks.spawn(self._watch_control(), name=f"user-watch-{self._config.user_id}")
         try:
-            await self._control.send(
-                Hello(
-                    user_id=self._config.user_id,
-                    public_key=self._identity.public_key,
-                    token=self._config.token,
-                )
-            )
-            await wait_for(self._welcome_future, timeout=self._config.request_timeout)
+            await wait_for(self._introduce(), timeout=self._config.request_timeout)
         except asyncio.TimeoutError as exc:
+            # The close fails a welcome that is still pending, and after a send that timed
+            # out nothing awaits it. So it is abandoned first.
+            abandon(welcome)
             await self.close()
             raise CloudError(
                 ErrorCode.INTERNAL_ERROR.value,
@@ -152,9 +161,23 @@ class UserClient:
             ) from exc
         except BaseException:
             # A cancellation too: the connection and its tasks must not outlive this call.
+            abandon(welcome)
             await self.close()
             raise
         self._started = True
+
+    async def _introduce(self) -> None:
+        """Send ``hello`` and wait for the welcome. ``start`` puts one timeout on both."""
+        assert self._control is not None
+        assert self._welcome_future is not None
+        await self._control.send(
+            Hello(
+                user_id=self._config.user_id,
+                public_key=self._identity.public_key,
+                token=self._config.token,
+            )
+        )
+        await self._welcome_future
 
     async def close(self) -> None:
         """Disconnect any active session and release control and mesh resources.
@@ -320,7 +343,18 @@ class UserClient:
             return True
         stopped = True
         if session.stop_owed or session.last_seen_moving:
-            stopped = await session.stop()
+            try:
+                stopped = await session.stop()
+            except BaseException:
+                # A Ctrl+C while the stop waits. If the session ended meanwhile, ``close`` no
+                # longer sees it and cannot repeat the stop: the outcome must be noted here.
+                if self._session is not session and (session.stop_owed or session.last_seen_moving):
+                    self._stop_unconfirmed = True
+                raise
+        if not stopped:
+            # Noted at once: the end of the session below clears ``_session``, and a Ctrl+C
+            # during it would leave ``close`` nothing to learn the outcome from.
+            self._stop_unconfirmed = True
         if self._session is not session:
             return stopped and not session.stop_owed
         try:

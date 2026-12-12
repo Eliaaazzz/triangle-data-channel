@@ -208,6 +208,16 @@ async def test_invalid_frames_never_reach_a_handler(
     assert all(m.topic is Topic.STATUS for m in seen)  # only real heartbeats, if any
 
 
+async def test_a_forged_sender_is_cut_short_in_the_log(
+    trio: Trio, caplog: pytest.LogCaptureFixture
+) -> None:
+    name = topic_name(ROBOT_ID, Topic.COMMAND)
+    await trio.robot._on_frames("user", name, header("u" * 60_000), b"{}")
+    [line] = [r.getMessage() for r in caplog.records if "dropped a frame" in r.getMessage()]
+    assert "header names sender 'uuu" in line
+    assert len(line) < 200
+
+
 async def test_a_payload_may_nest_32_levels_and_no_deeper(trio: Trio) -> None:
     # The control plane's rule. Without it the parser's own limit decides, which differs
     # between platforms (docs/DESIGN.md section 5).

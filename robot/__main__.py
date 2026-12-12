@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import sys
 from collections.abc import Sequence
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from common import event_loop
 from common.control import websocket_connector
 from common.errors import ConfigError
-from common.logging_utils import setup_logging
+from common.logging_utils import drain, setup_logging
 from common.pubsub.zmq_node import ZmqTransport
 from common.signals import interrupt_on_break
 from robot.agent import RegistrationRejected, RobotAgent
@@ -26,6 +27,8 @@ EXIT_REJECTED = 3
 # The driver never confirmed the last stop: the motors may still be running.
 EXIT_STOP_FAILED = 4
 EXIT_INTERRUPT = 130
+# Seconds an exiting Robot waits for the log lines still queued for stderr.
+LOG_DRAIN_TIMEOUT = 2.0
 _LOG = logging.getLogger("robot")
 
 
@@ -75,7 +78,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     outcome = _Outcome()
     code = _serve(config, outcome)
     # A robot that could not stop its motors says so with its exit code, whatever ended it.
-    return code if outcome.motors_stopped else EXIT_STOP_FAILED
+    code = code if outcome.motors_stopped else EXIT_STOP_FAILED
+    try:
+        drained = drain(LOG_DRAIN_TIMEOUT)
+    except KeyboardInterrupt:
+        # Ctrl+C again while the lines wait: the operator wants out, and the exit code must
+        # still say whether the motors stopped.
+        drained = False
+    if not drained:
+        # The interpreter's exit would wait for a stalled stderr without end. A supervisor
+        # learns from the exit code whether the motors stopped: leave with it now.
+        os._exit(code)
+    return code
 
 
 def _serve(config: RobotConfig, outcome: _Outcome) -> int:

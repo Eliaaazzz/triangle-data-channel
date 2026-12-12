@@ -18,6 +18,8 @@ from common.protocol import (
     Disconnected,
     DisconnectRobot,
     Error,
+    Heartbeat,
+    HeartbeatAck,
     ListRobots,
     MeshReady,
     PeerDescriptor,
@@ -26,12 +28,13 @@ from common.protocol import (
     Registered,
     RobotList,
     SessionActive,
+    SessionClosed,
     SessionFailed,
     SessionOffer,
     SessionPeers,
     SessionReady,
 )
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import GENEROUS, ROBOT_ID, eventually
 from tests.system import (
     PLAYER_ENDPOINT,
     PLAYER_KEY,
@@ -45,15 +48,20 @@ from tests.system import (
     failed_with,
     fast_cloud_config,
     nothing_left_behind,
+    scripted_mesh,
     scripted_player,
     scripted_robot,
     scripted_session,
     scripted_user,
+    stalling_robot,
+    stalling_user,
 )
 
 # Scripted robots send no heartbeats, so these tests use a timeout they never reach.
 PATIENT = {"heartbeat_timeout": 30.0}
 QUIET = 0.05  # long enough for a wrongly sent message to arrive
+# How long the cloud service waits for a send that a test holds back, before it gives up.
+EXPIRES = 0.3
 
 
 @pytest.fixture
@@ -588,6 +596,107 @@ async def test_shutdown_during_setup_answers_the_pending_request(cloud: InProces
     await closed_with(player, CloseReason.SETUP_FAILED)
     await failed_with(user, ErrorCode.SERVER_SHUTDOWN)
     assert cloud.launcher.running == 0
+
+
+# ------------------------------------------------------------------ notices that do not go out
+
+
+async def test_a_robot_that_misses_session_active_fails_the_connect_and_a_retry_works() -> None:
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES, **PATIENT)) as cloud:
+        robot, robot_link = await stalling_robot(cloud)
+        user = await scripted_user(cloud)
+        robot_link.hold_on = SessionActive
+        player, _ = await scripted_mesh(cloud, robot, user)
+
+        # The reply to the user waits for the robot's copy, which never goes out.
+        await player.expect(SessionActive)
+        notice = await closed_with(user, CloseReason.SETUP_FAILED)
+        error = await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
+        assert error.message == notice.detail == "the robot is unreachable"
+        await closed_with(robot, CloseReason.SETUP_FAILED)
+        await closed_with(player, CloseReason.SETUP_FAILED)
+        assert robot_link.abandoned == 1
+        await nothing_left_behind(cloud)
+
+        # The robot heard the end, so it keeps its connection and takes the next session.
+        robot_link.hold_on = None
+        await scripted_session(cloud, robot, user, req_id="connect-2")
+
+
+async def test_a_user_that_misses_session_active_ends_the_session_and_a_retry_works() -> None:
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES, **PATIENT)) as cloud:
+        robot = await scripted_robot(cloud)
+        user, user_link = await stalling_user(cloud)
+        user_link.hold_on = SessionActive
+        player, _ = await scripted_mesh(cloud, robot, user)
+
+        # Robot and Player are told first. Without the reply the operator knows nothing of
+        # the session, so it ends at once and the robot is free.
+        for member in (robot, player):
+            await member.expect(SessionActive)
+            notice = await closed_with(member, CloseReason.SETUP_FAILED)
+            assert notice.detail == "the user is unreachable"
+        await closed_with(user, CloseReason.SETUP_FAILED)
+        await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
+        assert user_link.abandoned == 1
+        await nothing_left_behind(cloud)
+
+        user_link.hold_on = None
+        await scripted_session(cloud, robot, user, req_id="connect-2")
+
+
+async def test_members_that_miss_session_closed_lose_that_connection_and_no_other() -> None:
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES, **PATIENT)) as cloud:
+        robot, robot_link = await stalling_robot(cloud)
+        user, user_link = await stalling_user(cloud)
+        player, _ = await scripted_session(cloud, robot, user)
+        robot_link.hold_on = user_link.hold_on = SessionClosed
+
+        # The robot process registers again, which ends its old session and retires its old
+        # connection in any case. The notices to that connection and to the user hang until
+        # the cloud service gives up on them, and then the user loses its connection too.
+        again = await scripted_robot(cloud)
+        await closed_with(player, CloseReason.ROBOT_DISCONNECTED)
+        await asyncio.wait_for(user.closed.wait(), GENEROUS)
+        await asyncio.wait_for(robot.closed.wait(), GENEROUS)
+        assert (robot_link.abandoned, user_link.abandoned) == (1, 1)
+        await nothing_left_behind(cloud)
+
+        # The old robot connection was closed after the robot registered again. The robot
+        # keeps its new one.
+        await again.send(Heartbeat(seq=1))
+        await again.expect(HeartbeatAck)
+        bob = await scripted_user(cloud, "bob")
+        await scripted_session(cloud, again, bob, req_id="connect-2")
+
+
+async def test_a_failed_notice_closes_the_connection_unless_a_newer_session_holds_it() -> None:
+    # The first notice must still be held when bob takes the robot, hence the longer timeout.
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=1.0, **PATIENT)) as cloud:
+        robot, robot_link = await stalling_robot(cloud)
+        alice, bob = await scripted_user(cloud, "alice"), await scripted_user(cloud, "bob")
+        _, first = await scripted_session(cloud, robot, alice)
+        robot_link.hold_on = SessionClosed
+        await alice.send(DisconnectRobot(req_id="bye", session_id=first))
+        await closed_with(alice, CloseReason.USER_REQUESTED)
+        await robot_link.holding.wait()
+
+        # Bob takes the robot on the same connection before the first notice fails. That
+        # failure leaves the connection and bob's session alone.
+        _, second = await scripted_session(cloud, robot, bob, req_id="connect-2")
+        await alice.expect(Disconnected)  # sent once the cloud service gave up on the notice
+        assert robot_link.abandoned == 1
+        await robot.send(Heartbeat(seq=1))
+        await robot.expect(HeartbeatAck)
+        assert bob.pending() == []
+
+        # The notice of bob's session is lost as well, and no newer session holds the
+        # connection now, so the cloud service closes it.
+        robot_link.hold_on, robot_link.fail_on = None, SessionClosed
+        await bob.send(DisconnectRobot(req_id="bye", session_id=second))
+        await closed_with(bob, CloseReason.USER_REQUESTED)
+        await asyncio.wait_for(robot.closed.wait(), GENEROUS)
+        await nothing_left_behind(cloud)
 
 
 # ---------------------------------------------------- shutdown and interrupted setups

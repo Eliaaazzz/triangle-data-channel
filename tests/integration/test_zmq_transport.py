@@ -16,6 +16,7 @@ import zmq.asyncio
 
 from common import event_loop
 from common.errors import ConfigError, ProtocolError
+from common.hosts import advertised_host
 from common.pubsub import zmq_node
 from common.pubsub.base import PubSubNode, Transport
 from common.pubsub.zmq_node import ZmqOptions, ZmqTransport
@@ -313,6 +314,20 @@ def test_an_advertised_host_that_peers_cannot_dial_is_refused_at_startup(
     # Before, the cloud service refused the endpoint at every session setup.
     with pytest.raises(ConfigError, match="peers can dial"):
         ZmqTransport(options)
+
+
+@pytest.mark.parametrize("bind_host", ["not a host!", "0.1.2.3", "255.255.255.255", "10.0.0.300"])
+def test_a_bind_host_no_socket_can_bind_is_refused_at_startup_with_an_advertise_host_too(
+    bind_host: str,
+) -> None:
+    # Peers dial the advertised host, and the socket binds this one at every session.
+    with pytest.raises(ConfigError, match="no address a socket can bind"):
+        ZmqTransport(ZmqOptions(bind_host=bind_host, advertise_host="robot.example"))
+
+
+def test_a_bind_host_may_end_in_the_dot_of_an_absolute_name_with_an_advertise_host() -> None:
+    # It never goes on the wire, and libzmq binds "localhost." as it binds "localhost".
+    assert advertised_host("localhost.", "127.0.0.1") == "127.0.0.1"
 
 
 async def test_triangle_over_real_sockets_with_curve() -> None:

@@ -15,6 +15,7 @@ from common.teleop import (
     EVENT_COMMAND_EXECUTED,
     EVENT_COMMAND_REJECTED,
     EVENT_SAFETY_STOP,
+    STOP,
     CommandError,
     robot_status_fields,
 )
@@ -120,7 +121,8 @@ async def test_drive_sends_initial_command_and_renews_at_one_third_ttl() -> None
         )
         received = hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)
         assert received[0] == {"command": "forward", "epoch": 3}
-        assert all(p == {"command": "forward", "epoch": 3} for p in received[:3])
+        # A renewal says so: the robot accepts one only while it runs the motion.
+        assert received[1:3] == [{"command": "forward", "epoch": 3, "renewal": True}] * 2
     finally:
         await harness.close_session(cloud, hs)
         await client.close()
@@ -186,7 +188,8 @@ async def test_changing_direction_replaces_intent_renewals() -> None:
             lambda: len(hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)) >= count_after_switch + 2
         )
         later = hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)[count_after_switch:]
-        assert all(p == {"command": "right", "speed": 0.6, "epoch": 4} for p in later)
+        right = {"command": "right", "speed": 0.6, "epoch": 4}
+        assert all(p in (right, right | {"renewal": True}) for p in later)
         assert not any(e.kind == EVENT_MOTION_CANCELLED for e in events)
     finally:
         await harness.close_session(cloud, hs)
@@ -729,6 +732,32 @@ async def test_a_drive_that_follows_a_stop_is_a_new_order_and_owes_a_stop_again(
         await _shut(harness, client, cloud, hs)
 
 
+async def test_a_waiting_stop_sends_no_repeat_into_the_motion_of_a_later_drive() -> None:
+    harness, client, cloud, hs, session, state = await _open_active_session(
+        command_ttl=3.0, stop_retry_interval=0.2, stop_confirm_timeout=0.6
+    )
+    try:
+        executed: list[str] = []
+
+        async def obey(message: MeshMessage) -> None:
+            command = message.payload["command"]
+            executed.append(command)
+            state.moving, state.command = command != STOP, command
+            if executed != [STOP]:  # the report of the first stop is lost on its way
+                await hs.robot.publish_status(event=EVENT_COMMAND_EXECUTED, command_seq=message.seq)
+
+        hs.robot.on(Topic.COMMAND, obey)
+        stopping = asyncio.create_task(session.stop())
+        await eventually(lambda: executed == [STOP], what="the first stop")
+        await session.drive("forward")  # the latest request wins
+        assert await stopping is False  # no report came on the one stop it sent
+        assert executed == [STOP, "forward"]  # no repeat cut the later motion short
+        assert state.moving
+        assert session.intent is not None
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
 async def test_a_robot_that_returns_must_report_before_a_drive_trusts_its_state() -> None:
     harness, client, cloud, hs, session, state = await _open_active_session(
         command_ttl=0.3, timings=QUICK_LOSS
@@ -752,6 +781,32 @@ async def test_a_robot_that_returns_must_report_before_a_drive_trusts_its_state(
         await eventually(lambda: hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) != [])
         first = hs.inbox[Role.ROBOT].payloads(Topic.COMMAND)[0]
         assert first == {"command": "forward", "epoch": 2}
+    finally:
+        await _shut(harness, client, cloud, hs)
+
+
+async def test_a_drive_waits_for_a_robot_that_hears_the_operator() -> None:
+    harness, client, cloud, hs, session, _ = await _open_active_session(
+        timings=QUICK_LOSS, arm_wait_timeout=0.3
+    )
+    try:
+        robot, user = hs.endpoints[Role.ROBOT], hs.endpoint
+        harness.network.block(user, robot)
+        await eventually(
+            lambda: not session.links()["user->robot"], what="the robot's report of the loss"
+        )
+        assert session.robot is not None  # the robot itself still reports
+        # The command would be lost, and its renewals would reach the robot once the link
+        # returns: long after the operator asked.
+        with pytest.raises(SessionNotReady, match="the robot does not hear this operator"):
+            await session.drive("forward")
+        assert not session.stop_owed  # no motion command went out
+        assert session.intent is None
+
+        harness.network.unblock(user, robot)
+        await eventually(lambda: session.links()["user->robot"], what="the robot's recovery")
+        await session.drive("forward")
+        await eventually(lambda: hs.inbox[Role.ROBOT].payloads(Topic.COMMAND) != [])
     finally:
         await _shut(harness, client, cloud, hs)
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from common.control import Connector, ControlChannel
 from common.errors import ChannelClosed, CloudError, ErrorCode, MeshError, ProtocolError
 from common.mesh import MeshMessage
 from common.protocol import (
@@ -28,7 +29,8 @@ from common.protocol import (
 from common.teleop import EVENT_COMMAND_EXECUTED, robot_status_fields
 from common.topics import Role, Topic
 from tests.harness import CloudEnd, HarnessSession, MemberHarness
-from tests.helpers import ROBOT_ID, eventually
+from tests.helpers import ROBOT_ID, UnreadFailures, eventually
+from tests.system import StallingChannel
 from user.client import UserClient
 from user.config import UserConfig
 from user.session import EVENT_CLOSED, SessionEvent, UserSession
@@ -174,6 +176,54 @@ async def test_start_timeout_raises_internal_error_and_closes_channel() -> None:
     finally:
         await client.close()
         await harness.close()
+
+
+def _connector_for(channel: ControlChannel) -> Connector:
+    async def connect() -> ControlChannel:
+        return channel
+
+    return connect
+
+
+async def test_a_hello_that_cannot_be_sent_ends_the_start_at_the_request_timeout() -> None:
+    harness = MemberHarness(Role.USER)
+    channel, cloud_end = StallingChannel.pair()
+    channel.hold_on = Hello  # the hello never leaves, as on a full write buffer
+    config = _fast_config(request_timeout=0.05)
+    client = UserClient(config, transport=harness.transport, connect=_connector_for(channel))
+    try:
+        starting = asyncio.create_task(client.start())
+        done, _ = await asyncio.wait({starting}, timeout=PATIENT)
+        assert done, "the start waited for the send of its hello"
+        with pytest.raises(CloudError) as exc_info:
+            starting.result()
+        assert exc_info.value.code == ErrorCode.INTERNAL_ERROR.value
+        assert channel.abandoned == 1
+        assert cloud_end.closed
+        assert not client.connected
+    finally:
+        channel.release.set()  # a held send goes now, so nothing waits on it
+        await client.close()
+        await harness.close()
+
+
+async def test_a_start_that_gives_up_on_its_hello_leaves_no_failure_that_nobody_reads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    unread = UnreadFailures(caplog)
+    harness = MemberHarness(Role.USER)
+    channel, _cloud_end = StallingChannel.pair()
+    channel.hold_on = Hello
+    config = _fast_config(request_timeout=0.05)
+    client = UserClient(config, transport=harness.transport, connect=_connector_for(channel))
+    with pytest.raises(CloudError):
+        await asyncio.wait_for(client.start(), PATIENT)
+    # The start gave up while its hello was held back, so nothing awaits the welcome. Then
+    # it closed the client, and the close fails a welcome that is still pending.
+    await client.close()
+    await harness.close()
+    del client  # it holds the welcome
+    assert await unread.collected() == []
 
 
 async def test_start_channel_closed_before_welcome_raises_channel_closed() -> None:
@@ -611,6 +661,39 @@ async def test_a_request_the_cloud_never_answers_is_a_cloud_error() -> None:
     finally:
         await client.close()
         await harness.close()
+
+
+async def test_a_disconnect_that_cannot_be_sent_closes_the_control_connection() -> None:
+    harness = MemberHarness(Role.USER)
+    channel, cloud_end = StallingChannel.pair()
+    cloud = CloudEnd(cloud_end)
+    # Short, so the disconnect gives up soon. It also bounds the start, which must succeed.
+    config = _fast_config(request_timeout=1.0)
+    client = UserClient(config, transport=harness.transport, connect=_connector_for(channel))
+    try:
+        starting = asyncio.create_task(client.start())
+        hello = await cloud.expect(Hello)
+        await cloud.send(Welcome(user_id=hello.user_id))
+        await starting
+        hs, _ = await _connect_session(harness, client, cloud, hello.public_key)
+        channel.hold_on = DisconnectRobot  # the request never leaves
+        disconnecting = asyncio.create_task(client.disconnect())
+        done, _ = await asyncio.wait({disconnecting}, timeout=PATIENT)
+        assert done, "the disconnect waited for its send past the request timeout"
+        with pytest.raises(CloudError, match="did not answer disconnect_robot"):
+            disconnecting.result()
+        # The request can still arrive later. Either way, the cloud service ends the session
+        # of a closed connection.
+        await asyncio.wait_for(cloud.closed.wait(), PATIENT)
+        assert not client.connected
+        assert client.session is None
+        await hs.close()
+    finally:
+        channel.release.set()  # a held send goes now, so nothing waits on it
+        await client.close()
+        await cloud.close()
+        await harness.close()
+    assert harness.network.node_count == 0
 
 
 async def _refuse_disconnect_during_setup(cloud: CloudEnd) -> None:
