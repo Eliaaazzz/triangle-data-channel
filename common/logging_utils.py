@@ -1,7 +1,7 @@
 """Logging setup shared by every entry point.
 
 All output goes through ``logging`` to stderr. Each entity logs every message it receives at
-INFO, which is how the brief's "print all data it receives" requirement is met in one place
+INFO, which is how the brief's request to print received data is met in one place
 (see ``common.mesh.MeshSession``).
 
 The Robot writes its log from a thread of its own (``BackgroundHandler``). Its motion guard

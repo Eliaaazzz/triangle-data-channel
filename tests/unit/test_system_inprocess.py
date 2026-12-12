@@ -179,12 +179,12 @@ async def test_the_demo_scenario_of_the_brief(
     await eventually(lambda: bool(received(caplog, "player:", sensor)), what="sensor at player")
     assert received(caplog, "user:", sensor)[0].endswith('{"state": 25.5}')
 
-    # Player republishes {"state": 25.5, "status": "normal"}. User receives it.
+    # Player classifies the reading and publishes the result. User receives it.
     processed = f"robot/{ROBOT_ID}/processed from=player"
     await eventually(lambda: bool(received(caplog, "user:", processed)), what="processed")
     assert received(caplog, "user:", processed)[0].endswith('{"state": 25.5, "status": "normal"}')
 
-    # User publishes data. The Player receives it.
+    # User sends a note on the status topic. The Player receives it.
     await session.say("hello player")
     await eventually(
         lambda: bool(received(caplog, "player:", '"note": "hello player"')), what="note"

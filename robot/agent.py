@@ -1,7 +1,8 @@
 """Robot control connection, session hooks and sensor publisher.
 
-Assumption: "pings the cloud server" in the brief means the ``register`` request and its
-``registered`` answer. Heartbeats follow at the interval the cloud service announces.
+Assumption: the ping to the cloud server that the brief asks for at start is the ``register``
+request and its ``registered`` answer. Heartbeats follow at the interval the cloud service
+announces.
 
 Reference: docs/DESIGN.md sections 4, 7.4 and 8.
 """

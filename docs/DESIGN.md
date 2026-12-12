@@ -788,19 +788,19 @@ Boundaries stated plainly:
 
 ## 13. Assumptions
 
-- "Pings the cloud server" means the `register` request and its acknowledgment. Heartbeats follow.
-- "List connected robots" includes a robot that went offline less than `offline_retention` (30 s) ago, marked `offline`. A connect to it gets `ROBOT_OFFLINE`. After that the registry forgets it, and a connect gets `ROBOT_NOT_FOUND`.
+- The ping that the robot sends to the cloud at start is the `register` request and its acknowledgment. Heartbeats follow.
+- The list of connected robots also shows a robot that went offline less than `offline_retention` (30 s) ago, marked `offline`. A connect to it gets `ROBOT_OFFLINE`. After that the registry forgets it, and a connect gets `ROBOT_NOT_FOUND`.
 - The Player is spawned when a user requests a connection (section 4.5).
-- "Spawn up pub/sub server" means start one. The Robot and the User start theirs inside their own process when the offer arrives. Only the cloud side starts a new process, the Player, so the Cloud Service never carries topic data (sections 4.2 and 6.2).
-- "User publishes data, player receives data" is satisfied by the `status` topic, the only topic where the matrix lets the Player hear the User. The CLI command `say <text>` publishes a note there.
-- Only the User commands the Robot. The goal section of the brief lets the Robot "send/receive data to/from User and Player, and apply those commands to robot". The topic table names only the User as publisher of `command`, and this design follows the table (section 6.2). The Robot hears the Player on `status`.
+- The Robot and the User start their pub/sub servers inside their own process when the offer arrives. Only the cloud side starts a new process, the Player, so the Cloud Service never carries topic data (sections 4.2 and 6.2).
+- The requirement that the Player receives data from the User is met by the `status` topic, the only topic where the matrix lets the Player hear the User. The CLI command `say <text>` publishes a note there.
+- Only the User commands the Robot. The goal section of the brief has the Robot exchange data with both the User and the Player and apply the commands it gets. The topic table names only the User as publisher of `command`, and this design follows the table (section 6.2). The Robot hears the Player on `status`.
 - `state` in the sensor payload is a scalar reading. The simulator defaults to a constant `25.5` and accepts noise. The Player classifies it against two thresholds into `normal`, `warning` or `critical`, and a reading that is missing or no finite number into `invalid`.
 - Motion commands carry an `epoch` field next to `command`. `{"command": "stop"}` is sent exactly as the brief shows it.
 - The brief does not say how long `forward` drives. A motion command is a lease of `command_ttl` seconds that the User's client renews while the operator wants motion (section 7.1).
 - Each entity prints received data through its logger. The Player's lines appear in the Cloud Service terminal with a `player` prefix.
 - Advertised hosts are hostnames or IPv4 addresses. IPv6 literals are rejected because the data plane sockets are not configured for IPv6. The Robot, the User and the Cloud Service check their data plane hosts at startup: an IPv6 bind address is refused, and a wildcard bind address (`0.0.0.0`, `::`, `*` or the empty string) binds every IPv4 interface and needs an advertise host. Any other bind address must pass the endpoint rule of section 5, also when an advertise host is set. That bind address never goes on the wire, so it may end in the dot of an absolute name, as `localhost.` does.
 - All three hosts can reach each other's advertised addresses. This holds on one machine, a LAN or a VPN.
-- "The 5 points mentioned above" in the evaluation table is read as both the five functional requirements and the five bonus topics. The README addresses each list explicitly.
+- The five points that the evaluation criteria refer to are read as both the five functional requirements and the five bonus topics. The README addresses each list explicitly.
 
 Three more assumptions belong to the design itself:
 

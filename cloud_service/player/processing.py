@@ -1,6 +1,6 @@
 """Sensor classification: the Player's business logic, kept free of I/O.
 
-The Player receives ``{"state": 25.5}`` and republishes ``{"state": 25.5, "status": "normal"}``.
+Example: ``{"state": 25.5}`` becomes ``{"state": 25.5, "status": "normal"}``.
 Everything in this module is a pure function, so the rules are tested without a mesh.
 
 Assumption: "processes" in the brief means classifying the reading against two thresholds

@@ -186,7 +186,7 @@ class RobotRegistry:
     def list(self) -> list[RobotInfo]:
         """Every known robot, online first, then by id.
 
-        Assumption: "list connected robots" in the brief also covers a robot that went
+        Assumption: the robot list that the brief asks for also covers a robot that went
         offline less than ``offline_retention`` seconds ago (30 by default). Its row says
         ``offline``, which matches the ``ROBOT_OFFLINE`` answer to a connect, so the operator
         can tell a robot that just dropped from one that never existed. After that time the

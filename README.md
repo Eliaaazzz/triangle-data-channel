@@ -91,14 +91,14 @@ player | [player:1b5fa575a13b695d] session 1b5fa575a13b695d: pub/sub server list
 player | [player:1b5fa575a13b695d] mesh ready: links to and from robot, user verified
  cloud | [cloud.sessions] session 1b5fa575a13b695d: active after 0.399 s
 
-# Robot publishes sensor data every second. Player and User both receive it.
+# Robot sends a sensor reading once a second. Player and User both receive it.
 player | [player:1b5fa575a13b695d] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
   user | [user:operator] RECV robot/jetbot-01/sensor from=robot seq=1 {"state": 25.5}
 
 # Player processes each sample and republishes it. User receives the result.
   user | [user:operator] RECV robot/jetbot-01/processed from=player seq=1 {"state": 25.5, "status": "normal"}
 
-# User publishes data. Player and Robot receive it.
+# User sends a note on the status topic. Player and Robot receive it.
  robot | [robot:jetbot-01] RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", "hears": ["player", "robot"]}
 player | [player:1b5fa575a13b695d] RECV robot/jetbot-01/status from=user seq=4 {"entity": "user", "state": "online", "note": "hello from the operator", "hears": ["player", "robot"]}
 
@@ -466,7 +466,7 @@ Each entry states the decision, the reason, and the cost.
 - **Two planes**: setting up a session needs request and response, server push and an audit trail, at a few messages per second. Topic data needs the shortest path. Splitting the two keeps data volume off the Cloud Service and keeps the control plane simple. Cost: two protocols.
 - **ZeroMQ for the data plane**: it needs no broker, so each member really runs its own pub/sub server and the triangle is literal: three publishing sockets and six subscriptions. CURVE adds encryption and mutual authentication with no certificate authority, and `pip` installs it on every OS. Cost: delivery is best effort, there is no discovery, and every member needs a reachable address. Alternatives considered:
   - *Zenoh*: the closest alternative and the first one I would evaluate for production. It adds discovery, routing and quality of service controls, and it hides the mesh formation that this exercise asks me to design.
-  - *Three NATS servers in a cluster*: they match the wording "three pub/sub servers form a mesh", and they need an external server binary on every member.
+  - *Three NATS servers in a cluster*: they match how the assignment describes three connected pub/sub servers, and they need an external server binary on every member.
   - *MQTT brokers bridged in a triangle*: the bridges loop messages.
   - *Redis or any single broker*: all traffic passes one central server, which breaks the requirement that the members talk directly.
 - **One SUB socket per peer**: the receiving socket plus CURVE proves the sender unforgeably. The Robot accepts `command` only from the User's key, blocking a compromised Player from injecting motion commands.
@@ -678,13 +678,13 @@ Key assumptions (each is also stated in the code and in [docs/DESIGN.md, section
 
 Additional assignment choices left open:
 
-- "Pings the cloud server" means `register` and its answer, followed by heartbeats.
-- "List connected robots" includes a robot that went offline less than 30 s ago (`--offline-retention`), marked `offline`; connecting gets `ROBOT_OFFLINE`. After 30 s the Cloud Service forgets it and connecting gets `ROBOT_NOT_FOUND`.
-- "Spawn up pub/sub server" means start one: Robot and User start theirs inside their own process, and only the cloud side starts a new process (the Player) so the Cloud Service carries no topic data.
+- The ping that the robot sends to the cloud at start is `register` and its answer, followed by heartbeats.
+- The list of connected robots also shows a robot that went offline less than 30 s ago (`--offline-retention`), marked `offline`; connecting gets `ROBOT_OFFLINE`. After 30 s the Cloud Service forgets it and connecting gets `ROBOT_NOT_FOUND`.
+- Robot and User start their pub/sub servers inside their own process. Only the cloud side starts a new process (the Player), so the Cloud Service carries no topic data.
 - The assignment goal section mentions sending and receiving commands between User, Player, and Robot, and the topic table names only the User as publisher of `command`. The code follows the table; the Robot hears the Player on `status`.
-- "Print all data it receives" means one log line per received message. Player lines appear on the Cloud Service's output.
+- Each entity prints everything it receives, one log line per message. Player lines appear on the Cloud Service's output.
 - All three hosts can reach each other's advertised addresses (one machine, LAN, or VPN). Hosts are names or IPv4 addresses. A wildcard bind host (`0.0.0.0`, `::`, `*`, or empty) binds every IPv4 interface and needs an advertise host. All three programs check their hosts at startup.
-- The evaluation table asks for a README "with all the 5 points mentioned above", read as both the five functional requirements and the five bonus topics, answered under [Requirement traceability](#requirement-traceability).
+- The evaluation criteria ask the README to cover five points listed earlier in the assignment. They are read as both the five functional requirements and the five bonus topics, answered under [Requirement traceability](#requirement-traceability).
 
 Design assumptions:
 

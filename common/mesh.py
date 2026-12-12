@@ -7,8 +7,9 @@ It sits on a ``PubSubNode`` and adds everything that is the same for Robot, User
 - status heartbeats, peer liveness and mesh readiness,
 - logging of every received message, which is how each entity prints what it receives.
 
-Assumption: "print all data it receives" in the brief means one log line per received
-message. The Player's lines appear on the output of the cloud service that spawned it.
+Assumption: when the brief asks each entity to print the data it receives, that means one
+log line per received message. The Player's lines appear on the output of the cloud
+service that spawned it.
 
 Reference: docs/DESIGN.md sections 4.4 and 6.
 """
