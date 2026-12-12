@@ -366,5 +366,6 @@ def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
     group.add_argument(
         "--player-cloud-url",
         default=FromEnv("PLAYER_CLOUD_URL", CLOUD_URL),
-        help="URL Players use to dial back to this server, default: this server on loopback",
+        help="URL Players use to dial back to this server, default: the --host address, "
+        "or loopback for a wildcard host",
     )

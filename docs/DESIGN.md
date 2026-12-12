@@ -123,6 +123,7 @@ flowchart TB
 - `pubsub/base.py`: `PubSubNode` and `Transport`, the transport interface. One node is one entity's pub/sub server.
 - `pubsub/zmq_node.py`: the ZeroMQ implementation. One bound PUB socket, one SUB socket per peer, CURVE on every link.
 - `pubsub/memory.py`: an in process implementation used by unit tests.
+- `hosts.py`: the rules for the bind and advertise hosts of the data plane. The Cloud Service applies them to its Players' hosts at startup. The module lies outside `pubsub/`, so the Cloud Service still loads no data plane module.
 - `mesh.py`: `MeshSession`. Role based topic rules, message envelopes, status heartbeats, peer liveness and readiness. It is transport agnostic.
 - `participant.py`: `MeshParticipant`. The entity side of the session handshake. Robot, User and Player all reuse it.
 - `control.py`: the control channel (WebSocket or in memory) and request and response correlation.
@@ -269,6 +270,8 @@ Phases:
 - Before `session_active`, the members publish only status. The Robot rejects motion commands.
 - At `session_active` the Robot arms and starts publishing sensor data. The User enables motion commands once it has seen an armed status from the Robot.
 
+The Player answers every sample, also one that arrives before its own copy of `session_active`. The Cloud Service sends the three copies at once, and the Robot publishes its first sample as soon as its copy arrives, so that sample can reach the Player first. A review proposed to drop such samples. That would drop the first sample of an honest Robot, and a Robot that publishes early gains nothing from the answer.
+
 ### 4.5 When the Player starts
 
 The brief can be read two ways. The overview says the cloud component is spawned when the robot turns on. The functional requirements say the cloud pub/sub server is spawned when a user requests a connection.
@@ -279,7 +282,7 @@ The cost is one interpreter start on the connect path, which the benchmark repor
 
 ## 5. Control plane protocol
 
-JSON text frames. Every message has a `type`. Requests from the User carry a `req_id` that the reply echoes. Robot, User and Player use the same session messages.
+JSON text frames. Every message has a `type`. Requests from the User carry a `req_id` of at most 64 characters, which the reply echoes. Robot, User and Player use the same session messages.
 
 Robot to Cloud:
 
@@ -333,8 +336,8 @@ Rules:
 - An advertised endpoint must match `tcp://<host>:<port>` with a concrete host and a port from 1 to 65535. The Cloud Service rejects anything else, so a member cannot make its peers dial other schemes or wildcard addresses. A loopback or link local address is accepted only when every member of the session has its control connection over loopback. Otherwise such an address would point a peer on another host at a port on its own host.
 - The Cloud Service never blocks a connection's reader on session setup. Setup runs as its own task.
 - `disconnect_robot` ends an active session that belongs to the calling connection. An unknown session and another user's session get the same answer, `SESSION_NOT_FOUND`. During setup the answer is `BAD_REQUEST`: a user cancels a setup by closing its connection.
-- A control message is at most 64 KiB and nests at most 32 levels deep. Client and server both enforce it on what they receive, and the Cloud Service also on what it sends: a robot list that would not fit is cut, and any other reply that would not fit becomes an `INTERNAL_ERROR`. The JSON parser's own depth limit follows the C stack: on Linux and macOS, Python 3.14 parses 20 000 levels, and on Windows it stops much earlier. The explicit limit gives every platform the same rule. The mesh applies the same depth limit to the header and the payload of a topic message.
-- Eight malformed messages in a row close the connection.
+- A control message is at most 64 KiB and nests at most 32 levels deep. Client and server both enforce it on what they receive, and the Cloud Service also on what it sends: a robot list that would not fit is cut, and any other reply that would not fit becomes an `INTERNAL_ERROR` with the same `req_id`. The limit on the `req_id` keeps that error within 64 KiB: a request with a longer one is refused with `BAD_REQUEST` before it takes effect. The JSON parser's own depth limit follows the C stack: on Linux and macOS, Python 3.14 parses 20 000 levels, and on Windows it stops much earlier. The explicit limit gives every platform the same rule. The mesh applies the same depth limit to the header and the payload of a topic message.
+- Eight malformed messages in a row close the connection. A request with a malformed field, such as a robot id with a slash, counts as a malformed message.
 - A robot or a user beyond `max_connections` is refused with `CAPACITY_EXCEEDED` and WebSocket close code 1013. Players do not count against it, because `max_sessions` bounds them. All connections together, unidentified ones included, are capped at `max_connections + max_sessions` in the same way.
 - A WebSocket handshake that carries an `Origin` header is refused with HTTP status 403 (section 10).
 - Once shutdown has begun, `connect_robot` is answered with `SERVER_SHUTDOWN`.
@@ -343,7 +346,7 @@ Error codes: `BAD_REQUEST`, `UNAUTHORIZED`, `UNSUPPORTED_VERSION`, `DUPLICATE_RO
 
 Session close reasons: `user_requested`, `user_disconnected`, `robot_disconnected`, `robot_heartbeat_timeout`, `player_exited`, `setup_failed`, `server_shutdown`.
 
-Players dial back to the control plane on loopback by default. `--player-cloud-url` overrides the address for Players that run on another host, or when the server certificate does not cover a loopback name.
+By default Players dial back to the control plane at the `--host` address, or on loopback when `--host` is a wildcard address. `--player-cloud-url` overrides the address for Players that run on another host, or when the server certificate does not cover a loopback name.
 
 ## 6. Data plane
 
@@ -468,7 +471,7 @@ This is the same idea as the velocity command timeout on a mobile base. It bound
 
 `stop` needs no lease, no epoch and no arming. The Robot reads no other field of a stop payload, so nothing in the payload can cause a rejection. The one stop the Robot rejects is a stop its motor driver failed to carry out: it answers `command_rejected` with reason `driver_error`, keeps `state: moving` with `fault: stop_failed`, and keeps calling the driver. The client repeats `stop` every `stop_retry_interval` (0.2 s), for at most `stop_confirm_timeout` (3 s), until the Robot confirms one of these commands. The confirmation is the Robot's `command_executed` event that carries the sequence number of a stop of this call, with `state: idle`. A plain `idle` status proves nothing: the Robot may have published it before the motion began, and a review found a stop that was confirmed that way while the robot was driving. Without a confirmation the CLI prints `STOP NOT CONFIRMED` together with the time the lease can still run.
 
-The client also remembers that a stop is owed. Commands on the command topic are numbered in the order they leave: a pub/sub node sends in the order of the publish calls, and the transport contract tests hold both transports to that. A stop is owed from the first motion command until the Robot confirms a stop with a higher number. A motion command whose send was cancelled half way counts as sent under its own number, so the next confirmed stop answers for it. A `drive` that follows a stop is a new order and owes a stop again. When the operator leaves, the client sends a stop once more if one is owed, whatever the last status said. The CLI exits with code 4 if that stop stays unconfirmed, also when the request that ends the session fails at the same time. A session that the other side ends first leaves nobody to ask. An end before the operator's last line exits with code 3. An end after it, also one that comes while the request to end the session is under way, exits with code 0, or with code 4 when a stop is still owed. Ctrl+C follows the same rule: the client sends the stop while it closes, and the CLI exits with code 4 when that stop stays unconfirmed. The Robot program ranks its own code 4 above an interrupt in the same way. A robot last seen moving gets the stop as well, also when no order of this session moved it and also after its loss, because the link towards it may still work. `disconnect()` reports a stop as confirmed only when no motion command of the session went out after it.
+The client also remembers that a stop is owed. Commands on the command topic are numbered in the order they leave: a pub/sub node sends in the order of the publish calls, and the transport contract tests hold both transports to that. A stop is owed from the first motion command until the Robot confirms a stop with a higher number. A motion command whose send was cancelled half way counts as sent under its own number, so the next confirmed stop answers for it. A `drive` that follows a stop is a new order and owes a stop again. When the operator leaves, the client sends a stop once more if one is owed, whatever the last status said. The CLI exits with code 4 if that stop stays unconfirmed, also when the request that ends the session fails at the same time. A session that the other side ends first leaves nobody to ask. An end before the operator's last line exits with code 3. An end after it, also one that comes while the request to end the session is under way, exits with code 0, or with code 4 when a stop is still owed. Ctrl+C follows the same rule: the client sends the stop while it closes, and the CLI exits with code 4 when that stop stays unconfirmed. The Robot program ranks its own code 4 above an interrupt in the same way. A robot last seen moving gets the stop as well, also when no order of this session moved it and also after its loss, because the link towards it may still work. The Robot's goodbye, a status with `state: offline`, changes nothing the client knows about the wheels. `disconnect()` reports a stop as confirmed only when no motion command of the session went out after it.
 
 The Robot refuses a session whose `command_ttl` is longer than its own `max_command_ttl` (10 s). The lease bounds how long the Robot moves without hearing from its operator, so the Robot owns the upper limit and the Cloud Service cannot raise it.
 
@@ -476,7 +479,7 @@ The Robot refuses a session whose `command_ttl` is longer than its own `max_comm
 
 The Robot keeps an `epoch` counter and publishes it in every status message. A motion command must carry the current epoch. Every safety stop increments the epoch.
 
-A `forward` that was buffered before a safety stop carries the old epoch and is rejected when it finally arrives. After a safety stop the client clears the operator's intent and waits for a new command. The Robot never resumes motion by itself.
+A `forward` that was buffered before a safety stop carries the old epoch and is rejected when it finally arrives. A motion command that arrives after the lease has run out, before the watchdog's next tick, causes that safety stop itself and is rejected as `stale_epoch`, whatever epoch it names. After a safety stop the client clears the operator's intent and waits for a new command. The Robot never resumes motion by itself.
 
 Fencing tokens solve the same problem for distributed locks: a holder that paused must not act on an expired lease.
 
@@ -526,7 +529,7 @@ The same holds when the Robot program shuts down. The watchdog thread ends with 
 
 A process crash is outside the reach of software in that process. Real hardware needs a motor controller watchdog for that case. `FakeJetBot` stops its motors at interpreter exit, as the real SDK does. The guard assumes that driver calls return promptly, because it holds its lock while it talks to the motors.
 
-The guard also logs while it holds its lock, and `FakeJetBot` logs inside every driver call. A write to stderr blocks while the terminal is paused with Ctrl+S, while a console window has a text selection, or while the reader of a pipe has stalled, and a write made under the lock keeps the lock that long. The Robot therefore writes its log from a thread of its own (`BackgroundHandler` in `common/logging_utils.py`). A thread that logs puts the formatted line on a queue, which never blocks. A stderr that takes no output then holds back only the log, and the watchdog stops the motors at the deadline. Up to 10,000 lines, about 9 MB, wait in memory meanwhile. Later lines are dropped, and a line in the log says how many. The other programs write stderr directly: none of them holds a lock that a safety thread needs, and the Player's forced exit (`os._exit`) would lose the lines still in a queue.
+The guard also logs while it holds its lock, and `FakeJetBot` logs inside every driver call. A write to stderr blocks while the terminal is paused with Ctrl+S, while a console window has a text selection, or while the reader of a pipe has stalled, and a write made under the lock keeps the lock that long. The Robot therefore writes its log from a thread of its own (`BackgroundHandler` in `common/logging_utils.py`). A thread that logs puts the formatted line on a queue, which never blocks. A stderr that takes no output then holds back only the log, and the watchdog stops the motors at the deadline. Up to 10,000 lines, about 9 MB, wait in memory meanwhile. Later lines are dropped, and a line in the log says how many. At exit the Robot waits at most 2 s for the lines still queued. The interpreter's own exit would wait for a stalled stderr without end, so the program then leaves with `os._exit` and keeps its exit code. The other programs write stderr directly: none of them holds a lock that a safety thread needs, and the Player's forced exit (`os._exit`) would lose the lines still in a queue.
 
 ### 7.4 Triggers
 
@@ -537,7 +540,7 @@ Each of these stops the motors and increments the epoch:
 - Session closed by the Cloud Service.
 - Control connection lost, or `heartbeat_ack` missing for `heartbeat_timeout`. The motors stop first and the dead connection is closed afterwards, because closing a half open connection can take seconds.
 - Driver error while applying a command.
-- The Robot program shuts down.
+- The Robot program shuts down. The guard also disarms, so no command moves the motors during the shutdown.
 
 Worst case time to stop after the operator's commands stop arriving is `command_ttl` plus one watchdog tick (50 ms). The common cases are faster: a crashed operator process closes its WebSocket and the Cloud Service notifies the Robot at once, and a clean exit publishes `state: offline`.
 
@@ -545,7 +548,7 @@ If the Robot to User direction fails while User to Robot still works, the operat
 
 ### 7.5 Command validation
 
-A command is `{"command": name, "speed"?: number, "epoch"?: int}`. Names: `forward`, `backward`, `left`, `right`, `stop`. `speed` is optional, defaults to the Robot's configured speed, and must be a number in (0, 1]. NaN, infinity and an integer too large for a float are refused like any other value outside the range. Anything else is rejected with a `command_rejected` event and the motors are left unchanged.
+A command is `{"command": name, "speed"?: number, "epoch"?: int}`. Names: `forward`, `backward`, `left`, `right`, `stop`. `speed` is optional, defaults to the Robot's configured speed, and must be a number in (0, 1]. NaN, infinity and an integer too large for a float are refused like any other value outside the range. Anything else is rejected with a `command_rejected` event and the motors are left unchanged. The client ends the operator's intent when the Robot rejects one of its commands. The commands of an intent are numbered from its first command on, so the client knows them by number, also when the rejection comes back before the publish call of the command has returned.
 
 The event names the reason: `invalid_command`, `invalid_speed`, `not_armed`, `missing_epoch`, `stale_epoch` or `driver_error`. A motion command without an epoch is refused, so a client that ignores the fencing protocol cannot move the robot.
 
@@ -790,7 +793,7 @@ Boundaries stated plainly:
 - Motion commands carry an `epoch` field next to `command`. `{"command": "stop"}` is sent exactly as the brief shows it.
 - The brief does not say how long `forward` drives. A motion command is a lease of `command_ttl` seconds that the User's client renews while the operator wants motion (section 7.1).
 - Each entity prints received data through its logger. The Player's lines appear in the Cloud Service terminal with a `player` prefix.
-- Advertised hosts are hostnames or IPv4 addresses. IPv6 literals are rejected because the data plane sockets are not configured for IPv6. The Robot, the User and the Cloud Service check their data plane hosts at startup: an IPv6 bind address is refused, and a wildcard bind address (`0.0.0.0`, `::`, `*` or the empty string) binds every IPv4 interface and needs an advertise host.
+- Advertised hosts are hostnames or IPv4 addresses. IPv6 literals are rejected because the data plane sockets are not configured for IPv6. The Robot, the User and the Cloud Service check their data plane hosts at startup: an IPv6 bind address is refused, and a wildcard bind address (`0.0.0.0`, `::`, `*` or the empty string) binds every IPv4 interface and needs an advertise host. Any other bind address must pass the endpoint rule of section 5, also when an advertise host is set.
 - All three hosts can reach each other's advertised addresses. This holds on one machine, a LAN or a VPN.
 - "The 5 points mentioned above" in the evaluation table is read as both the five functional requirements and the five bonus topics. The README addresses each list explicitly.
 
