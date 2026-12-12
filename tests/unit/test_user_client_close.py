@@ -6,11 +6,13 @@ import asyncio
 
 import pytest
 
-from common.errors import ChannelClosed
+from common.control import ControlChannel
+from common.errors import ChannelClosed, ControlConnectError, MeshError
 from common.protocol import ConnectRobot, Hello, Welcome
 from common.topics import Role
 from tests.harness import CloudEnd, MemberHarness
 from tests.helpers import ROBOT_ID, eventually
+from tests.system import InProcessCloud
 from tests.unit.test_user_client import PATIENT, _connect_session, _RobotHolder
 from tests.unit.test_user_client import _start_client as _start_client_and_greet
 from user.client import UserClient
@@ -51,6 +53,50 @@ async def test_a_start_that_is_cancelled_releases_the_connection_and_its_tasks()
     assert not client.connected
     assert _client_tasks() == []
     await harness.close()
+
+
+async def test_a_start_during_another_is_refused_and_close_leaves_no_connection_open() -> None:
+    async with InProcessCloud() as cloud:
+        dialling, gate = asyncio.Event(), asyncio.Event()
+
+        async def slow_connect() -> ControlChannel:
+            dialling.set()
+            await gate.wait()
+            return await cloud.connect()
+
+        config = UserConfig(user_id="alice", request_timeout=PATIENT)
+        client = UserClient(config, transport=cloud.network.transport(), connect=slow_connect)
+        first = asyncio.create_task(client.start())
+        try:
+            await asyncio.wait_for(dialling.wait(), PATIENT)
+            # The first start is still dialling. The second is refused before it dials.
+            with pytest.raises(MeshError, match="already started"):
+                await asyncio.wait_for(client.start(), 1.0)
+            gate.set()
+            await asyncio.wait_for(first, PATIENT)
+            assert client.connected
+            assert cloud.server.connection_count == 1
+        finally:
+            gate.set()
+            await client.close()
+            await asyncio.gather(first, return_exceptions=True)
+        await eventually(lambda: cloud.server.connection_count == 0, what="no open connection")
+        assert _client_tasks() == []
+
+
+async def test_a_start_whose_connection_failed_can_be_tried_again() -> None:
+    async with InProcessCloud() as cloud:
+        config = UserConfig(user_id="alice", request_timeout=PATIENT)
+        client = UserClient(config, transport=cloud.network.transport(), connect=cloud.connect)
+        try:
+            cloud.refuse_connections = True
+            with pytest.raises(ControlConnectError):
+                await client.start()
+            cloud.refuse_connections = False  # the cloud service is reachable again
+            await asyncio.wait_for(client.start(), PATIENT)
+            assert client.connected
+        finally:
+            await client.close()
 
 
 class _HeldClose:

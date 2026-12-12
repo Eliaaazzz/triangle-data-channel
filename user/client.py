@@ -75,6 +75,7 @@ class UserClient:
         self._tasks = TaskSet(self._logger)
         self._teardown = Teardown(self._release, name=f"user-close-{config.user_id}")
 
+        self._start_called = False
         self._started = False
         self._connecting = False
         self._closed = False
@@ -111,10 +112,22 @@ class UserClient:
     # ------------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:
-        """Open the control channel and complete the ``hello`` -> ``welcome`` handshake."""
-        if self._started or self._closed:
+        """Open the control channel and complete the ``hello`` -> ``welcome`` handshake.
+
+        A client starts once. Every later call raises ``MeshError``, also one that comes
+        while the first is still under way. A start whose connection could not be opened
+        leaves the client as it was, so it may be called again.
+        """
+        if self._start_called or self._closed:
             raise MeshError("user client was already started")
-        channel = await self._connect()
+        # Set before the first await. A second start in the meantime would open a connection
+        # of its own and overwrite this call's control client and welcome.
+        self._start_called = True
+        try:
+            channel = await self._connect()
+        except BaseException:
+            self._start_called = False  # nothing was opened
+            raise
         if self._closed:
             # close() ran while the connection was being opened: nobody will release it.
             await channel.close()
