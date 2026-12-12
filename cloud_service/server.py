@@ -396,8 +396,8 @@ class CloudServer:
                 CloseReason.ROBOT_HEARTBEAT_TIMEOUT,
                 "the robot stopped sending heartbeats",
             )
-        # Only a robot that is online expires, and its record holds the connection it
-        # registered on.
+        # Only a robot whose record is still marked online expires, and that record holds the
+        # connection it registered on.
         assert isinstance(expired.connection, Connection)
         # The peer may be gone. A close handshake with it must not stall the sweep.
         self._tasks.spawn(

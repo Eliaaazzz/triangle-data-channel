@@ -139,6 +139,30 @@ def test_missed_heartbeats_expire_a_robot_exactly_once(
     assert [row.status for row in registry.list()] == [STATUS_OFFLINE]
 
 
+def test_list_and_connect_call_a_robot_offline_the_instant_its_heartbeat_expires(
+    registry: RobotRegistry, clock: Clock
+) -> None:
+    connection = object()
+    registry.register("jetbot-01", "inst-a", "key-a", connection)
+    clock.now += TIMEOUT  # exactly at the limit the robot is online, as the sweep sees it
+    assert [row.status for row in registry.list()] == [STATUS_ONLINE]
+    with pytest.raises(CloudError) as error:
+        registry.register("jetbot-01", "inst-b", "key-b", object())
+    assert code_of(error) == ErrorCode.DUPLICATE_ROBOT_ID.value
+    registry.reserve("jetbot-01", "session-1", "alice")
+    assert registry.expire() == []
+
+    clock.now += 0.01  # past the limit, and the sweep has not run yet
+    assert [row.status for row in registry.list()] == [STATUS_OFFLINE]
+    with pytest.raises(CloudError) as error:
+        registry.reserve("jetbot-01", "session-2", "bob")
+    assert code_of(error) == ErrorCode.ROBOT_OFFLINE.value
+    # Asking changed nothing. The sweep still takes the robot offline and hands over the
+    # connection to close and the session to end.
+    [expired] = registry.expire()
+    assert (expired.connection, expired.session_id) == (connection, "session-1")
+
+
 def test_heartbeats_keep_a_robot_alive(registry: RobotRegistry, clock: Clock) -> None:
     connection = object()
     registry.register("jetbot-01", "inst-a", "key-a", connection)
