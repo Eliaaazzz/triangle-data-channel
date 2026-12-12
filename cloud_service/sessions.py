@@ -408,15 +408,11 @@ class SessionManager:
         timeout = self._config.member_send_timeout
         try:
             await self._bring_up(session)
-            # No await between this check and the state change: an external failure either
-            # lands before (and is raised here) or finds the session ACTIVE and closes it.
-            session.raise_if_failed()
-            session.state = SessionState.ACTIVE
+            await self._activate(session, req_id)
         except CloudError as exc:
             _logger.warning("session %s: setup failed: %s", session.session_id, exc)
             await self._close(session, CloseReason.SETUP_FAILED, exc.message)
             await user.try_send(Error(code=exc.code, message=exc.message, req_id=req_id), timeout)
-            return
         except Exception:
             _logger.exception("session %s: setup crashed", session.session_id)
             await self._close(session, CloseReason.SETUP_FAILED, "internal error")
@@ -424,32 +420,12 @@ class SessionManager:
                 code=ErrorCode.INTERNAL_ERROR.value, message="setup failed", req_id=req_id
             )
             await user.try_send(error, timeout)
-            return
         except asyncio.CancelledError:
             # Nobody cancels a setup on purpose. asyncio.run does when the interpreter is
             # interrupted (Python 3.10 cancels every task at the first Ctrl+C). Whoever
             # waits for this session must still see it close.
             await self._close(session, CloseReason.SERVER_SHUTDOWN, "the setup was cancelled")
             raise
-        _logger.info(
-            "session %s: active after %.3f s",
-            session.session_id,
-            self._clock() - session.created_at,
-        )
-        # Every member learns that the session is active (docs/DESIGN.md section 4.4). Only the
-        # user's copy carries the req_id: it is the terminal reply to connect_robot.
-        await asyncio.gather(
-            *(
-                member.connection.try_send(
-                    SessionActive(
-                        session_id=session.session_id,
-                        req_id=req_id if member.role is Role.USER else None,
-                    ),
-                    timeout,
-                )
-                for member in session.members.values()
-            )
-        )
 
     async def _bring_up(self, session: Session) -> None:
         """Run the handshake of docs/DESIGN.md section 4.2. Raise ``CloudError`` on failure."""
@@ -488,6 +464,29 @@ class SessionManager:
 
         # Step 4: every member proves its links end to end.
         await self._wait_for_members(session, everyone, "meshed", deadline, "verify the mesh")
+
+    async def _activate(self, session: Session, req_id: str) -> None:
+        """Tell every member that the session is active. Raise ``CloudError`` on failure.
+
+        The Robot arms at its copy (docs/DESIGN.md section 4.4). The User's copy carries the
+        req_id: it is the terminal reply to connect_robot, so it is sent only once the copies
+        for the Robot and the Player went out. A copy that does not go out fails the setup,
+        which closes the session and answers the user with an error.
+        """
+        robot, player = session.members[Role.ROBOT], session.members[Role.PLAYER]
+        notice = SessionActive(session_id=session.session_id)
+        await _finish_all(self._send(robot, notice), self._send(player, notice))
+        # No await between this check and the state change: an external failure either lands
+        # before (and is raised here) or finds the session ACTIVE and closes it.
+        session.raise_if_failed()
+        session.state = SessionState.ACTIVE
+        _logger.info(
+            "session %s: active after %.3f s",
+            session.session_id,
+            self._clock() - session.created_at,
+        )
+        reply = SessionActive(session_id=session.session_id, req_id=req_id)
+        await self._send(session.members[Role.USER], reply)
 
     async def _launch_player(self, session: Session) -> None:
         spec = PlayerSpec(session.session_id, session.robot_id, session.player_token)

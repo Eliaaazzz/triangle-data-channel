@@ -45,15 +45,20 @@ from tests.system import (
     failed_with,
     fast_cloud_config,
     nothing_left_behind,
+    scripted_mesh,
     scripted_player,
     scripted_robot,
     scripted_session,
     scripted_user,
+    stalling_robot,
+    stalling_user,
 )
 
 # Scripted robots send no heartbeats, so these tests use a timeout they never reach.
 PATIENT = {"heartbeat_timeout": 30.0}
 QUIET = 0.05  # long enough for a wrongly sent message to arrive
+# How long the cloud service waits for a send that a test holds back, before it gives up.
+EXPIRES = 0.3
 
 
 @pytest.fixture
@@ -588,6 +593,53 @@ async def test_shutdown_during_setup_answers_the_pending_request(cloud: InProces
     await closed_with(player, CloseReason.SETUP_FAILED)
     await failed_with(user, ErrorCode.SERVER_SHUTDOWN)
     assert cloud.launcher.running == 0
+
+
+# ------------------------------------------------------------------ notices that do not go out
+
+
+async def test_a_robot_that_misses_session_active_fails_the_connect_and_a_retry_works() -> None:
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES, **PATIENT)) as cloud:
+        robot, robot_link = await stalling_robot(cloud)
+        user = await scripted_user(cloud)
+        robot_link.hold_on = SessionActive
+        player, _ = await scripted_mesh(cloud, robot, user)
+
+        # The reply to the user waits for the robot's copy, which never goes out.
+        await player.expect(SessionActive)
+        notice = await closed_with(user, CloseReason.SETUP_FAILED)
+        error = await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
+        assert error.message == notice.detail == "the robot is unreachable"
+        await closed_with(robot, CloseReason.SETUP_FAILED)
+        await closed_with(player, CloseReason.SETUP_FAILED)
+        assert robot_link.abandoned == 1
+        await nothing_left_behind(cloud)
+
+        # The robot heard the end, so it keeps its connection and takes the next session.
+        robot_link.hold_on = None
+        await scripted_session(cloud, robot, user, req_id="connect-2")
+
+
+async def test_a_user_that_misses_session_active_ends_the_session_and_a_retry_works() -> None:
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES, **PATIENT)) as cloud:
+        robot = await scripted_robot(cloud)
+        user, user_link = await stalling_user(cloud)
+        user_link.hold_on = SessionActive
+        player, _ = await scripted_mesh(cloud, robot, user)
+
+        # Robot and Player are told first. Without the reply the operator knows nothing of
+        # the session, so it ends at once and the robot is free.
+        for member in (robot, player):
+            await member.expect(SessionActive)
+            notice = await closed_with(member, CloseReason.SETUP_FAILED)
+            assert notice.detail == "the user is unreachable"
+        await closed_with(user, CloseReason.SETUP_FAILED)
+        await failed_with(user, ErrorCode.PEER_SETUP_FAILED)
+        assert user_link.abandoned == 1
+        await nothing_left_behind(cloud)
+
+        user_link.hold_on = None
+        await scripted_session(cloud, robot, user, req_id="connect-2")
 
 
 # ---------------------------------------------------- shutdown and interrupted setups

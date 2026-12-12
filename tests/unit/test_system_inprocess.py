@@ -14,13 +14,15 @@ from collections.abc import AsyncIterator
 import pytest
 
 from common import teleop
+from common.control import Connector, ControlChannel
 from common.errors import CloudError, ErrorCode
+from common.protocol import SessionActive
 from common.topics import Role
 from robot.agent import RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
 from tests.helpers import ROBOT_ID, eventually
-from tests.system import InProcessCloud, fast_cloud_config
+from tests.system import InProcessCloud, StallingChannel, fast_cloud_config
 from user.client import UserClient
 from user.config import UserConfig
 from user.session import (
@@ -31,6 +33,8 @@ from user.session import (
 )
 
 WAIT = 3.0
+# How long the cloud service waits for a send that a test holds back, before it gives up.
+EXPIRES = 0.3
 
 
 class Deployment:
@@ -43,7 +47,9 @@ class Deployment:
         self.users: list[UserClient] = []
         self._runs: list[asyncio.Task[None]] = []
 
-    async def robot(self, robot_id: str = ROBOT_ID) -> RobotAgent:
+    async def robot(
+        self, robot_id: str = ROBOT_ID, *, connect: Connector | None = None
+    ) -> RobotAgent:
         config = RobotConfig(
             robot_id,
             sensor_interval=0.05,
@@ -54,7 +60,7 @@ class Deployment:
         agent = RobotAgent(
             config,
             transport=self.cloud.network.transport(),
-            connect=self.cloud.connect,
+            connect=connect or self.cloud.connect,
             driver=driver,
         )
         self.robots[robot_id], self.drivers[robot_id] = agent, driver
@@ -91,6 +97,32 @@ async def deployment() -> AsyncIterator[Deployment]:
             yield deployment
         finally:
             await deployment.close()
+
+
+@pytest.fixture
+async def impatient() -> AsyncIterator[Deployment]:
+    """A deployment whose cloud service gives up on a send to a member after ``EXPIRES``."""
+    async with InProcessCloud(fast_cloud_config(member_send_timeout=EXPIRES)) as cloud:
+        deployment = Deployment(cloud)
+        try:
+            yield deployment
+        finally:
+            await deployment.close()
+
+
+def stalling_links(cloud: InProcessCloud, links: list[StallingChannel]) -> Connector:
+    """A connector to ``cloud`` that adds the cloud's end of each new link to ``links``.
+
+    The test holds back a type of message on a link by setting ``hold_on`` on that end.
+    """
+
+    async def connect() -> ControlChannel:
+        client, server_end = StallingChannel.pair("client", "cloud")
+        links.append(server_end)
+        cloud.serve(server_end)
+        return client
+
+    return connect
 
 
 def last(driver: FakeJetBot) -> str | None:
@@ -326,3 +358,24 @@ async def test_the_renewals_of_a_lost_command_start_no_motion_once_the_link_retu
             assert all(call[0] != teleop.FORWARD for call in history)
         finally:
             await deployment.close()
+
+
+async def test_a_connect_fails_when_the_robot_is_not_told_it_is_active_and_a_retry_works(
+    impatient: Deployment,
+) -> None:
+    cloud = impatient.cloud
+    links: list[StallingChannel] = []
+    agent = await impatient.robot(connect=stalling_links(cloud, links))
+    user = await impatient.user()
+    links[0].hold_on = SessionActive
+    with pytest.raises(CloudError) as error:
+        await user.connect_robot(ROBOT_ID)
+    assert error.value.code == ErrorCode.PEER_SETUP_FAILED.value
+
+    # The robot was told that the session closed, so it takes the next one on the same link.
+    links[0].hold_on = None
+    session = await user.connect_robot(ROBOT_ID)
+    assert session.active
+    await eventually(lambda: agent.guard.snapshot().armed, what="robot armed")
+    assert len(links) == 1
+    await eventually(lambda: cloud.launcher.running == 1, what="only the new player runs")

@@ -252,13 +252,17 @@ class InProcessCloud:
         """
         if self.refuse_connections:
             raise ControlConnectError("in process cloud refuses connections")
-        self._count += 1
         kind = _RemoteChannel if remote else MemoryChannel
-        client, server_end = kind.pair(f"client-{self._count}", "cloud")
+        client, server_end = kind.pair(f"client-{self._count + 1}", "cloud")
+        self.serve(server_end)
+        return client
+
+    def serve(self, server_end: ControlChannel) -> None:
+        """Serve the cloud's end of a channel pair the test built, such as one that fails a send."""
+        self._count += 1
         self._tasks.spawn(
             self.server.handle_connection(server_end), name=f"connection-{self._count}"
         )
-        return client
 
     async def scripted(self, *, remote: bool = False) -> ScriptedPeer:
         """A raw control connection driven message by message from the test."""
@@ -270,10 +274,7 @@ class InProcessCloud:
 
     async def scripted_on(self, client: MemoryChannel, server_end: MemoryChannel) -> ScriptedPeer:
         """Like ``scripted``, on a channel pair the test built, such as one that fails a send."""
-        self._count += 1
-        self._tasks.spawn(
-            self.server.handle_connection(server_end), name=f"connection-{self._count}"
-        )
+        self.serve(server_end)
         peer = ScriptedPeer(client)
         self._scripted.append(peer)
         return peer
@@ -384,6 +385,24 @@ async def scripted_session(
     req_id: str = "connect-1",
 ) -> tuple[ScriptedPeer, str]:
     """Walk three scripted members through the whole handshake. Return Player and session id."""
+    player, session_id = await scripted_mesh(cloud, robot, user, robot_id=robot_id, req_id=req_id)
+    for member in (player, robot, user):
+        await member.expect(SessionActive)
+    return player, session_id
+
+
+async def scripted_mesh(
+    cloud: InProcessCloud,
+    robot: ScriptedPeer,
+    user: ScriptedPeer,
+    *,
+    robot_id: str = ROBOT_ID,
+    req_id: str = "connect-1",
+) -> tuple[ScriptedPeer, str]:
+    """Walk three scripted members up to their ``mesh_ready`` reports. Return Player and id.
+
+    The cloud service is left to declare the session active.
+    """
     cloud.launcher.silent = True
     await user.send(ConnectRobot(req_id=req_id, robot_id=robot_id))
     player, spec = await scripted_player(cloud)
@@ -397,8 +416,6 @@ async def scripted_session(
     for member in (player, robot, user):
         await member.expect(SessionPeers)
         await member.send(MeshReady(session_id=session_id))
-    for member in (player, robot, user):
-        await member.expect(SessionActive)
     return player, session_id
 
 
