@@ -327,15 +327,18 @@ def test_main_says_with_its_exit_code_that_the_motors_did_not_stop(
 
 
 @pytest.mark.parametrize("stop_failed", [False, True])
+@pytest.mark.parametrize("wait_ends", ["at its timeout", "with ctrl_c"])
 def test_main_leaves_with_its_exit_code_when_stderr_takes_no_output(
-    monkeypatch: pytest.MonkeyPatch, stop_failed: bool
+    monkeypatch: pytest.MonkeyPatch, stop_failed: bool, wait_ends: str
 ) -> None:
-    # The interpreter's exit would wait for the queued log lines without end.
+    # The interpreter's exit would wait for the queued log lines without end. A Ctrl+C that
+    # ends the wait for them must not carry main() to that exit.
     guard = Mock(snapshot=Mock(return_value=Mock(stop_failed=stop_failed)))
     agent = Mock(run=AsyncMock(), close=AsyncMock(), guard=guard)
     monkeypatch.setattr(cli, "RobotAgent", Mock(return_value=agent))
     monkeypatch.setattr(cli, "setup_logging", Mock())
-    drain = Mock(return_value=False)
+    timeout = wait_ends == "at its timeout"
+    drain = Mock(return_value=False) if timeout else Mock(side_effect=KeyboardInterrupt)
     monkeypatch.setattr(cli, "drain", drain)
     exits: list[int] = []
     monkeypatch.setattr(os, "_exit", exits.append)

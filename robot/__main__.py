@@ -79,9 +79,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     code = _serve(config, outcome)
     # A robot that could not stop its motors says so with its exit code, whatever ended it.
     code = code if outcome.motors_stopped else EXIT_STOP_FAILED
-    if not drain(LOG_DRAIN_TIMEOUT):
-        # stderr takes no output, and the interpreter's exit would wait for it without end.
-        # A supervisor learns from the exit code whether the motors stopped: leave with it now.
+    try:
+        drained = drain(LOG_DRAIN_TIMEOUT)
+    except KeyboardInterrupt:
+        # Ctrl+C again while the lines wait: the operator wants out, and the exit code must
+        # still say whether the motors stopped.
+        drained = False
+    if not drained:
+        # The interpreter's exit would wait for a stalled stderr without end. A supervisor
+        # learns from the exit code whether the motors stopped: leave with it now.
         os._exit(code)
     return code
 
