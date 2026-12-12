@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from common.config import require_positive
@@ -222,27 +222,29 @@ class UserSession:
     # ------------------------------------------------------------------ commands and notes
 
     async def drive(self, name: str, speed: float | None = None) -> None:
-        """Validate, arm check, publish a motion command, and start lease renewal.
+        """Validate, wait for the robot, publish a motion command, and start lease renewal.
+
+        The command goes out once a recent status of the robot says that it is armed and that
+        it hears this operator. A command to a robot that cannot hear it would be lost.
 
         The latest request wins. A call ends the motion of an earlier one at once. A
         ``stop()`` or another ``drive()`` that arrives while this call still waits for the
-        robot to arm ends it with ``SessionNotReady``, and nothing is published. The same
-        error ends a call whose motion was cancelled while the command was on its way: the
+        robot ends it with ``SessionNotReady``, and nothing is published. The same error
+        ends a call whose motion was cancelled while the command was on its way: the
         command may have reached the robot, nothing renews it, and ``stop_owed`` stays true.
         """
         validated = _validate_motion_command(name, speed)
         self._require_ready_for_drive()
         # A new intent id for this request, before it waits: two calls that wait for the
-        # robot to arm must not share one, or the one that wakes first wins.
+        # robot must not share one, or the one that wakes first wins.
         self._clear_intent()
         requested_at = self._intent_id
-        await self._wait_until_armed()
+        robot = await self._wait_until_ready_to_move()
         if self._intent_id != requested_at:
             raise SessionNotReady("a later stop or drive request replaced this one")
         self._require_ready_for_drive()
-        assert self._robot is not None
 
-        command = Command(name=validated.name, speed=validated.speed, epoch=self._robot.epoch)
+        command = Command(name=validated.name, speed=validated.speed, epoch=robot.epoch)
         payload = command.to_payload()
         self._clear_intent()
         intent_id = self._intent_id
@@ -263,7 +265,7 @@ class UserSession:
             # for motion.
             raise SessionNotReady("the motion was cancelled while its command was on the way")
         self._renewal_task = self._tasks.spawn(
-            self._renew_loop(intent_id, payload),
+            self._renew_loop(intent_id, replace(command, renewal=True).to_payload()),
             name=f"renew-{self.session_id}",
         )
 
@@ -401,13 +403,26 @@ class UserSession:
         if not self._mesh.peer_alive(Role.ROBOT):
             raise SessionNotReady("robot peer is lost")
 
-    async def _wait_until_armed(self) -> None:
+    async def _wait_until_ready_to_move(self) -> RobotStatus:
+        """Wait up to ``arm_wait_timeout`` for a status that lets a motion command go out.
+
+        Return that status: a recent one of an armed robot that hears this operator.
+        """
         deadline = self._clock() + self._arm_wait_timeout
-        while self._robot is None or not self._robot.armed:
+        while True:
+            robot = self.robot
+            if robot is None:
+                problem = "no recent status from the robot"
+            elif not robot.armed:
+                problem = "robot did not report armed in time"
+            elif Role.USER.value not in self._mesh.peer_hears(Role.ROBOT):
+                problem = "the robot does not hear this operator"
+            else:
+                return robot
             self._require_ready_for_drive()
             remaining = deadline - self._clock()
             if remaining <= 0:
-                raise SessionNotReady("robot did not report armed in time")
+                raise SessionNotReady(problem)
             await self._wait_status_change(remaining)
 
     async def _wait_for_stop_or_retry(self, first: int, deadline: float) -> bool:

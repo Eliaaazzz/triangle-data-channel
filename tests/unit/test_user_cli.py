@@ -251,9 +251,9 @@ async def test_drive_commands_report_the_requested_motion(
 ) -> None:
     interp, console = interpreter_env.interp, interpreter_env.console
     assert await interp.execute("forward") is True
-    assert "Driving forward." in console.lines[-1]
+    assert "Sent forward." in console.lines[-1]
     assert await interp.execute("left 0.4") is True
-    assert "Driving left (speed 0.4)." in console.lines[-1]
+    assert "Sent left (speed 0.4)." in console.lines[-1]
     assert await interp.execute("backward 0.5") is True
     assert await interp.execute("right") is True
 

@@ -237,9 +237,9 @@ class CommandInterpreter:
             self._console.write(f"Drive error: {exc}")
             return
         if speed is not None:
-            self._console.write(f"Driving {name} (speed {speed}).")
+            self._console.write(f"Sent {name} (speed {speed}).")
         else:
-            self._console.write(f"Driving {name}.")
+            self._console.write(f"Sent {name}.")
 
     async def _run_stop(self, arg: str) -> None:
         if arg:

@@ -15,14 +15,20 @@ import pytest
 
 from common import teleop
 from common.errors import CloudError, ErrorCode
+from common.topics import Role
 from robot.agent import RobotAgent
 from robot.config import BackoffPolicy, RobotConfig
 from robot.jetbot import FakeJetBot
 from tests.helpers import ROBOT_ID, eventually
-from tests.system import InProcessCloud
+from tests.system import InProcessCloud, fast_cloud_config
 from user.client import UserClient
 from user.config import UserConfig
-from user.session import SessionNotReady
+from user.session import (
+    CANCEL_COMMAND_REJECTED,
+    EVENT_MOTION_CANCELLED,
+    SessionEvent,
+    SessionNotReady,
+)
 
 WAIT = 3.0
 
@@ -291,3 +297,32 @@ async def test_cloud_shutdown_stops_players_and_leaves_robots_safe(
     assert await asyncio.wait_for(session.wait_closed(), WAIT) == "server_shutdown"
     await eventually(lambda: last(driver) == teleop.STOP, what="motors stopped")
     assert not agent.guard.snapshot().armed
+
+
+async def test_the_renewals_of_a_lost_command_start_no_motion_once_the_link_returns() -> None:
+    # The outage is much shorter than the peer timeout, so the robot never notices it and
+    # keeps its epoch. Only the renewal flag tells it that the motion never started.
+    async with InProcessCloud(fast_cloud_config(command_ttl=0.3)) as cloud:
+        deployment = Deployment(cloud)
+        try:
+            await deployment.robot()
+            user = await deployment.user()
+            session = await user.connect_robot(ROBOT_ID)
+            await eventually(lambda: all(session.links().values()), what="all six links")
+            events: list[SessionEvent] = []
+            session.add_listener(events.append)
+            members = cloud.server.sessions.get(session.session_id).members
+            path = (members[Role.USER].endpoint, members[Role.ROBOT].endpoint)
+
+            cloud.network.block(*path)
+            await session.drive(teleop.FORWARD)  # it goes out, and it is lost
+            await asyncio.sleep(0.25)  # the renewals of two intervals are lost as well
+            cloud.network.unblock(*path)
+
+            await eventually(lambda: session.intent is None, what="the refusal of a renewal")
+            cancelled = [(e.reason, e.detail) for e in events if e.kind == EVENT_MOTION_CANCELLED]
+            assert cancelled == [(CANCEL_COMMAND_REJECTED, teleop.REJECT_NOT_RUNNING)]
+            history = deployment.drivers[ROBOT_ID].history
+            assert all(call[0] != teleop.FORWARD for call in history)
+        finally:
+            await deployment.close()

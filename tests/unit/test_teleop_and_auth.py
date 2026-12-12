@@ -54,6 +54,16 @@ def test_parse_round_trip() -> None:
     assert parse_command(command.to_payload()) == command
 
 
+def test_a_renewal_says_so_on_the_wire_and_a_first_command_does_not() -> None:
+    renewal = Command("forward", epoch=3, renewal=True)
+    assert renewal.to_payload() == {"command": "forward", "epoch": 3, "renewal": True}
+    assert parse_command(renewal.to_payload()) == renewal
+    assert "renewal" not in Command("forward", epoch=3).to_payload()
+    assert parse_command({"command": "forward", "renewal": False}) == Command("forward")
+    # No field of a stop is read, so none can turn it into a rejected command.
+    assert parse_command({"command": "stop", "renewal": "yes"}) == Command("stop")
+
+
 @pytest.mark.parametrize(
     ("payload", "reason"),
     [
@@ -70,6 +80,8 @@ def test_parse_round_trip() -> None:
         ({"command": "forward", "epoch": -1}, REJECT_STALE_EPOCH),
         ({"command": "forward", "epoch": "1"}, REJECT_STALE_EPOCH),
         ({"command": "forward", "epoch": True}, REJECT_STALE_EPOCH),
+        ({"command": "forward", "renewal": 1}, REJECT_INVALID_COMMAND),
+        ({"command": "forward", "renewal": "true"}, REJECT_INVALID_COMMAND),
     ],
 )
 def test_invalid_commands_are_rejected_with_a_reason(payload: dict, reason: str) -> None:

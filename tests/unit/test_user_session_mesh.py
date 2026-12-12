@@ -171,7 +171,7 @@ async def test_a_mesh_that_stops_under_a_moving_robot_ends_renewals_and_owes_the
         await trio.user.close()
         await asyncio.wait_for(renewals, PATIENT)  # they end by themselves
         await interpreter.execute("stop")
-        assert console.lines == ["Driving forward.", stop_unconfirmed_text(session)]
+        assert console.lines == ["Sent forward.", stop_unconfirmed_text(session)]
         assert session.stop_owed  # whoever ends the session still owes the robot a stop
         assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
     finally:
