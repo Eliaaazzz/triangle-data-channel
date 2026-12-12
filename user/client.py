@@ -36,7 +36,7 @@ from common.protocol import (
     Welcome,
 )
 from common.pubsub.base import Transport
-from common.tasks import TaskSet, Teardown, wait_for
+from common.tasks import TaskSet, Teardown, abandon, wait_for
 from common.topics import Role, validate_id
 from user.config import UserConfig
 from user.session import UserSession
@@ -132,19 +132,15 @@ class UserClient:
             quiet_heartbeats=self._config.quiet_heartbeats,
             logger=self._logger,
         )
-        self._welcome_future = asyncio.get_running_loop().create_future()
+        welcome = self._welcome_future = asyncio.get_running_loop().create_future()
         self._control.start()
         self._tasks.spawn(self._watch_control(), name=f"user-watch-{self._config.user_id}")
         try:
-            await self._control.send(
-                Hello(
-                    user_id=self._config.user_id,
-                    public_key=self._identity.public_key,
-                    token=self._config.token,
-                )
-            )
-            await wait_for(self._welcome_future, timeout=self._config.request_timeout)
+            await wait_for(self._introduce(), timeout=self._config.request_timeout)
         except asyncio.TimeoutError as exc:
+            # The close fails a welcome that is still pending, and after a send that timed
+            # out nothing awaits it. So it is abandoned first.
+            abandon(welcome)
             await self.close()
             raise CloudError(
                 ErrorCode.INTERNAL_ERROR.value,
@@ -152,9 +148,23 @@ class UserClient:
             ) from exc
         except BaseException:
             # A cancellation too: the connection and its tasks must not outlive this call.
+            abandon(welcome)
             await self.close()
             raise
         self._started = True
+
+    async def _introduce(self) -> None:
+        """Send ``hello`` and wait for the welcome. ``start`` puts one timeout on both."""
+        assert self._control is not None
+        assert self._welcome_future is not None
+        await self._control.send(
+            Hello(
+                user_id=self._config.user_id,
+                public_key=self._identity.public_key,
+                token=self._config.token,
+            )
+        )
+        await self._welcome_future
 
     async def close(self) -> None:
         """Disconnect any active session and release control and mesh resources.

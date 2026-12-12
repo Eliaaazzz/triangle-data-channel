@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection
+
+import pytest
 
 from common.mesh import MeshMessage, MeshSession, MeshTimings
 from common.pubsub.base import MessageHandler, NodeIdentity, PubSubNode, Transport
@@ -47,6 +50,33 @@ def worker_threads() -> Counter[str]:
     so they are left out.
     """
     return Counter(t.name for t in threading.enumerate() if not t.name.startswith("asyncio_"))
+
+
+class UnreadFailures:
+    """The failures that asyncio logs as never retrieved while a test runs.
+
+    asyncio logs such a failure when it collects the future or task that holds it. Make this
+    at the start of a test. It first collects what earlier tests left behind, so only the
+    garbage of this test counts.
+    """
+
+    def __init__(self, caplog: pytest.LogCaptureFixture) -> None:
+        self._caplog = caplog
+        gc.collect()
+        caplog.clear()
+
+    async def collected(self) -> list[str]:
+        """Collect the garbage and return what asyncio logged about it.
+
+        The test drops its own references to the objects it made first, or they stay alive.
+        """
+        await asyncio.sleep(0)  # the loop lets go of the callbacks of tasks that just finished
+        gc.collect()
+        return [
+            record.getMessage()
+            for record in self._caplog.records
+            if "exception was never retrieved" in record.getMessage()
+        ]
 
 
 class Inbox:
