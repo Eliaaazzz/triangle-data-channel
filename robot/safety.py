@@ -268,8 +268,15 @@ class MotionGuard:
                     result = CommandResult(teleop.STOP, 0.0, self._epoch, False)
                 else:
                     # A late renewal can arrive between the deadline and the next watchdog tick.
+                    # It stops the motors as the tick would, and the stop fences the epoch the
+                    # command was sent under. A command that names the new epoch was not sent in
+                    # answer to any status, so nothing that arrives here may move the motors.
                     if self._expired():
                         event = self._safety_stop_locked(teleop.STOP_LEASE_EXPIRED)
+                        raise CommandRejected(
+                            teleop.REJECT_STALE_EPOCH,
+                            f"the lease had ended, epoch is {self._epoch}",
+                        )
                     self._validate_motion(command)
                     try:
                         result = self._move_locked(command)

@@ -237,7 +237,9 @@ class RobotAgent:
     def _begin_shutdown(self) -> None:
         if not self._closing:
             self._closing = True
-            self._guard.safety_stop(teleop.STOP_SHUTDOWN)
+            # Disarmed, the guard itself refuses motion for the rest of the shutdown, and the
+            # status of this stop says so.
+            self._guard.disarm(teleop.STOP_SHUTDOWN)
             self._registered.clear()
 
     async def _finish(self) -> None:

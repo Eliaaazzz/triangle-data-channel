@@ -140,6 +140,18 @@ def test_late_renewal_before_next_tick_is_fenced(rig: Rig) -> None:
     assert rig.events == [SafetyStop(t.STOP_LEASE_EXPIRED, 1, True)]
 
 
+def test_a_command_on_an_ended_lease_never_moves_the_motors(rig: Rig) -> None:
+    # The epoch that the expiry begins was in no status yet, so no command can rightly name it.
+    rig.move()
+    rig.now = TTL
+    with pytest.raises(CommandRejected) as error:
+        rig.guard.execute(t.Command(t.BACKWARD, epoch=1))
+    assert error.value.reason == t.REJECT_STALE_EPOCH
+    assert rig.driver.history[-1] == (t.STOP, 0, 0)
+    assert not rig.guard.snapshot().moving
+    assert rig.events == [SafetyStop(t.STOP_LEASE_EXPIRED, 1, True)]
+
+
 def test_disarm_stops_motion_and_arm_adopts_session_ttl(rig: Rig) -> None:
     rig.move()
     rig.guard.disarm(t.STOP_SESSION_CLOSED)

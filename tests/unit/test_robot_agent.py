@@ -639,6 +639,16 @@ async def test_control_loss_stops_motors_before_reconnecting(rig: Rig) -> None:
     assert rig.agent.session is None
 
 
+async def test_a_robot_that_shuts_down_disarms_before_it_leaves_the_session(rig: Rig) -> None:
+    session = await rig.session()
+    await move(rig, session)
+    await rig.agent.close()
+    stopped = await event(session, t.EVENT_SAFETY_STOP, reason=t.STOP_SHUTDOWN)
+    assert stopped["armed"] is False
+    assert stopped["state"] == t.STATE_IDLE
+    assert not rig.agent.guard.snapshot().armed
+
+
 async def test_heartbeat_loss_disarms_the_guard_while_the_dead_link_is_still_closing() -> None:
     gate = asyncio.Event()
     async with running(close_gate=gate) as rig:
