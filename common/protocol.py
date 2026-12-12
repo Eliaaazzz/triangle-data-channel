@@ -30,6 +30,10 @@ MAX_JSON_DEPTH = 32
 # How many characters of a name or value that a peer chose an error message quotes. The text of
 # a ``ProtocolError`` goes into a log and back to the sender.
 MAX_SHOWN_CHARS = 40
+# The longest ``req_id``. A reply carries the ``req_id`` of its request, and a reply that passes
+# MAX_MESSAGE_BYTES cannot go out: a request whose reply would not fit is refused before it
+# takes effect.
+MAX_REQ_ID_CHARS = 64
 
 _REGISTRY: dict[str, type[Message]] = {}
 _M = TypeVar("_M", bound="type[Message]")
@@ -287,7 +291,11 @@ def decode(raw: str | bytes) -> Message:
     cls = _REGISTRY.get(type_name)
     if cls is None:
         raise ProtocolError(f"unknown message type {_shown(type_name)}")
-    return _build(cls, data, type_name)
+    decoded = _build(cls, data, type_name)
+    req_id = getattr(decoded, "req_id", None)
+    if req_id is not None and len(req_id) > MAX_REQ_ID_CHARS:
+        raise ProtocolError(f"{type_name}.req_id: longer than {MAX_REQ_ID_CHARS} characters")
+    return decoded
 
 
 def json_depth(data: object) -> int:

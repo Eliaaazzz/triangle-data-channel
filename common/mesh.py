@@ -29,7 +29,7 @@ from typing import Any
 
 from common.errors import MeshError, MessageTooLarge, ProtocolError, TopicPermissionError
 from common.logging_utils import entity_logger
-from common.protocol import MAX_JSON_DEPTH, json_depth
+from common.protocol import MAX_JSON_DEPTH, _shown, json_depth
 from common.pubsub.base import PubSubNode
 from common.tasks import TaskSet, Teardown, wait_for
 from common.teleop import STATE_OFFLINE, STATE_ONLINE
@@ -351,7 +351,7 @@ class MeshSession:
             raise ProtocolError(f"{peer_id} is not a member of this session")
         robot_id, topic = parse_topic(name)
         if robot_id != self.robot_id:
-            raise ProtocolError(f"topic belongs to robot {robot_id!r}")
+            raise ProtocolError(f"topic belongs to robot {_shown(robot_id)}")
         if not can_receive(self.role, sender, topic):
             raise ProtocolError(
                 f"{sender.value} may not publish {topic.value} to {self.role.value}"
@@ -359,7 +359,7 @@ class MeshSession:
         head = _json_object(header, "header")
         # The link identifies the sender (section 6.2). The header must agree with it.
         if head.get("sender") != peer_id:
-            raise ProtocolError(f"header names sender {head.get('sender')!r}")
+            raise ProtocolError(f"header names sender {_shown(head.get('sender'))}")
         if head.get("session") != self.session_id:
             raise ProtocolError("frame belongs to another session")
         seq, ts_ns, ref = head.get("seq"), head.get("ts_ns"), head.get("ref")

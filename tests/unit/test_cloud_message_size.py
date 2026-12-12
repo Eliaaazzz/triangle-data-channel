@@ -17,6 +17,7 @@ from common.control import MemoryChannel
 from common.errors import ErrorCode
 from common.protocol import (
     MAX_MESSAGE_BYTES,
+    MAX_REQ_ID_CHARS,
     Error,
     Hello,
     ListRobots,
@@ -79,17 +80,16 @@ async def test_a_robot_list_too_long_for_one_message_shows_online_robots_first(
 
 async def test_a_robot_list_can_fill_the_limit_to_the_last_byte(cloud: InProcessCloud) -> None:
     registry = cloud.server.registry
-    for number in range(400):
-        registry.register(long_id(number), "instance", "key", object())
-    # With this req_id, 391 rows and "omitted":9 take exactly the limit. Sized for the 400 rows
-    # that could be left out, the reply would have room for 390 rows only.
-    exact = RobotList(req_id="", robots=registry.list()[:391], omitted=9)
-    req_id = "r" * (MAX_MESSAGE_BYTES - len(exact.encode()))
+    # With the first 86 ids one character short, 446 rows and "omitted":9 take exactly the
+    # limit. Sized for the 455 rows that could be left out, the reply would have room for 445.
+    for number in range(455):
+        robot_id = long_id(number)[: 63 if number < 86 else 64]
+        registry.register(robot_id, "instance", "key", object())
     channel = await user_channel(cloud)
-    await channel.send(ListRobots(req_id=req_id))
+    await channel.send(ListRobots(req_id="list"))
     reply = await channel.receive()
     assert isinstance(reply, RobotList)
-    assert (len(reply.robots), reply.omitted) == (391, 9)
+    assert (len(reply.robots), reply.omitted) == (446, 9)
     assert len(reply.encode()) == MAX_MESSAGE_BYTES
     await channel.close()
 
@@ -107,18 +107,19 @@ async def test_a_message_too_large_to_send_goes_out_as_an_error_that_keeps_its_r
     assert "robot_list" in record.getMessage()
 
 
-async def test_a_reply_that_cannot_fit_goes_out_as_a_short_error_and_the_connection_lives(
-    cloud: InProcessCloud, caplog: pytest.LogCaptureFixture
+async def test_a_request_whose_reply_could_not_echo_its_req_id_is_refused_before_it_acts(
+    cloud: InProcessCloud,
 ) -> None:
     channel = await user_channel(cloud)
-    # Sent as UTF-8, a character of this id takes 3 bytes. Echoed by the JSON encoder, 6.
-    req_id = "中" * 20_000
-    await channel.send_raw('{"type":"list_robots","req_id":"' + req_id + '"}')
+    # Taken as a request, this one would set a session up before its reply turned out too long.
+    req_id = "中" * (MAX_REQ_ID_CHARS + 1)
+    await channel.send_raw(
+        '{"type":"connect_robot","req_id":"' + req_id + '","robot_id":"no-such-robot"}'
+    )
     error = await channel.receive()
     assert isinstance(error, Error)
-    assert (error.code, error.req_id) == (ErrorCode.INTERNAL_ERROR.value, None)
-    assert "robot_list" in error.message
-    assert f"robot_list of {len(RobotList(req_id=req_id).encode())} bytes" in caplog.text
-    await channel.send(ListRobots(req_id="again"))
+    assert (error.code, error.req_id) == (ErrorCode.BAD_REQUEST.value, None)
+    assert "req_id" in error.message
+    await channel.send(ListRobots(req_id="中" * MAX_REQ_ID_CHARS))
     assert isinstance(await channel.receive(), RobotList)
     await channel.close()
