@@ -320,7 +320,14 @@ class UserClient:
             return True
         stopped = True
         if session.stop_owed or session.last_seen_moving:
-            stopped = await session.stop()
+            try:
+                stopped = await session.stop()
+            except BaseException:
+                # A Ctrl+C while the stop waits. If the session ended meanwhile, ``close`` no
+                # longer sees it and cannot repeat the stop: the outcome must be noted here.
+                if self._session is not session and (session.stop_owed or session.last_seen_moving):
+                    self._stop_unconfirmed = True
+                raise
         if not stopped:
             # Noted at once: the end of the session below clears ``_session``, and a Ctrl+C
             # during it would leave ``close`` nothing to learn the outcome from.

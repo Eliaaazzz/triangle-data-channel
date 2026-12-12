@@ -23,6 +23,7 @@ from tests.unit.test_user_client import (
 )
 from tests.unit.test_user_client_close import _HeldClose
 from user.client import UserClient
+from user.session import EVENT_CLOSED, SessionEvent
 
 
 async def test_a_robot_last_seen_moving_is_told_to_stop_after_it_was_lost() -> None:
@@ -107,6 +108,60 @@ async def test_an_unconfirmed_stop_outlives_an_interrupted_disconnect() -> None:
             await disconnecting
         await client.close()
         assert client.stop_unconfirmed
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_an_unconfirmed_stop_outlives_an_interrupt_while_the_stop_still_waits() -> None:
+    # The session ends while the stop waits, and Ctrl+C comes before that wait returns.
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness, _fast_config(stop_confirm_timeout=PATIENT))
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        await _moving_and_deaf(hs, session)
+        disconnecting = asyncio.create_task(client.disconnect())
+        await eventually(lambda: _stops(hs) != [], what="the stop")
+
+        def interrupt(event: SessionEvent) -> None:
+            if event.kind == EVENT_CLOSED:
+                disconnecting.cancel()  # what asyncio.run does at the first Ctrl+C
+
+        session.add_listener(interrupt)
+        await cloud.send(SessionClosed(session_id=hs.session_id, reason="robot_disconnected"))
+        with pytest.raises(asyncio.CancelledError):
+            await disconnecting
+        await client.close()
+        assert client.stop_unconfirmed
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
+async def test_close_repeats_a_stop_that_an_interrupt_cut_short_while_the_session_lasts() -> None:
+    # close() still sees the session, so it asks again and learns the outcome itself.
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(harness, _fast_config(stop_confirm_timeout=PATIENT))
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        await _moving_and_deaf(hs, session)
+        disconnecting = asyncio.create_task(client.disconnect())
+        await eventually(lambda: _stops(hs) != [], what="the stop")
+        disconnecting.cancel()  # Ctrl+C while the stop waits
+        with pytest.raises(asyncio.CancelledError):
+            await disconnecting
+        assert client.session is session
+        sent = len(_stops(hs))
+        hs.robot.set_status_provider(_RobotHolder().fields)  # the robot hears again and stops
+        hs.answer_stops()
+        closing = asyncio.create_task(client.close())
+        request = await cloud.expect(DisconnectRobot, timeout=PATIENT)
+        await cloud.send(Disconnected(req_id=request.req_id, session_id=request.session_id))
+        await closing
+        assert len(_stops(hs)) > sent
+        assert client.stop_unconfirmed is False  # the stop of close() was confirmed
         await hs.close()
     finally:
         await client.close()
