@@ -10,6 +10,7 @@ import logging
 import os
 import socket
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -22,13 +23,15 @@ from cloud_service import tokens
 from cloud_service.app import subprocess_launcher
 from cloud_service.config import CloudConfig, build_parser
 from cloud_service.player import PLAYER_SETTINGS_ENV
-from cloud_service.player.__main__ import EXIT_FORCED, watch_lifeline
+from cloud_service.player.__main__ import EXIT_FORCED, LIFELINE_LOG_THREAD, watch_lifeline
 from cloud_service.supervisor import PlayerSpec, SubprocessPlayerLauncher
 from common.auth import MIN_SECRET_CHARS, SECRET_ENV, derive_token
 from common.config import environment_help, is_loopback
 from common.control import WebSocketChannel
 from common.errors import ConfigError
 from common.topics import Role
+from tests.helpers import GENEROUS, eventually
+from tests.unit.test_logging_utils import StalledStream
 
 SECRET = "config-test-secret-0123456789abcdef"
 
@@ -627,6 +630,43 @@ async def test_the_lifeline_watcher_fires_when_the_parent_end_closes(
         stdin.close()
 
 
+class SlowStream(io.StringIO):
+    """A stderr that takes every line, each after a moment."""
+
+    def write(self, text: str) -> int:
+        time.sleep(0.05)
+        return super().write(text)
+
+
+async def test_the_forced_exit_waits_for_its_last_line_on_a_slow_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdin = PipeStdin()
+    monkeypatch.setattr("sys.stdin", stdin)
+    # The wait for the line is bounded. This machine may be slow, so the bound here is wide.
+    monkeypatch.setattr("cloud_service.player.__main__.LAST_LINE_TIMEOUT", GENEROUS)
+    stderr = SlowStream()
+    slow = logging.StreamHandler(stderr)
+    logging.getLogger("player").addHandler(slow)
+    written_at_exit: list[str] = []
+    exited = threading.Event()
+
+    def force_exit(code: int) -> None:
+        written_at_exit.append(stderr.getvalue())
+        exited.set()
+
+    loop = asyncio.get_running_loop()
+    try:
+        thread = watch_lifeline(loop, lambda: None, grace=0.05, force_exit=force_exit)
+        assert thread is not None
+        os.close(stdin.write_fd)  # the cloud service died
+        assert await asyncio.to_thread(exited.wait, 2.0)
+        assert "exiting now" in written_at_exit[0]  # the line says why the Player ended
+    finally:
+        logging.getLogger("player").removeHandler(slow)
+        stdin.close()
+
+
 class UnreadableStdin(PipeStdin):
     """A ``sys.stdin`` whose descriptor cannot be read: the write end of its pipe."""
 
@@ -655,7 +695,80 @@ async def test_a_lifeline_that_cannot_be_read_stops_the_player_like_a_closed_one
         await asyncio.wait_for(closed.wait(), 2.0)  # the read fails at once
         await asyncio.to_thread(exited.wait, 2.0)
         assert forced == [EXIT_FORCED]
-        assert "lifeline closed" in caplog.text  # the same line as for a closed lifeline
+        # The same line as for a closed lifeline. Nothing waits for it, so it may come late.
+        await eventually(lambda: "lifeline closed" in caplog.text, what="the first line")
+    finally:
+        stdin.close()
+
+
+async def test_a_stderr_that_takes_no_output_holds_up_neither_the_stop_nor_the_forced_exit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The Player inherits the Cloud Service's stderr. Once the Cloud Service is gone, nothing
+    # but the lifeline ends a Player whose writes to that stderr block.
+    caplog.set_level(logging.INFO, logger="player")
+    stdin = PipeStdin()
+    monkeypatch.setattr("sys.stdin", stdin)
+    stderr = StalledStream()
+    stalled = logging.StreamHandler(stderr)
+    logging.getLogger("player").addHandler(stalled)
+    closed = asyncio.Event()
+    forced: list[int] = []
+    exited = threading.Event()
+
+    def force_exit(code: int) -> None:
+        forced.append(code)
+        exited.set()
+
+    loop = asyncio.get_running_loop()
+    try:
+        thread = watch_lifeline(loop, closed.set, grace=0.05, force_exit=force_exit)
+        assert thread is not None
+        os.close(stdin.write_fd)  # the cloud service died
+        assert await asyncio.to_thread(exited.wait, 2.0), "a stalled stderr held up the exit"
+        assert closed.is_set()  # the runtime was asked to stop as well
+        assert forced == [EXIT_FORCED]
+        assert stderr.getvalue() == ""  # no line got through meanwhile
+        # The lines were only late: they follow once stderr takes output again.
+        stderr.resume()
+        lines = ("lifeline closed", "exiting now")
+        await eventually(lambda: all(line in stderr.getvalue() for line in lines), what="lines")
+        await asyncio.to_thread(thread.join, 2.0)
+    finally:
+        stderr.resume()
+        logging.getLogger("player").removeHandler(stalled)
+        stdin.close()
+
+
+async def test_a_log_line_that_gets_no_thread_is_lost_and_the_exit_still_comes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdin = PipeStdin()
+    monkeypatch.setattr("sys.stdin", stdin)
+    start = threading.Thread.start
+
+    def start_no_log_thread(thread: threading.Thread) -> None:
+        if thread.name == LIFELINE_LOG_THREAD:
+            raise RuntimeError("can't start new thread")  # as at the system's thread limit
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start_no_log_thread)
+    closed = asyncio.Event()
+    forced: list[int] = []
+    exited = threading.Event()
+
+    def force_exit(code: int) -> None:
+        forced.append(code)
+        exited.set()
+
+    loop = asyncio.get_running_loop()
+    try:
+        thread = watch_lifeline(loop, closed.set, grace=0.05, force_exit=force_exit)
+        assert thread is not None
+        os.close(stdin.write_fd)  # the cloud service died
+        assert await asyncio.to_thread(exited.wait, 2.0), "a lost log line held up the exit"
+        assert closed.is_set()
+        assert forced == [EXIT_FORCED]
     finally:
         stdin.close()
 
