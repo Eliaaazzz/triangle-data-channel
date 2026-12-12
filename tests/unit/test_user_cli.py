@@ -560,6 +560,16 @@ def test_main_returns_config_error_on_bad_usage() -> None:
     assert main(["--bind-host", "0.0.0.0", "list"]) == EXIT_CONFIG_ERROR
 
 
+def test_connect_help_names_the_heartbeat_variable_only_at_its_flag(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["connect", "--help"]) == 0
+    assert capsys.readouterr().out.count("QUIET_HEARTBEATS") == 1  # at --quiet
+    # list has no flag for it.
+    assert main(["list", "--help"]) == 0
+    assert "QUIET_HEARTBEATS" in capsys.readouterr().out.split("environment only")[1]
+
+
 def test_main_builds_the_zeromq_transport_on_the_loop_it_runs_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

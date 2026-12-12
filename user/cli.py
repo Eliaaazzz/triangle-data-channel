@@ -391,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for ``python -m user``."""
     # The help of each command ends with the settings that exist only as variables.
     epilog = environment_help(ENVIRONMENT_ONLY)
+    # connect has a flag for the heartbeat setting: --quiet.
+    quiet = f"{ENV_PREFIX}QUIET_HEARTBEATS"
+    connect_epilog = environment_help(
+        {name: text for name, text in ENVIRONMENT_ONLY.items() if name != quiet}
+    )
     raw = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="python -m user",
@@ -408,7 +413,10 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument("--json", action="store_true", help="Print the robot list as JSON.")
 
     connect_parser = subparsers.add_parser(
-        "connect", help="Connect to one robot session.", epilog=epilog, formatter_class=raw
+        "connect",
+        help="Connect to one robot session.",
+        epilog=connect_epilog,
+        formatter_class=raw,
     )
     add_user_arguments(connect_parser, suppress_defaults=True)
     connect_parser.add_argument("robot_id", help="Target robot identifier.")

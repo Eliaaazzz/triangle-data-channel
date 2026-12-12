@@ -4,7 +4,7 @@ A real time data channel between a Robot, a cloud side Player and a User. The cl
 
 - Python 3.10 or newer. Two runtime dependencies: `pyzmq` and `websockets`. On Windows the programs run asyncio's selector loop, which pyzmq needs. The benchmark keeps asyncio's default loop there and needs a third package, `tornado`, which `requirements.txt` installs on Windows.
 - Runs on Windows and Linux. The test suite passes on Windows 11 with Python 3.10, 3.11, 3.13 and 3.14, and on Ubuntu with Python 3.10 and 3.12.
-- 1278 tests with 100% coverage of lines and branches. CI adds up the coverage of its Windows, Linux and macOS jobs and fails below 100%. The whole suite takes about 80 s, and most failure cases run without a socket.
+- 1279 tests with 100% coverage of lines and branches. CI adds up the coverage of its Windows, Linux and macOS jobs and fails below 100%. The whole suite takes about 80 s, and most failure cases run without a socket.
 - The full design, with every protocol message and failure case, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
