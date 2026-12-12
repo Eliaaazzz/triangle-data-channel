@@ -11,9 +11,11 @@ launcher are created, and the one place that releases them, in order:
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
+import socket
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
 from websockets.asyncio.server import ServerConnection
@@ -83,6 +85,22 @@ def subprocess_launcher(config: CloudConfig, port: int) -> PlayerLauncher:
     )
 
 
+def _local_port(sockets: Sequence[socket.socket], host: str) -> int:
+    """Port of the listening socket that ``host`` reaches from this machine.
+
+    With port 0 every listening socket gets a port of its own, and the empty host listens on
+    IPv4 and IPv6. An address reaches the socket of its own family. The clients of a host name
+    try each of its addresses.
+    """
+    first: int = sockets[0].getsockname()[1]
+    try:
+        version = ipaddress.ip_address(host).version
+    except ValueError:
+        return first
+    family = socket.AF_INET6 if version == 6 else socket.AF_INET
+    return next((s.getsockname()[1] for s in sockets if s.family == family), first)
+
+
 @contextlib.asynccontextmanager
 async def serve(
     config: CloudConfig, launcher: PlayerLauncher | None = None
@@ -117,7 +135,7 @@ async def serve(
         logger=_transport_logger,
     )
     # No await between binding and this point, so no handler runs before the server exists.
-    port = listener.sockets[0].getsockname()[1]
+    port = _local_port(listener.sockets, config.local_host)
     server = CloudServer(config, launcher or subprocess_launcher(config, port))
     holder.append(server)
     try:

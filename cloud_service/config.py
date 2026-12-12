@@ -205,10 +205,15 @@ class CloudConfig:
         players = _OPEN_FILES_PER_PLAYER * self.max_sessions
         return _OPEN_FILES_BASE + connections + players
 
+    @property
+    def local_host(self) -> str:
+        """Host that reaches the control plane from this machine."""
+        return _LOOPBACK_OF_WILDCARD.get(self.host, self.host)
+
     def local_url(self, port: int) -> str:
         """URL that reaches the control plane on ``port`` from this machine."""
         scheme = "wss" if self.tls_enabled else "ws"
-        host = _LOOPBACK_OF_WILDCARD.get(self.host, self.host)
+        host = self.local_host
         if ":" in host:  # an IPv6 literal needs brackets inside a URL
             host = f"[{host}]"
         return f"{scheme}://{host}:{port}"
