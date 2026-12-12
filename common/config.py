@@ -54,6 +54,10 @@ class Kind(Generic[T]):
 
 
 def _boolean(text: str) -> bool:
+    """Read ``text`` as a boolean, in any case and with surrounding spaces ignored.
+
+    Raise ValueError for a word in neither ``_TRUE`` nor ``_FALSE``.
+    """
     lowered = text.strip().lower()
     if lowered in _TRUE:
         return True
@@ -63,6 +67,9 @@ def _boolean(text: str) -> bool:
 
 
 def _log_level(text: str) -> str:
+    """Read ``text`` as one of ``LOG_LEVELS``, in any case and with surrounding spaces ignored, and
+    return it in capitals. Raise ValueError for any other text.
+    """
     level = text.strip().upper()
     if level not in LOG_LEVELS:
         raise ValueError(f"no log level: {text!r}")
@@ -99,14 +106,27 @@ def read_env(name: str, kind: Kind[T], default: D) -> T | D:
 
 
 def env_float(name: str, default: float) -> float:
+    """Read ``MESH_<name>`` as a number, or return ``default`` if it is unset or empty.
+
+    A malformed value raises ``ConfigError``.
+    """
     return read_env(name, NUMBER, default)
 
 
 def env_int(name: str, default: int) -> int:
+    """Read ``MESH_<name>`` as an integer, or return ``default`` if it is unset or empty.
+
+    A malformed value raises ``ConfigError``.
+    """
     return read_env(name, INTEGER, default)
 
 
 def env_bool(name: str, default: bool) -> bool:
+    """Read ``MESH_<name>`` as a boolean, or return ``default`` if it is unset or empty.
+
+    It accepts 1, true, yes and on, or 0, false, no and off, in any case. Any other value raises
+    ``ConfigError``.
+    """
     return read_env(name, BOOLEAN, default)
 
 
@@ -154,6 +174,7 @@ class Switch(argparse.BooleanOptionalAction):
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Create the action, then put back the help text as the caller wrote it."""
         super().__init__(*args, **kwargs)
         self.help = kwargs.get("help")
 
@@ -231,6 +252,10 @@ def parse_cloud_url(url: str) -> tuple[str, str]:
 
 
 def _cloud_url(text: str) -> str:
+    """Return ``text`` unchanged if ``parse_cloud_url`` accepts it, and raise ``ConfigError``
+    otherwise. As the parser of the ``CLOUD_URL`` kind, it makes a malformed ``MESH_CLOUD_URL`` fail
+    with a message that names the variable.
+    """
     parse_cloud_url(text)
     return text
 
@@ -272,6 +297,7 @@ class ClientNetworkConfig:
     allow_insecure: bool = False
 
     def __post_init__(self) -> None:
+        """Raise ``ConfigError`` at once for a ``cloud_url`` that ``parse_cloud_url`` refuses."""
         parse_cloud_url(self.cloud_url)
 
     def require_private_transport(self, secret: str | None) -> None:
@@ -308,12 +334,16 @@ _NETWORK = {
 
 def add_network_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the flags behind ``ClientNetworkConfig``. Each one defaults to its variable."""
+    # Group the flags under the ``network`` heading of ``--help``.
     group = parser.add_argument_group("network")
+    # The control plane: the WebSocket URL of the Cloud Service.
     group.add_argument(
         "--cloud-url",
         default=_NETWORK["cloud_url"],
         help=f"cloud service WebSocket URL (env {ENV_PREFIX}CLOUD_URL, default %(default)s)",
     )
+    # The data plane: the interface this program's pub/sub server binds, and the host its peers dial
+    # to reach it.
     group.add_argument(
         "--bind-host",
         default=_NETWORK["bind_host"],
@@ -326,6 +356,8 @@ def add_network_arguments(parser: argparse.ArgumentParser) -> None:
         help="address peers dial to reach this pub/sub server, required when binding a "
         f"wildcard address (env {ENV_PREFIX}ADVERTISE_HOST, default: the bind host)",
     )
+    # How the control plane connection is secured: a CA bundle that verifies a ``wss://`` server,
+    # and the switch that allows clear text ``ws://`` to another machine on a trusted network.
     group.add_argument(
         "--tls-ca",
         default=_NETWORK["tls_ca"],
@@ -338,6 +370,8 @@ def add_network_arguments(parser: argparse.ArgumentParser) -> None:
         help="allow ws:// to another machine, with or without a token, for trusted networks "
         f"(env {ENV_PREFIX}ALLOW_INSECURE, default off)",
     )
+    # On the command line the level must be one of ``LOG_LEVELS``, in capitals. Its variable accepts
+    # any case.
     group.add_argument(
         "--log-level",
         default=_NETWORK["log_level"],

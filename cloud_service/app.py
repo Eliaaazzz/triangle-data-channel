@@ -39,6 +39,10 @@ class _HandshakeNoise(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        """Turn a failed handshake record into one warning line without a traceback.
+
+        Keep every record.
+        """
         if record.exc_info and record.msg == "opening handshake failed":
             record.msg = "dropped a connection that did not complete the WebSocket handshake"
             record.exc_info = None
@@ -62,6 +66,10 @@ class RunningCloud:
 
 
 def server_tls_context(config: CloudConfig) -> ssl.SSLContext | None:
+    """TLS settings of the listener, or None unless both a certificate and a key are set.
+
+    TLS 1.2 is the oldest version it accepts.
+    """
     if not config.tls_cert or not config.tls_key:
         return None
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -109,11 +117,16 @@ async def serve(
 
     ``config.port`` may be 0: the operating system picks a free port, reported in the result.
     """
+    # The handler needs the server, and the server needs the port that binding picks. This list
+    # breaks that circle.
     holder: list[CloudServer] = []
 
     async def handler(connection: ServerConnection) -> None:
+        """Serve one accepted WebSocket through the ``CloudServer`` in ``holder``."""
         await holder[0].handle_connection(WebSocketChannel(connection))
 
+    # Bind the listener. An incoming message above ``MAX_MESSAGE_BYTES`` closes its connection, and
+    # the opening handshake must finish within ``auth_timeout``.
     listener = await websocket_serve(
         handler,
         config.host,
@@ -138,9 +151,12 @@ async def serve(
     port = _local_port(listener.sockets, config.local_host)
     server = CloudServer(config, launcher or subprocess_launcher(config, port))
     holder.append(server)
+    # Start the heartbeat sweep and hand the running service to the ``async with`` block.
     try:
         await server.start()
         yield RunningCloud(server=server, port=port, url=config.local_url(port))
+    # Shut down in the order of the module docstring: sessions and Players, connections, then the
+    # listener.
     finally:
         try:
             await server.close()

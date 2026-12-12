@@ -30,6 +30,7 @@ OPEN_FILES = 1024
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    """Raise the open file limit, and on Windows run the tests on selector loops."""
     raise_open_file_limit(OPEN_FILES)
     if sys.platform == "win32":
         # The tests run on the loop the programs run on (common/event_loop.py). pytest-asyncio
@@ -48,6 +49,7 @@ def pytest_report_header() -> str | None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark each test ``unit`` or ``integration`` after the folder under ``tests`` that holds it."""
     for item in items:
         relative = Path(str(item.fspath)).resolve().relative_to(_TESTS_ROOT.resolve())
         group = relative.parts[0] if relative.parts else ""

@@ -37,6 +37,7 @@ class SingleLineFormatter(logging.Formatter):
     """
 
     def formatMessage(self, record: logging.LogRecord) -> str:
+        """Format the line as usual, then escape line breaks and other unprintable characters."""
         return single_line(super().formatMessage(record))
 
 
@@ -44,6 +45,10 @@ class _Formatted(logging.Formatter):
     """The text that ``BackgroundHandler`` formatted, traceback included, unchanged."""
 
     def format(self, record: logging.LogRecord) -> str:
+        """Return the record's text as it is.
+
+        ``BackgroundHandler`` formatted it on the caller's thread.
+        """
         return record.getMessage()
 
 
@@ -51,6 +56,7 @@ class _Writer(QueueListener):
     """Writes the queued lines. Its stop waits for room when the queue is full."""
 
     def enqueue_sentinel(self) -> None:
+        """Put the stop marker behind the waiting lines, and wait for room if the queue is full."""
         self.queue.put(self._sentinel)
 
 
@@ -67,6 +73,10 @@ class BackgroundHandler(QueueHandler):
     """
 
     def __init__(self, stream: TextIO, backlog: int = BACKLOG) -> None:
+        """Start a writer thread for ``stream`` behind a queue of at most ``backlog`` lines.
+
+        The handler closes itself at interpreter exit.
+        """
         lines: queue.Queue[logging.LogRecord] = queue.Queue(backlog)
         super().__init__(lines)
         self._lines = lines
@@ -78,6 +88,11 @@ class BackgroundHandler(QueueHandler):
         atexit.register(self.close)
 
     def enqueue(self, record: logging.LogRecord) -> None:
+        """Put ``record`` on the queue without waiting.
+
+        Records that find it full are counted, and once there is room a warning with the count goes
+        ahead of the next record.
+        """
         # ``emit`` runs under the handler's lock, so the count needs no lock of its own.
         try:
             if self._dropped:
@@ -88,6 +103,7 @@ class BackgroundHandler(QueueHandler):
             self._dropped += 1
 
     def _dropped_note(self) -> logging.LogRecord:
+        """Build the warning that reports the dropped lines, formatted like every queued record."""
         note = logging.LogRecord(
             __name__,
             logging.WARNING,
@@ -109,6 +125,10 @@ class BackgroundHandler(QueueHandler):
             return done.wait_for(lambda: not self._lines.unfinished_tasks, timeout)
 
     def close(self) -> None:
+        """Let the writer finish the queued lines and stop, then close the handler.
+
+        Only the first call stops the writer.
+        """
         listener, self._listener = self._listener, None
         if listener is not None:
             atexit.unregister(self.close)

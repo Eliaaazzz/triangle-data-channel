@@ -40,16 +40,26 @@ class _Outcome:
 
     @property
     def motors_stopped(self) -> bool:
+        """False if the guard still holds a stop that the driver never confirmed.
+
+        True when no guard was built.
+        """
         return self.guard is None or not self.guard.snapshot().stop_failed
 
 
 async def _run(config: RobotConfig, outcome: _Outcome) -> None:
+    """Run a ``RobotAgent`` over ZeroMQ and WebSocket until it ends, and close it on every path.
+
+    SIGTERM closes it where asyncio receives that signal.
+    """
+    # The data plane runs on ZeroMQ, the control plane on a WebSocket.
     network = config.network
     agent = RobotAgent(
         config,
         transport=ZmqTransport.for_hosts(network.bind_host, network.advertise_host),
         connect=websocket_connector(network.cloud_url, tls_ca=network.tls_ca),
     )
+    # ``main`` reads the guard after the loop, to learn whether the motors stopped.
     outcome.guard = agent.guard
     # A service manager stops a robot with SIGTERM. The motors must stop on that path too.
     # Windows has no SIGTERM delivery to asyncio. Ctrl+C works on every platform.
@@ -57,6 +67,7 @@ async def _run(config: RobotConfig, outcome: _Outcome) -> None:
         asyncio.get_running_loop().add_signal_handler(
             signal.SIGTERM, lambda: asyncio.ensure_future(agent.close())
         )
+    # Close the agent also when ``run`` raises.
     try:
         await agent.run()
     finally:
@@ -64,6 +75,13 @@ async def _run(config: RobotConfig, outcome: _Outcome) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the Robot program and return its exit code.
+
+    A stop that the driver never confirmed turns any exit code into ``EXIT_STOP_FAILED``. When the
+    queued log lines cannot reach stderr in time, the process leaves at once through ``os._exit``
+    with that code.
+    """
+    # A bad setting or flag exits with ``EXIT_CONFIG``, and ``--help`` with ``EXIT_OK``.
     try:
         config = RobotConfig.from_args(argv)
     except ConfigError as exc:
@@ -74,11 +92,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_OK if exc.code == EXIT_OK else EXIT_CONFIG
     # The motion guard logs while it holds the lock its watchdog needs (common/logging_utils.py).
     setup_logging(config.network.log_level, background=True)
+    # On Windows, Ctrl+Break shuts the robot down like Ctrl+C.
     interrupt_on_break()
+    # Run the robot. ``outcome`` keeps the guard for the check below.
     outcome = _Outcome()
     code = _serve(config, outcome)
     # A robot that could not stop its motors says so with its exit code, whatever ended it.
     code = code if outcome.motors_stopped else EXIT_STOP_FAILED
+    # Give the queued log lines up to ``LOG_DRAIN_TIMEOUT`` to reach stderr.
     try:
         drained = drain(LOG_DRAIN_TIMEOUT)
     except KeyboardInterrupt:
@@ -93,6 +114,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _serve(config: RobotConfig, outcome: _Outcome) -> int:
+    """Run the event loop and turn how it ended into an exit code: a configuration error, a final
+    refusal of the registration, Ctrl+C, or a normal end.
+    """
     try:
         event_loop.run(_run(config, outcome))
     except ConfigError as exc:

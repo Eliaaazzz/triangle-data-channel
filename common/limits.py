@@ -34,19 +34,27 @@ def raise_open_file_limit(needed: int) -> int | None:
     """
     if resource is None:
         return None
+    # Read the current limits. A soft limit that is already unlimited needs no raise.
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     unlimited = resource.RLIM_INFINITY
     if soft == unlimited:
         return None
+    # Aim for ``needed``, capped by the hard limit unless that is unlimited.
     target = needed if hard == unlimited else min(needed, hard)
+    # Try the target first, then the macOS maximum if that is lower. ``dict.fromkeys`` drops a
+    # repeat and keeps the order.
     for limit in dict.fromkeys((target, min(target, MACOS_OPEN_MAX))):
+        # A try at or below the current soft limit gains nothing, so keep the current one.
         if limit <= soft:
             break
+        # Raise the soft limit and keep the hard one. The first value the kernel accepts is the
+        # result.
         try:
             resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
         except (ValueError, OSError, OverflowError):
             continue  # refused: the kernel caps the limit below the hard limit
         return int(limit)
+    # No raise took effect: the soft limit stays as it was.
     return int(soft)
 
 

@@ -33,11 +33,13 @@ class Connection:
     _closing: Teardown = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        """Create the close that every caller of ``close`` shares."""
         # A caller that is cancelled must not leave the channel half closed.
         self._closing = Teardown(self._close_channel, name=f"connection-{self.number}-close")
 
     @property
     def label(self) -> str:
+        """Name for log lines: role, identity and number, as in ``robot:jetbot-01#3``."""
         kind = self.kind.value if self.kind else "unauthenticated"
         return f"{kind}:{self.identity or '?'}#{self.number}"
 
@@ -73,6 +75,10 @@ class Connection:
         await self._closing()
 
     async def _close_channel(self) -> None:
+        """Close the channel with the first caller's code and reason.
+
+        An error is logged at DEBUG and goes no further.
+        """
         try:
             await self.channel.close(self._close_code, self._close_reason)
         except Exception as exc:

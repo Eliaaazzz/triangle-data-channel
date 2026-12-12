@@ -64,6 +64,10 @@ ENVIRONMENT_ONLY = {
 
 
 def _validate_positive_finite(name: str, value: float) -> float:
+    """Return ``value`` as a float if it is a finite number above zero.
+
+    Raise ``ConfigError`` for anything else, a bool included.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{name} must be a number, got {value!r}")
     return require_positive(name, float(value))
@@ -89,6 +93,11 @@ class UserConfig:
     quiet_heartbeats: bool = DEFAULT_QUIET_HEARTBEATS
 
     def __post_init__(self) -> None:
+        """Check the user id, the timings and the cloud URL.
+
+        Raise ``ConfigError`` for an invalid user id, a timing that is no positive finite number, or
+        ``ws://`` to another machine without ``allow_insecure``.
+        """
         try:
             validate_id(self.user_id, "user id")
         except ProtocolError as exc:
@@ -149,15 +158,19 @@ def add_user_arguments(parser: argparse.ArgumentParser, *, suppress_defaults: bo
 
 def _add_suppressed_network_arguments(parser: argparse.ArgumentParser) -> None:
     """The network flags again, so they also work after the subcommand name."""
+    # Every flag here defaults to ``argparse.SUPPRESS``. When it is absent after the subcommand, the
+    # value parsed before the subcommand stays.
     group = parser.add_argument_group("network", "Same flags as before the subcommand.")
     for flag in ("--cloud-url", "--bind-host", "--advertise-host", "--tls-ca"):
         group.add_argument(flag, default=argparse.SUPPRESS, help="see the top level help")
+    # The switch also adds its ``--no-allow-insecure`` form.
     group.add_argument(
         "--allow-insecure",
         action=Switch,
         default=argparse.SUPPRESS,
         help="see the top level help",
     )
+    # The log level keeps its choices, so a wrong level after the subcommand is refused too.
     group.add_argument(
         "--log-level",
         default=argparse.SUPPRESS,

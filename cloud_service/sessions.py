@@ -62,6 +62,11 @@ _logger = logging.getLogger("cloud.sessions")
 
 
 class SessionState(str, Enum):
+    """The four states of a session.
+
+    A session only moves forward through them, and a failed setup skips ``ACTIVE``.
+    """
+
     SETUP = "setup"
     ACTIVE = "active"
     CLOSING = "closing"
@@ -84,6 +89,12 @@ class Member:
 
 @dataclass(eq=False)
 class Session:
+    """One session as the cloud service tracks it: its members, its Player and its state.
+
+    ``failure`` holds the first error of the setup, and ``closed`` is set once the teardown has
+    finished.
+    """
+
     session_id: str
     robot_id: str
     user_id: str
@@ -105,10 +116,12 @@ class Session:
             self.failure.set_result(CloudError(code, message))
 
     def raise_if_failed(self) -> None:
+        """Raise the first failure of the setup, if there is one."""
         if self.failure.done():
             raise self.failure.result()
 
     def member_for(self, connection: Connection) -> Member | None:
+        """The member whose control connection is ``connection``, or None."""
         for member in self.members.values():
             if member.connection is connection:
                 return member
@@ -160,18 +173,27 @@ class SessionManager:
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Start with no sessions.
+
+        ``launcher`` starts the Players, and ``registry`` holds the robot reservations.
+        """
         self._config = config
         self._registry = registry
         self._launcher = launcher
         self._clock = clock
+        # Open sessions by id. A session leaves this table as soon as its teardown begins.
         self._sessions: dict[str, Session] = {}
         # Tasks that must be awaited at shutdown and never cancelled: setup tasks, Player
         # watchers, Player stops and the closes of dropped members.
         self._background: set[asyncio.Task[None]] = set()
+        # How many Players of closed sessions have not exited yet. They still count against
+        # ``max_sessions``.
         self._players_stopping = 0
+        # Set by ``shutdown``. ``start`` refuses from then on.
         self._stopping = False
 
     def __len__(self) -> int:
+        """The number of sessions in setup or active."""
         return len(self._sessions)
 
     @property
@@ -181,6 +203,7 @@ class SessionManager:
         return len(self._sessions) + self._players_stopping
 
     def get(self, session_id: str) -> Session | None:
+        """The session with this id while it is in setup or active, else None."""
         return self._sessions.get(session_id)
 
     # ------------------------------------------------------------------ requests
@@ -192,6 +215,8 @@ class SessionManager:
         concurrent requests for one robot cannot both pass. Raise ``CloudError`` on refusal.
         The outcome of the setup is sent to ``user`` later, carrying ``req_id``.
         """
+        # Refuse when the server is stopping, this user already has a session, or the session limit
+        # is reached.
         if self._stopping:
             raise CloudError(ErrorCode.SERVER_SHUTDOWN, "the server is stopping")
         if user.session_id is not None:
@@ -201,10 +226,13 @@ class SessionManager:
                 ErrorCode.CAPACITY_EXCEEDED,
                 f"the limit of {self._config.max_sessions} concurrent sessions is reached",
             )
+        # Reserve the robot under a new random session id. The registry raises if the robot is
+        # unknown, offline or busy.
         session_id = secrets.token_hex(SESSION_ID_BYTES)
         record = self._registry.reserve(robot_id, session_id, operator=user.identity)
         robot = record.connection
         assert isinstance(robot, Connection)  # reserve() only returns robots that are online
+        # The session, with a new one time token for its Player.
         session = Session(
             session_id=session_id,
             robot_id=robot_id,
@@ -213,13 +241,16 @@ class SessionManager:
             created_at=self._clock(),
             failure=asyncio.get_running_loop().create_future(),
         )
+        # Robot and user are members from the start. The Player joins when it dials back.
         session.members[Role.ROBOT] = Member(Role.ROBOT, robot, record.public_key)
         session.members[Role.USER] = Member(Role.USER, user, user.public_key)
+        # Both connections and the session table point to the session before any other task runs.
         robot.session_id = user.session_id = session_id
         self._sessions[session_id] = session
         _logger.info(
             "session %s: setup started, robot=%s user=%s", session_id, robot_id, user.identity
         )
+        # The setup runs as a task of its own, so the user's connection keeps reading.
         session.setup = self._spawn(self._setup(session, req_id), f"setup-{session_id}")
         return session
 
@@ -258,6 +289,8 @@ class SessionManager:
 
         A report counts for the session it names, and only if its sender is a member of it.
         """
+        # A report about a session that is not open, or from a connection that is not one of its
+        # members, is stale.
         session = self._sessions.get(message.session_id)
         member = session.member_for(connection) if session else None
         if session is None or member is None:
@@ -268,9 +301,12 @@ class SessionManager:
             self._on_session_ready(session, member, message)
         elif isinstance(message, MeshReady):
             self._on_mesh_ready(session, member)
+        # A ``session_failed`` report fails a setup. After activation it is only logged.
         else:
             # The member chose this text, and it travels on to the user and into the log.
             reason = remote_text(message.reason)
+            # A Player that fails before it reported its endpoint counts as a failed spawn. Any
+            # other failure is ``PEER_SETUP_FAILED``.
             if session.state is SessionState.SETUP:
                 early_player = member.role is Role.PLAYER and not member.ready.is_set()
                 code = (
@@ -302,6 +338,7 @@ class SessionManager:
     def _accept_endpoint(self, session: Session, member: Member, advertised: str) -> None:
         """Record the endpoint of ``member``, or fail the setup if its peers cannot use it."""
         role = member.role.value
+        # The endpoint must be ``tcp://host:port`` with a concrete host, or the setup fails.
         try:
             endpoint = validate_tcp_endpoint(advertised)
         except ProtocolError as exc:
@@ -325,6 +362,7 @@ class SessionManager:
                 f"{role}'s own host. Members on another machine: {', '.join(remote)}",
             )
             return
+        # Record it and wake the setup, which waits for ``ready``.
         member.endpoint = endpoint
         member.ready.set()
 
@@ -343,6 +381,7 @@ class SessionManager:
         self._ignore(session, member, MeshReady.TYPE, reason)
 
     def _ignore(self, session: Session, member: Member, report: str, reason: str) -> None:
+        """Log and drop a report that the order of the handshake does not allow."""
         _logger.warning(
             "session %s: ignoring %s from the %s: %s",
             session.session_id,
@@ -363,9 +402,11 @@ class SessionManager:
 
     async def end(self, session_id: str, reason: CloseReason, detail: str = "") -> None:
         """End a session in whatever state it is. Returns once members were notified."""
+        # A session that has left the table is closing or closed already.
         session = self._sessions.get(session_id)
         if session is None:
             return
+        # A session in setup is failed, and its setup task does the teardown.
         if session.state is SessionState.SETUP:
             code = _LOST_DURING_SETUP.get(reason, ErrorCode.PEER_SETUP_FAILED)
             session.fail(code, detail or reason.value)
@@ -386,6 +427,8 @@ class SessionManager:
         launch a Player that nobody stops.
         """
         self._stopping = True
+        # End every session at once. A stalled member of one session does not delay the end of the
+        # others.
         sessions = list(self._sessions.values())
         await asyncio.gather(
             *(
@@ -393,6 +436,7 @@ class SessionManager:
                 for s in sessions
             )
         )
+        # Then wait for every background task, also the ones these teardowns started.
         while self._background:
             batch = list(self._background)
             await asyncio.gather(*batch, return_exceptions=True)
@@ -404,15 +448,24 @@ class SessionManager:
     # ------------------------------------------------------------------ setup
 
     async def _setup(self, session: Session, req_id: str) -> None:
+        """Run the setup of one session: bring the triangle up, then activate it.
+
+        On failure, tear the session down, then answer the user with an ``error`` that carries
+        ``req_id``.
+        """
         user = session.members[Role.USER].connection
         timeout = self._config.member_send_timeout
+        # Bring the mesh up and activate it. The user's ``session_active`` is the reply.
         try:
             await self._bring_up(session)
             await self._activate(session, req_id)
+        # Tear down first: by the time the user reads the error, the robot is free again, and a user
+        # that got an offer was sent ``session_closed`` before it.
         except CloudError as exc:
             _logger.warning("session %s: setup failed: %s", session.session_id, exc)
             await self._close(session, CloseReason.SETUP_FAILED, exc.message)
             await user.try_send(Error(code=exc.code, message=exc.message, req_id=req_id), timeout)
+        # A bug: tear down the same way and answer with ``INTERNAL_ERROR``.
         except Exception:
             _logger.exception("session %s: setup crashed", session.session_id)
             await self._close(session, CloseReason.SETUP_FAILED, "internal error")
@@ -442,6 +495,8 @@ class SessionManager:
             ErrorCode.PLAYER_SPAWN_FAILED,
             f"the player did not connect within {config.player_start_timeout} s",
         )
+        # Offer the session to the Player with the keys of Robot and User, then wait for its
+        # endpoint. The offer names no endpoint: none is known yet.
         player = session.members[Role.PLAYER]
         await self._offer(session, player)
         await self._wait_for(
@@ -473,6 +528,7 @@ class SessionManager:
         for the Robot and the Player went out. A copy that does not go out fails the setup,
         which closes the session and answers the user with an error.
         """
+        # Robot and Player first, side by side. The Robot arms when its copy arrives.
         robot, player = session.members[Role.ROBOT], session.members[Role.PLAYER]
         notice = SessionActive(session_id=session.session_id)
         await _finish_all(self._send(robot, notice), self._send(player, notice))
@@ -485,10 +541,17 @@ class SessionManager:
             session.session_id,
             self._clock() - session.created_at,
         )
+        # The User's copy goes last: it answers ``connect_robot``.
         reply = SessionActive(session_id=session.session_id, req_id=req_id)
         await self._send(session.members[Role.USER], reply)
 
     async def _launch_player(self, session: Session) -> None:
+        """Start the session's Player and the watcher of its exit.
+
+        Raise ``CloudError(PLAYER_SPAWN_FAILED)`` when the launch fails or outlasts
+        ``player_start_timeout``. A session that fails first raises its own failure.
+        """
+        # Launch with the session's one time token.
         spec = PlayerSpec(session.session_id, session.robot_id, session.player_token)
         launch = asyncio.ensure_future(self._launcher.launch(spec))
         try:
@@ -508,16 +571,24 @@ class SessionManager:
             # process through the session and stops it.
             if not launch.cancelled() and launch.exception() is None:
                 session.player = launch.result()
+        # A launch cut short lost the race to the session's failure, or timed out.
         if launch.cancelled():
             session.raise_if_failed()
             raise CloudError(ErrorCode.PLAYER_SPAWN_FAILED, "starting the player process timed out")
+        # A launcher that cannot start the process fails the spawn.
         try:
             player = launch.result()
         except PlayerSpawnError as exc:
             raise CloudError(ErrorCode.PLAYER_SPAWN_FAILED, str(exc)) from exc
+        # Watch the process, so a Player that exits ends its session.
         self._spawn(self._watch_player(session, player), f"watch-{session.session_id}")
 
     async def _watch_player(self, session: Session, player: PlayerHandle) -> None:
+        """Wait for the Player to exit, then end its session.
+
+        A setup fails with ``PLAYER_SPAWN_FAILED``, and an active session closes with
+        ``player_exited``. An exit after the teardown began changes nothing.
+        """
         code = await player.wait()
         detail = f"the player process exited with code {code}"
         if session.state is SessionState.SETUP:
@@ -528,8 +599,10 @@ class SessionManager:
 
     async def _offer(self, session: Session, member: Member) -> None:
         """Direct ``member`` to start its node. The offer always names both peer keys."""
+        # The two peers, each with its key and, once known, its endpoint.
         others = [m for m in session.members.values() if m is not member]
         config = self._config
+        # The offer also carries the mesh timings and the motion lease.
         offer = SessionOffer(
             session_id=session.session_id,
             robot_id=session.robot_id,
@@ -540,6 +613,8 @@ class SessionManager:
             peer_timeout=config.peer_timeout,
             command_ttl=config.command_ttl,
         )
+        # From now on this member may report ``session_ready`` and hears of the teardown.
+        # ``told_endpoints`` keeps ``_send_peers`` from repeating an endpoint.
         member.offered = True
         member.told_endpoints = {m.role for m in others if m.endpoint is not None}
         await self._send(member, offer)
@@ -560,6 +635,10 @@ class SessionManager:
         await self._send(member, SessionPeers(session_id=session.session_id, peers=peers))
 
     async def _send(self, member: Member, message: Message) -> None:
+        """Send ``message`` to ``member`` within ``member_send_timeout``.
+
+        Raise ``CloudError(PEER_SETUP_FAILED)`` when it does not go out.
+        """
         sent = await member.connection.try_send(message, self._config.member_send_timeout)
         if not sent:
             raise CloudError(ErrorCode.PEER_SETUP_FAILED, f"the {member.role.value} is unreachable")
@@ -572,6 +651,11 @@ class SessionManager:
         deadline: float,
         what: str,
     ) -> None:
+        """Wait until the event ``attribute`` (``ready`` or ``meshed``) is set on every member.
+
+        A timeout raises ``SESSION_SETUP_TIMEOUT`` and names the members that are late.
+        """
+        # Wait with an empty timeout message. It is built below, once it is known who is late.
         try:
             await self._wait_for(
                 session,
@@ -580,6 +664,7 @@ class SessionManager:
                 ErrorCode.SESSION_SETUP_TIMEOUT,
                 "",
             )
+        # A session failure passes through. A timeout names the late members.
         except CloudError as exc:
             if exc.code != ErrorCode.SESSION_SETUP_TIMEOUT.value:
                 raise
@@ -601,9 +686,11 @@ class SessionManager:
         """Wait until every event is set. Stop early on a session failure or the deadline."""
 
         async def all_set() -> None:
+            """Return once every event is set."""
             for event in events:
                 await event.wait()
 
+        # Wait for all events, the session's failure or the deadline, whichever comes first.
         waiter = asyncio.ensure_future(all_set())
         remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
         try:
@@ -615,6 +702,8 @@ class SessionManager:
             # gather: unlike a suppressed CancelledError, it lets a cancellation of this
             # task through.
             await asyncio.gather(waiter, return_exceptions=True)
+        # The session's failure takes precedence. Then an event still unset means the deadline
+        # passed.
         session.raise_if_failed()
         if not all(event.is_set() for event in events):
             raise CloudError(timeout_code, timeout_message)
@@ -623,6 +712,7 @@ class SessionManager:
 
     async def _close(self, session: Session, reason: CloseReason, detail: str = "") -> None:
         """Tear a session down. Idempotent. Setup failure and normal close share this path."""
+        # A second caller waits until the first teardown has finished.
         if session.state in (SessionState.CLOSING, SessionState.CLOSED):
             await session.closed.wait()
             return
@@ -679,6 +769,7 @@ class SessionManager:
         the notice before the new offer, and that session can work.
         """
         connection = member.connection
+        # The connection joined a newer session meanwhile: keep it open.
         if connection.session_id is not None:
             _logger.info(
                 "session %s: %s missed session_closed, kept open for session %s",
@@ -697,6 +788,10 @@ class SessionManager:
         )
 
     async def _stop_player(self, session: Session) -> None:
+        """Stop the session's Player process, then close its control connection.
+
+        The capacity it held is freed once the process is gone.
+        """
         assert session.player is not None
         try:
             await session.player.stop()
@@ -707,12 +802,17 @@ class SessionManager:
             await player.connection.close()
 
     def _spawn(self, coroutine: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        """Start ``coroutine`` as a background task that ``shutdown`` waits for.
+
+        A failure is logged when the task ends.
+        """
         task = asyncio.create_task(coroutine, name=name)
         self._background.add(task)
         task.add_done_callback(self._reap)
         return task
 
     def _reap(self, task: asyncio.Task[None]) -> None:
+        """Forget a finished background task, and log its failure."""
         self._background.discard(task)
         if not task.cancelled() and task.exception() is not None:
             _logger.error("background task %s failed", task.get_name(), exc_info=task.exception())

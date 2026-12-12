@@ -134,9 +134,14 @@ class HeartbeatFilter:
     """
 
     def __init__(self) -> None:
+        """Start with no link seen, so the first status message on every link is shown."""
         self._links: set[tuple[str, str]] = set()
 
     def __call__(self, line: str) -> bool:
+        """Return True to show ``line``.
+
+        Only a heartbeat on a link that has already shown a status message is hidden.
+        """
         match = RECEIVED_STATUS.match(line)
         if match is None:
             return True
@@ -165,6 +170,12 @@ class ManagedProcess:
         spawns_player: bool = False,
         show: LineFilter | None = None,
     ) -> None:
+        """Start ``python -m module`` with ``arguments`` and a thread that relays its output.
+
+        The child runs in the repository root, with ``env`` added to this process's environment.
+        """
+        # Keep the label and the echo settings. ``lines`` holds the output read so far, ``_changed``
+        # wakes whoever waits on it, and ``_finished`` marks the end of the output.
         self.label = label
         self.lines: list[str] = []
         self._echo = echo
@@ -172,6 +183,8 @@ class ManagedProcess:
         self._show = show
         self._changed = threading.Condition()
         self._finished = False
+        # Run the module unbuffered (-u), so each line shows at once. Its stderr shares the pipe,
+        # and on Windows the child gets a process group of its own (``NEW_GROUP``).
         self._process = subprocess.Popen(
             [sys.executable, "-u", "-m", module, *arguments],
             cwd=ROOT,
@@ -184,15 +197,18 @@ class ManagedProcess:
             encoding="utf-8",
             errors="replace",
         )
+        # A daemon thread reads the output, so the pipe never fills and blocks the child.
         self._reader = threading.Thread(target=self._relay, name=f"relay-{label}", daemon=True)
         self._reader.start()
 
     @property
     def pid(self) -> int:
+        """The operating system's id of the child process. The kill test prints it."""
         return self._process.pid
 
     @property
     def returncode(self) -> int | None:
+        """The exit code of the child, or None while it runs. Reading it never blocks."""
         return self._process.poll()
 
     @property
@@ -207,6 +223,10 @@ class ManagedProcess:
             return len(self.lines)
 
     def _relay(self) -> None:
+        """Read the output line by line: echo each line the filter shows, keep every line in
+        ``lines`` and wake the waiters. This runs on the reader thread and marks the output closed
+        when the pipe ends.
+        """
         assert self._process.stdout is not None
         for raw in self._process.stdout:
             line = raw.rstrip("\n")
@@ -243,24 +263,30 @@ class ManagedProcess:
         Raise ``TimeoutError`` on timeout or when this process ends. Raise ``ProcessExited``
         as soon as a process in ``watch`` has exited: the line may never come then.
         """
+        # One deadline for the whole wait. ``seen`` counts the lines already searched.
         deadline = time.monotonic() + timeout
         seen = since
         with self._changed:
             while True:
+                # Search only the lines that arrived since the last look.
                 for line in self.lines[seen:]:
                     if fragment in line:
                         return line
                 seen = len(self.lines)
+                # A watched process that has exited ends the wait with ``ProcessExited``: it may be
+                # why the line never comes.
                 for other in watch:
                     if other.returncode is not None:
                         raise ProcessExited(
                             f"{other.label} exited with code {other.returncode} "
                             f"while waiting for {fragment!r} from {self.label}"
                         )
+                # Give up at the deadline, or when the output has ended and no line can come.
                 remaining = deadline - time.monotonic()
                 if self._finished or remaining <= 0:
                     how = self._how_it_ended() if self._finished else "timeout"
                     raise TimeoutError(f"{self.label}: no output containing {fragment!r} ({how})")
+                # Wait for a new line at most ``WATCH_INTERVAL``, then look at the watch list again.
                 self._changed.wait(min(remaining, WATCH_INTERVAL))
 
     def _how_it_ended(self) -> str:
@@ -282,6 +308,10 @@ class ManagedProcess:
         return True
 
     def wait(self, timeout: float | None = None) -> int:
+        """Wait for the child to exit, then give the relay up to ``STOP_TIMEOUT`` seconds to finish.
+
+        Return the exit code, or raise ``subprocess.TimeoutExpired`` after ``timeout`` seconds.
+        """
         code = self._process.wait(timeout)
         self._reader.join(STOP_TIMEOUT)
         return code
@@ -332,7 +362,12 @@ def host_problem(host: str) -> str | None:
 
 
 def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    """Parse the demo's flags.
+
+    A ``--host`` the demo cannot use exits with code 2, like any other bad flag.
+    """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    # Where the cloud service listens, which robot to start, and the operator's commands.
     parser.add_argument(
         "--host",
         default=DEFAULT_HOST,
@@ -341,6 +376,7 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=0, help="cloud port, 0 picks a free one")
     parser.add_argument("--robot-id", default=DEFAULT_ROBOT_ID)
     parser.add_argument("--script", default=DEFAULT_SCRIPT, help="operator commands, ';' separated")
+    # How much output to show, and how long to wait for the operator.
     parser.add_argument(
         "--all",
         action="store_true",
@@ -352,6 +388,7 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         default=DEFAULT_TIME_LIMIT,
         help="give up when the operator script has not finished after this many seconds",
     )
+    # The kill test, which shows that the robot stops by itself when its operator dies.
     parser.add_argument(
         "--kill-operator",
         action="store_true",
@@ -360,6 +397,7 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         f"{SELF_STOP_LIMIT:g} s",
     )
     args = parser.parse_args(argv)
+    # Refuse a host that the data plane or dev mode cannot use.
     problem = host_problem(args.host)
     if problem is not None:
         parser.error(problem)  # exits with code 2, like any other bad argument
@@ -379,6 +417,7 @@ class Launcher:
     """Starts the programs of the demo with the same settings, and keeps them for ``stop_all``."""
 
     def __init__(self, *, show_all: bool) -> None:
+        """Remember ``show_all``, and blank ``AUTH_ENV`` and ``QUIET_ENV`` for every child."""
         self.started: list[ManagedProcess] = []
         self._show_all = show_all
         # An empty value counts as unset: no secret next to dev mode, and no quiet heartbeats.
@@ -387,6 +426,10 @@ class Launcher:
     def start(
         self, label: str, module: str, arguments: Sequence[str], *, spawns_player: bool = False
     ) -> ManagedProcess:
+        """Start ``python -m module`` in the demo's environment and keep it for ``stop_all``.
+
+        Unless every heartbeat is shown, its output passes a ``HeartbeatFilter`` of its own.
+        """
         process = ManagedProcess(
             label,
             module,
@@ -436,12 +479,16 @@ def kill_operator(
     and the session has closed. Raise ``DemoFailed`` or ``TimeoutError`` when that does not
     happen.
     """
+    # Wait until the motors drive forward. Later waits skip the output printed up to here.
     robot.wait_for_line(DRIVING_FORWARD, time_limit, watch=[user, cloud])
     robot_seen, cloud_seen = robot.line_count, cloud.line_count
+    # Announce the kill, start the clock, and kill the operator at once, with no stop and no
+    # goodbye.
     news = f"the robot drives forward: killing the operator, pid {user.pid}, with no goodbye"
     print_line("demo", news)
     killed = time.monotonic()
     user.kill()
+    # The robot must stop its motors by itself within ``SELF_STOP_LIMIT`` seconds of the kill.
     try:
         robot.wait_for_line(MOTORS_STOPPED, SELF_STOP_LIMIT, since=robot_seen)
     except TimeoutError as exc:
@@ -449,22 +496,30 @@ def kill_operator(
             f"the robot did not stop within {SELF_STOP_LIMIT:g} s after its operator died ({exc})"
         ) from None
     stopped = time.monotonic() - killed
+    # The safety stop must show a driving robot and an expected reason. The session must close.
     reason = self_stop_reason(robot.wait_for_line(SAFETY_STOP, STOP_TIMEOUT, since=robot_seen))
     cloud.wait_for_line(SESSION_CLOSED, START_TIMEOUT, since=cloud_seen)
     # The Player of the session exits next. The wait only keeps that line before the verdict.
     with contextlib.suppress(TimeoutError):
         cloud.wait_for_line(PLAYER_EXITED, STOP_TIMEOUT, since=cloud_seen)
+    # Print how long the robot took to stop, and why it stopped.
     verdict = f"the robot stopped by itself {stopped * 1000:.0f} ms after the kill ({reason})"
     print_line("demo", verdict)
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the demo: start the cloud service and a robot, list the robots and run the operator's
+    script. Return the operator's exit code, 0 for a passed kill test, 1 when the demo fails, or 130
+    for Ctrl+C.
+    """
     args = parse_arguments(argv)
+    # Pick a free port when none was given. Every program uses this one cloud URL.
     port = args.port or free_port(args.host)
     url = f"ws://{args.host}:{port}"
     launcher = Launcher(show_all=args.all)
     try:
+        # Start the cloud service, which spawns the Players, and wait until it listens.
         cloud = launcher.start(
             "cloud",
             "cloud_service",
@@ -472,16 +527,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             spawns_player=True,
         )
         cloud.wait_for_line("cloud service listening")
+        # Start the robot and wait until the cloud service registers it.
         robot = launcher.start("robot", "robot", ["--robot-id", args.robot_id, "--cloud-url", url])
         cloud.wait_for_line(f"robot {args.robot_id} registered", watch=[robot])
+        # List the robots the way an operator would, then connect the operator with the script.
         operator = ["--cloud-url", url]  # every operator command runs with these settings
         list_robots(launcher, operator)
         user = launcher.start(
             "user", "user", [*operator, "connect", args.robot_id, "--script", args.script]
         )
+        # Kill the operator while the robot drives, or wait for the script to end.
         if args.kill_operator:
             return kill_operator(cloud, robot, user, args.time_limit)
         return user.wait(args.time_limit)
+    # A script past ``--time-limit`` or a failed step of the demo exits with 1. Ctrl+C exits with
+    # 130.
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"demo failed: the operator script ran longer than {args.time_limit} s\n")
         return 1
@@ -490,6 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
+    # Whatever happened, stop every program, the last one started first.
     finally:
         stop_all(launcher.started)
 

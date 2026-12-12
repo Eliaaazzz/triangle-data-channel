@@ -38,6 +38,10 @@ class Thresholds:
     critical: float = DEFAULT_CRITICAL_THRESHOLD
 
     def __post_init__(self) -> None:
+        """Raise ``ConfigError`` for thresholds that cannot classify a reading.
+
+        Both must be finite, and ``warning`` must lie below ``critical``.
+        """
         if not (math.isfinite(self.warning) and math.isfinite(self.critical)):
             raise ConfigError("thresholds must be finite numbers")
         if self.warning >= self.critical:

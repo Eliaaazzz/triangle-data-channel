@@ -21,6 +21,7 @@ R, U, P = Role.ROBOT, Role.USER, Role.PLAYER
 
 
 def test_topic_names_follow_the_brief() -> None:
+    """A topic name has the form ``robot/<id>/<suffix>`` for each of the four topics."""
     assert topic_name("jetbot-01", Topic.SENSOR) == "robot/jetbot-01/sensor"
     assert topic_name("jetbot-01", Topic.COMMAND) == "robot/jetbot-01/command"
     assert topic_name("jetbot-01", Topic.PROCESSED) == "robot/jetbot-01/processed"
@@ -37,6 +38,9 @@ def test_topic_names_follow_the_brief() -> None:
     ],
 )
 def test_publishers(topic: Topic, publishers: set[Role]) -> None:
+    """Each topic has the right publishers: the robot for sensor, the user for command, the Player
+    for processed, and everyone for status.
+    """
     assert {role for role in Role if can_publish(role, topic)} == publishers
 
 
@@ -54,6 +58,7 @@ def test_publishers(topic: Topic, publishers: set[Role]) -> None:
 def test_each_directed_link_carries_the_right_topics(
     subscriber: Role, publisher: Role, expected: set[Topic]
 ) -> None:
+    """Each directed link between two roles carries exactly the topics that the table allows."""
     assert topics_from(subscriber, publisher) == expected
 
 
@@ -66,12 +71,14 @@ def test_every_directed_link_carries_something() -> None:
 
 
 def test_nobody_receives_its_own_messages() -> None:
+    """No role accepts a message that it published itself."""
     for role in Role:
         for topic in Topic:
             assert not can_receive(role, role, topic)
 
 
 def test_only_the_robot_accepts_commands_and_only_from_the_user() -> None:
+    """Only the robot accepts commands, and it accepts them from the user alone."""
     accepted = {
         (subscriber, publisher)
         for subscriber in Role
@@ -82,6 +89,7 @@ def test_only_the_robot_accepts_commands_and_only_from_the_user() -> None:
 
 
 def test_parse_topic_round_trip() -> None:
+    """``parse_topic`` turns a full topic name back into the robot id and the topic."""
     assert parse_topic("robot/jetbot-01/status") == ("jetbot-01", Topic.STATUS)
 
 
@@ -89,6 +97,7 @@ def test_parse_topic_round_trip() -> None:
     "name", ["", "robot/x", "robot/x/unknown", "other/x/sensor", "robot/x/sensor/extra"]
 )
 def test_parse_topic_rejects_malformed_names(name: str) -> None:
+    """A name with the wrong shape, an unknown suffix or another prefix raises ``ProtocolError``."""
     with pytest.raises(ProtocolError):
         parse_topic(name)
 
@@ -99,6 +108,9 @@ def test_parse_topic_rejects_malformed_names(name: str) -> None:
     ids=["unknown topic", "malformed topic"],
 )
 def test_a_bad_topic_name_is_quoted_in_a_few_dozen_characters(name: str) -> None:
+    """An error about a bad topic name quotes only the start of the name, and the message stays
+    printable. A peer picks the name, so it could be huge.
+    """
     # The publishing peer chooses the topic frame, and a frame passes the subscription filter
     # when it starts with a subscribed topic.
     with pytest.raises(ProtocolError) as info:
@@ -110,6 +122,10 @@ def test_a_bad_topic_name_is_quoted_in_a_few_dozen_characters(name: str) -> None
 
 @pytest.mark.parametrize("value", ["jetbot-01", "a", "Robot_7.b", "0abc", "x" * 64])
 def test_validate_id_accepts_safe_identifiers(value: str) -> None:
+    """A safe identifier is returned unchanged.
+
+    It has 1 to 64 letters, digits, underscores, dots or dashes, and starts with a letter or digit.
+    """
     assert validate_id(value, "robot id") == value
 
 
@@ -117,6 +133,10 @@ def test_validate_id_accepts_safe_identifiers(value: str) -> None:
     "value", ["", "a/b", "a b", "../x", "robot/*/status", "-lead", "x" * 65, None, 7, "a\n"]
 )
 def test_validate_id_rejects_unsafe_identifiers(value: object) -> None:
+    """An identifier that is empty, holds a separator, a wildcard, a space or a line break, starts
+    with a dash or a dot, or has more than 64 characters raises ``ProtocolError``, and so does a
+    value that is no string.
+    """
     with pytest.raises(ProtocolError):
         validate_id(value, "robot id")
 
@@ -127,6 +147,9 @@ def test_validate_id_rejects_unsafe_identifiers(value: object) -> None:
     ids=["longest escape", "long", "array"],
 )
 def test_an_invalid_id_is_quoted_in_a_few_dozen_characters(value: object) -> None:
+    """An error about an invalid identifier quotes only its first characters, and the message stays
+    printable.
+    """
     # A peer chooses the id, and the error goes back to it and into the log.
     with pytest.raises(ProtocolError) as info:
         validate_id(value, "robot id")

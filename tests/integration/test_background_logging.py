@@ -19,6 +19,9 @@ sys.exit(4)
 
 
 def test_the_last_lines_reach_stderr_when_the_program_exits() -> None:
+    """A program that logs 2000 lines through the background log writer and exits at once still
+    writes all of them to stderr. The last line comes last, and the exit code stays 4.
+    """
     done = subprocess.run(
         [sys.executable, "-c", PROGRAM],
         cwd=ROOT,

@@ -58,6 +58,12 @@ class UserClient:
         connect: Connector,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Keep the settings, the transport and the connector, and make this operator's key pair.
+
+        Nothing is opened before ``start``.
+        """
+        # Settings, helpers and this operator's key pair. The public key goes out in ``hello``, and
+        # the peers of every session trust this operator by it.
         self._config = config
         self._transport = transport
         self._connect = connect
@@ -65,16 +71,22 @@ class UserClient:
         self._identity = transport.new_identity()
         self._logger = entity_logger(Role.USER.value, config.user_id)
 
+        # The control connection, the participant that runs the session handshake, and the current
+        # session. ``start`` and the handshake fill them in.
         self._control: ControlClient | None = None
         self._participant: MeshParticipant | None = None
         self._session: UserSession | None = None
         # The session that the offer for the pending connect_robot built. It outlives the
         # end of that session, which can come before the reply is read.
         self._offered: UserSession | None = None
+        # The ``welcome`` that ``start`` awaits, the background tasks, and the release that
+        # ``close`` runs once.
         self._welcome_future: asyncio.Future[Welcome] | None = None
         self._tasks = TaskSet(self._logger)
         self._teardown = Teardown(self._release, name=f"user-close-{config.user_id}")
 
+        # Lifecycle flags and the event behind ``wait_closed``. ``_stop_unconfirmed`` marks a
+        # session that ended without the robot confirming a stop that was due.
         self._start_called = False
         self._started = False
         self._connecting = False
@@ -86,10 +98,12 @@ class UserClient:
 
     @property
     def session(self) -> UserSession | None:
+        """The current session, from the cloud service's offer until its end, or None."""
         return self._session
 
     @property
     def connected(self) -> bool:
+        """True from the ``welcome`` until ``close`` or the end of the control connection."""
         return (
             self._started
             and not self._closed
@@ -123,6 +137,7 @@ class UserClient:
         # Set before the first await. A second start in the meantime would open a connection
         # of its own and overwrite this call's control client and welcome.
         self._start_called = True
+        # Open the control connection. A failure leaves the client as it was.
         try:
             channel = await self._connect()
         except BaseException:
@@ -132,6 +147,8 @@ class UserClient:
             # close() ran while the connection was being opened: nobody will release it.
             await channel.close()
             raise ChannelClosed("the client was closed while it connected")
+        # Wrap the connection for requests and pushes, and create the participant that runs the
+        # session handshake over it.
         self._control = ControlClient(channel, on_push=self._on_push, logger=self._logger)
         self._participant = MeshParticipant(
             role=Role.USER,
@@ -145,9 +162,12 @@ class UserClient:
             quiet_heartbeats=self._config.quiet_heartbeats,
             logger=self._logger,
         )
+        # Create the ``welcome`` future, start reading, and watch for the loss of the connection.
         welcome = self._welcome_future = asyncio.get_running_loop().create_future()
         self._control.start()
         self._tasks.spawn(self._watch_control(), name=f"user-watch-{self._config.user_id}")
+        # Introduce this operator within ``request_timeout``: ``hello`` out, ``welcome`` back. A
+        # timeout or any other failure closes the client.
         try:
             await wait_for(self._introduce(), timeout=self._config.request_timeout)
         except asyncio.TimeoutError as exc:
@@ -203,6 +223,8 @@ class UserClient:
         session = self._session
         if session is None:
             return
+        # The control connection is gone, so the cloud service ends the session by itself. Only note
+        # whether a stop was still owed.
         if self._control is None or self._control.is_closed:
             self._stop_unconfirmed = session.stop_owed
             return
@@ -211,11 +233,14 @@ class UserClient:
             # disconnect_robot until the session is active (docs/DESIGN.md section 4): closing
             # the control connection, which comes next, is what cancels the setup.
             return
+        # Stop the robot if needed and end the session. A disconnect that fails counts as stopped
+        # only when no stop was owed.
         try:
             stopped = await self.disconnect()
         except Exception as exc:
             self._logger.warning("disconnect during close failed: %s", exc)
             stopped = not session.stop_owed
+        # A stop the robot did not confirm is noted for the exit code and logged.
         if not stopped:
             self._stop_unconfirmed = True
             self._logger.warning(
@@ -224,6 +249,10 @@ class UserClient:
             )
 
     async def _close_mesh(self) -> None:
+        """End the mesh session through the participant, then close any ``UserSession`` still held.
+
+        The second step runs even when the first fails.
+        """
         try:
             if self._participant is not None:
                 await self._participant.close(LOCAL_CLOSE)
@@ -233,6 +262,10 @@ class UserClient:
                 await session.close(LOCAL_CLOSE)
 
     async def _close_control(self) -> None:
+        """Close the control connection and the background tasks, then release ``wait_closed``.
+
+        Each step runs, whatever the one before it did.
+        """
         try:
             if self._control is not None:
                 await self._control.close()
@@ -243,10 +276,12 @@ class UserClient:
                 self._closed_event.set()
 
     async def __aenter__(self) -> UserClient:
+        """Start the client for an ``async with`` block and return it."""
         await self.start()
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
+        """Close the client when the ``async with`` block ends, also after an error."""
         await self.close()
 
     # ------------------------------------------------------------------ requests
@@ -284,6 +319,8 @@ class UserClient:
         session only when the user's control connection closes, so that is the one way to
         leave nothing behind on either side.
         """
+        # Refuse a bad robot id, a client that is not connected, and a second session.
+        # ``_connecting`` keeps a concurrent call out until this one ends.
         validate_id(robot_id, "robot id")
         control = self._require_control()
         if self._session is not None or self._connecting:
@@ -291,6 +328,7 @@ class UserClient:
         self._connecting = True
         self._offered = None
         try:
+            # The reply should be ``session_active``. Any other reply ends the half built session.
             reply = await self._send_connect(control, robot_id)
             if not isinstance(reply, SessionActive):
                 await self._cleanup_failed_session(CloseReason.SETUP_FAILED.value)
@@ -302,14 +340,22 @@ class UserClient:
                 await self._cleanup_failed_session(CloseReason.SETUP_FAILED.value)
                 raise ProtocolError(f"session {reply.session_id!r} was not established locally")
             return session
+        # Cancelled: close the client, so the cloud service drops the half built session too.
         except asyncio.CancelledError:
             await self.close()
             raise
+        # The connect is over, whatever its result, and a new one may start.
         finally:
             self._connecting = False
             self._offered = None
 
     async def _send_connect(self, control: ControlClient, robot_id: str) -> Message:
+        """Send ``connect_robot`` and wait up to ``connect_timeout`` for the reply.
+
+        A timeout closes the client and raises ``CloudError``, and any other failure ends the half
+        built session before it is raised again.
+        """
+        # The reply comes once the whole session is set up, so this request has its own timeout.
         try:
             return await control.request(
                 lambda rid: ConnectRobot(req_id=rid, robot_id=robot_id),
@@ -322,6 +368,7 @@ class UserClient:
                 ErrorCode.SESSION_SETUP_TIMEOUT.value,
                 f"timed out connecting to {robot_id} after {self._config.connect_timeout} s",
             ) from exc
+        # Any other failure, such as an ``error`` reply, ends the half built session here.
         except Exception:
             await self._cleanup_failed_session(CloseReason.SETUP_FAILED.value)
             raise
@@ -341,6 +388,7 @@ class UserClient:
         session = self._session
         if session is None:
             return True
+        # Ask for a stop if this session may have moved the robot or it was last seen moving.
         stopped = True
         if session.stop_owed or session.last_seen_moving:
             try:
@@ -355,8 +403,11 @@ class UserClient:
             # Noted at once: the end of the session below clears ``_session``, and a Ctrl+C
             # during it would leave ``close`` nothing to learn the outcome from.
             self._stop_unconfirmed = True
+        # The session ended during the stop, so there is nothing left to end.
         if self._session is not session:
             return stopped and not session.stop_owed
+        # End the session with the cloud service. After an unconfirmed stop, a failure here is only
+        # logged, and False stays the result.
         try:
             await self._end_session(session)
         except MeshError as exc:
@@ -368,6 +419,7 @@ class UserClient:
     async def _end_session(self, session: UserSession) -> None:
         """Tell the cloud service that the session is over, and release it here."""
         session_id = session.session_id
+        # Ask the cloud service to end the session while the control connection is open.
         try:
             control = self._control
             if control is not None and not control.is_closed:
@@ -376,6 +428,8 @@ class UserClient:
                     lambda rid: DisconnectRobot(req_id=rid, session_id=session_id),
                     "disconnect_robot",
                 )
+        # The cloud service may no longer know the session. That is fine when the push of its end
+        # arrives within ``SESSION_END_GRACE``.
         except CloudError as exc:
             if exc.code != ErrorCode.SESSION_NOT_FOUND.value or not await _ends_soon(session):
                 raise
@@ -394,6 +448,11 @@ class UserClient:
     # ------------------------------------------------------------------ control push & hooks
 
     async def _on_push(self, message: Message) -> None:
+        """Look at each message from the cloud service before replies reach their requests.
+
+        Session messages go to the participant, a ``welcome`` or an ``error`` settles a pending
+        ``start``, and an ``error`` that answers no request is logged.
+        """
         if self._participant is not None and await self._participant.handle(message):
             return
         welcome = self._welcome_future
@@ -408,6 +467,10 @@ class UserClient:
             self._logger.warning("unsolicited cloud error %s: %s", message.code, message.message)
 
     def _configure_session(self, mesh: MeshSession, offer: SessionOffer) -> None:
+        """Build the ``UserSession`` for a ``session_offer``, with the lease length the offer names.
+
+        It becomes the current session, and the one the pending ``connect_robot`` returns.
+        """
         self._session = self._offered = UserSession(
             mesh,
             command_ttl=offer.command_ttl,
@@ -419,15 +482,22 @@ class UserClient:
         )
 
     def _on_session_active(self, mesh: MeshSession) -> None:
+        """Mark the current session active when ``session_active`` names it."""
         if self._session is not None and self._session.session_id == mesh.session_id:
             self._session.mark_active()
 
     async def _on_session_end(self, reason: str, detail: str) -> None:
+        """Forget the current session and close it with the reason and detail of its end."""
         session, self._session = self._session, None
         if session is not None:
             await session.close(reason, detail)
 
     async def _watch_control(self) -> None:
+        """Wait until the control connection closes.
+
+        Then fail a ``welcome`` that is still awaited, end any session with the reason
+        ``control_lost``, and release ``wait_closed``.
+        """
         assert self._control is not None
         assert self._participant is not None  # start() creates it before it starts this task
         await self._control.wait_closed()
@@ -439,6 +509,10 @@ class UserClient:
         self._closed_event.set()
 
     async def _cleanup_failed_session(self, reason: str) -> None:
+        """End the session of a failed ``connect_robot`` with ``reason``.
+
+        A ``UserSession`` still held afterwards belongs to no request and is closed as well.
+        """
         assert self._participant is not None  # connect_robot needs a started client
         await self._participant.close(reason)
         # The on_end hook closed the session that this close ended. A session the cloud
@@ -448,6 +522,7 @@ class UserClient:
             await session.close(reason)
 
     def _require_control(self) -> ControlClient:
+        """Return the control client, or raise ``ChannelClosed`` if not connected."""
         if not self.connected or self._control is None:
             raise ChannelClosed("control channel is not connected")
         return self._control

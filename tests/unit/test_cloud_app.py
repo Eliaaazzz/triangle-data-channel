@@ -26,8 +26,12 @@ PATIENT = {"heartbeat_timeout": 30.0}
 
 
 async def test_a_server_in_an_async_with_block_serves_until_the_block_ends() -> None:
+    """Leaving the ``async with`` block of the server shuts it down: the session ends, its Player
+    stops and new connections are refused.
+    """
     cloud = InProcessCloud(fast_cloud_config(**PATIENT))
     try:
+        # Serve a robot and a user, and bring up a session between them.
         async with cloud.server as server:
             assert server is cloud.server
             robot, user = await scripted_robot(cloud), await scripted_user(cloud)
@@ -37,6 +41,7 @@ async def test_a_server_in_an_async_with_block_serves_until_the_block_ends() -> 
         for member in (robot, player, user):
             await closed_with(member, CloseReason.SERVER_SHUTDOWN)
         await nothing_left_behind(cloud)
+        # A connection made after the shutdown is turned away.
         await refused(await cloud.scripted(), ErrorCode.SERVER_SHUTDOWN)
     finally:
         await cloud.close()
@@ -46,10 +51,12 @@ class Listening:
     """What the listener tells of one of its sockets."""
 
     def __init__(self, family: socket.AddressFamily, port: int) -> None:
+        """Remember the address family and the port of this fake listening socket."""
         self.family = family
         self.port = port
 
     def getsockname(self) -> tuple[str, int]:
+        """The address of the socket as ``socket.getsockname`` gives it: any host and the port."""
         return ("", self.port)
 
 
@@ -68,6 +75,9 @@ BOTH = (Listening(socket.AF_INET6, 6), Listening(socket.AF_INET, 4))
 def test_the_port_reported_is_that_of_the_listener_the_local_address_reaches(
     sockets: tuple[Listening, ...], host: str, port: int
 ) -> None:
+    """``_local_port`` reports the port of the listener that the host reaches: an IPv4 address gets
+    the IPv4 socket, an IPv6 address gets the IPv6 one, and a host name gets the first listener.
+    """
     # With port 0 each listening socket gets a port of its own.
     assert _local_port(sockets, host) == port  # type: ignore[arg-type]
 
@@ -83,6 +93,10 @@ def log_like_the_library(message: str) -> None:
 def test_other_errors_of_the_websocket_library_keep_their_level_and_traceback(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """An error that the WebSocket library logs keeps its level and its traceback.
+
+    Only a failed opening handshake is shortened to one line.
+    """
     # Only a failed opening handshake is shortened to one line (see test_cloud_listener.py).
     log_like_the_library("keepalive ping failed")
     [record] = caplog.records

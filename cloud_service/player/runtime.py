@@ -54,6 +54,8 @@ async def _close_if_opened(connecting: asyncio.Future[ControlChannel]) -> None:
 
 @dataclass(frozen=True)
 class PlayerConfig:
+    """Settings of one Player process, read from the environment that the Cloud Service prepares."""
+
     session_id: str
     token: str = field(repr=False)
     network: ClientNetworkConfig = field(default_factory=ClientNetworkConfig)
@@ -61,6 +63,11 @@ class PlayerConfig:
     quiet_heartbeats: bool = False
 
     def __post_init__(self) -> None:
+        """Raise ``ConfigError`` for settings a Player cannot run with.
+
+        It needs a session id and a token, and refuses ws:// to another machine unless
+        ``allow_insecure`` is set.
+        """
         if not self.session_id or not self.token:
             raise ConfigError(
                 "a Player is started by the Cloud Service, which sets "
@@ -72,6 +79,10 @@ class PlayerConfig:
 
     @classmethod
     def from_env(cls) -> PlayerConfig:
+        """Read every setting from its ``MESH_*`` variable.
+
+        Raise ``ConfigError`` for a bad value, or when the session id or the token is missing.
+        """
         return cls(
             session_id=os.environ.get(PLAYER_SESSION_ENV, ""),
             token=os.environ.get(PLAYER_TOKEN_ENV, ""),
@@ -88,6 +99,7 @@ class PlayerRuntime:
     """Serves exactly one session, then returns an exit code."""
 
     def __init__(self, config: PlayerConfig, *, transport: Transport, connect: Connector) -> None:
+        """Create this Player's key pair and logger. Nothing connects before ``run``."""
         self._config = config
         self._transport = transport
         self._connect = connect
@@ -99,6 +111,7 @@ class PlayerRuntime:
 
     @property
     def public_key(self) -> str:
+        """The CURVE public key that this Player announces in ``player_hello``."""
         return self._identity.public_key
 
     def stop(self) -> None:
@@ -106,6 +119,13 @@ class PlayerRuntime:
         self._stop.set()
 
     async def run(self) -> int:
+        """Connect back to the Cloud Service, serve the session, and release everything.
+
+        Return ``EXIT_OK`` when the session ends or a stop is requested, ``EXIT_CONTROL_LOST`` when
+        the control connection fails, and ``EXIT_REJECTED`` when the Cloud Service answers with an
+        error.
+        """
+        # Open the control connection, unless a stop request comes first.
         try:
             channel = await self._connect_or_stop()
         except ControlConnectError as exc:
@@ -114,6 +134,8 @@ class PlayerRuntime:
         if channel is None:
             self._logger.info("stop requested before the connection was open")
             return EXIT_OK
+        # The Player joins the session through a ``MeshParticipant``, as the Robot and the User do,
+        # with hooks of its own.
         participant = MeshParticipant(
             role=Role.PLAYER,
             label=self._config.session_id,
@@ -125,6 +147,8 @@ class PlayerRuntime:
             quiet_heartbeats=self._config.quiet_heartbeats,
             logger=self._logger,
         )
+        # Leaving the mesh and closing the channel form one cleanup that a cancellation cannot cut
+        # short.
         release = Teardown(
             lambda: self._release(participant, channel),
             name=f"player-release-{self._config.session_id}",
@@ -135,6 +159,7 @@ class PlayerRuntime:
             await release()  # a cancellation cannot stop it halfway
 
     async def _release(self, participant: MeshParticipant, channel: ControlChannel) -> None:
+        """Leave the mesh, then close the control channel, also when leaving fails."""
         try:
             # Publishes the offline status, then releases the sockets and the auth thread.
             await participant.close()
@@ -147,15 +172,18 @@ class PlayerRuntime:
         A channel that opened and is not handed to the caller is closed on every path, a
         cancellation of the caller included.
         """
+        # Race the connect against a stop request.
         connecting = asyncio.ensure_future(self._connect())
         stopping = asyncio.ensure_future(self._stop.wait())
         handed_over = False
         try:
             await asyncio.wait({connecting, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            # A stop request wins a tie. A channel that opened at the same moment is closed below.
             if stopping.done():
                 return None
             handed_over = True
             return connecting.result()
+        # Leave no task running, and close a channel that was not handed over.
         finally:
             stopping.cancel()
             connecting.cancel()  # does nothing once the connection is open
@@ -164,19 +192,29 @@ class PlayerRuntime:
                 await _close_if_opened(connecting)  # it opened at the same moment: let go of it
 
     async def _serve(self, channel: ControlChannel, participant: MeshParticipant) -> int:
+        """Introduce the Player, then serve the session until it ends, and return the exit code.
+
+        Control messages go to the participant. A stop request, an ``error`` from the Cloud Service
+        or a closed connection ends it early.
+        """
+        # The introduction names the session, proves it with the one time token, and announces this
+        # Player's key.
         hello = PlayerHello(
             session_id=self._config.session_id,
             token=self._config.token,
             public_key=self._identity.public_key,
         )
+        # One waiter for the stop request, shared by every receive below.
         stopping = asyncio.ensure_future(self._stop.wait())
         try:
             await channel.send(hello)
+            # ``_on_end`` sets the end reason, which ends the loop once the session is over.
             while self._end_reason is None:
                 message = await self._receive_or_stop(channel, stopping)
                 if message is None:
                     self._logger.info("stop requested, leaving the session")
                     return EXIT_OK
+                # An error from the Cloud Service, such as a refused token, is final.
                 if isinstance(message, Error):
                     self._logger.error("cloud service error %s: %s", message.code, message.message)
                     return EXIT_REJECTED
@@ -184,9 +222,11 @@ class PlayerRuntime:
                 # started always runs to its end.
                 if not await participant.handle(message):
                     self._logger.debug("ignored unexpected %s", message.TYPE)
+        # The control connection closed before the session ended.
         except ChannelClosed as exc:
             self._logger.warning("control connection lost: %s", exc)
             return EXIT_CONTROL_LOST
+        # Cancel the stop request's waiter, so no task outlives this call.
         finally:
             stopping.cancel()
             await asyncio.gather(stopping, return_exceptions=True)
@@ -197,12 +237,14 @@ class PlayerRuntime:
     ) -> Message | None:
         """Return the next control message, or None once a stop was requested."""
         while True:
+            # Race the next message against the stop request.
             receiving = asyncio.ensure_future(channel.receive())
             try:
                 await asyncio.wait({receiving, stopping}, return_when=asyncio.FIRST_COMPLETED)
                 if stopping.done():  # a stop request wins over a message that is ready too
                     return None
                 return receiving.result()
+            # Skip a malformed message and wait for the next one.
             except ProtocolError as exc:
                 self._logger.warning("ignored a malformed control message: %s", exc)
             finally:
@@ -210,13 +252,24 @@ class PlayerRuntime:
                 await asyncio.gather(receiving, return_exceptions=True)
 
     def _configure(self, session: MeshSession, offer: SessionOffer) -> None:
+        """Answer every sensor sample: the participant's ``configure`` hook.
+
+        Each status reports how many samples were processed.
+        """
+
         async def on_sensor(message: MeshMessage) -> None:
+            """Pass one sensor message to ``_on_sensor``, with the session it arrived in."""
             await self._on_sensor(session, message)
 
         session.on(Topic.SENSOR, on_sensor)
         session.set_status_provider(lambda: {"processed": self.processed})
 
     async def _on_sensor(self, session: MeshSession, message: MeshMessage) -> None:
+        """Classify one sample and publish the result on the ``processed`` topic.
+
+        ``ref`` carries the sample's sequence number. A result too large to send is skipped with a
+        warning.
+        """
         result = process(message.payload, self._config.thresholds)
         # ``ref`` names the sample this result answers, so a receiver can pair the two
         # without synchronized clocks (docs/DESIGN.md section 6.3).
@@ -228,4 +281,8 @@ class PlayerRuntime:
         self.processed += 1
 
     def _on_end(self, reason: str, detail: str) -> None:
+        """Record why the session ended: the participant's ``on_end`` hook.
+
+        ``_serve`` ends its loop once the reason is set.
+        """
         self._end_reason = reason

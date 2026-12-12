@@ -67,15 +67,22 @@ class RobotRegistry:
         offline_retention: float,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Start with no robots.
+
+        ``heartbeat_timeout`` decides when a silent robot counts as offline, and
+        ``offline_retention`` how long an offline robot stays known.
+        """
         self._heartbeat_timeout = heartbeat_timeout
         self._offline_retention = offline_retention
         self._clock = clock
         self._robots: dict[str, RobotRecord] = {}
 
     def __len__(self) -> int:
+        """The number of known robots, offline ones included."""
         return len(self._robots)
 
     def get(self, robot_id: str) -> RobotRecord | None:
+        """The record of ``robot_id``, or None if the registry does not know it."""
         return self._robots.get(robot_id)
 
     # ------------------------------------------------------------------ registration
@@ -93,15 +100,19 @@ class RobotRegistry:
         existing = self._robots.get(robot_id)
         replaced: object | None = None
         orphaned: str | None = None
+        # A live robot with another instance id holds the id. A reconnect of the same process, or
+        # any robot once the old one is offline, takes it over.
         if existing is not None:
             if self._is_online(existing, now) and existing.instance_id != instance_id:
                 raise CloudError(
                     ErrorCode.DUPLICATE_ROBOT_ID,
                     f"robot id {robot_id!r} is already registered by a live robot",
                 )
+            # Hand the old connection and its session to the server, which closes them.
             if existing.connection is not connection:
                 replaced = existing.connection
             orphaned = existing.session_id
+        # A fresh record: online and idle, with its heartbeat clock starting now.
         record = RobotRecord(
             robot_id=robot_id,
             instance_id=instance_id,
@@ -219,12 +230,17 @@ class RobotRegistry:
         return record.online and now - record.last_heartbeat <= self._heartbeat_timeout
 
     def _owned(self, robot_id: str, connection: object) -> RobotRecord | None:
+        """The record of ``robot_id`` if ``connection`` is the one it registered on, else None."""
         record = self._robots.get(robot_id)
         if record is None or record.connection is not connection:
             return None
         return record
 
     def _mark_offline(self, record: RobotRecord) -> None:
+        """Mark the robot offline as of now and forget its connection.
+
+        The reservation is left for its session to release.
+        """
         record.online = False
         record.connection = None
         record.offline_since = self._clock()

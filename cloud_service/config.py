@@ -103,6 +103,8 @@ class CloudConfig:
     player_cloud_url: str | None = None
 
     def __post_init__(self) -> None:
+        """Raise ``ConfigError`` for any setting the service cannot run with."""
+        # Every timing must be a finite number above zero.
         for name in (
             "heartbeat_interval",
             "heartbeat_timeout",
@@ -120,17 +122,22 @@ class CloudConfig:
             "command_ttl",
         ):
             require_positive(name, getattr(self, name))
+        # Both capacity limits must be finite and above zero as well.
         for name in ("max_connections", "max_sessions"):
             require_positive(name, getattr(self, name))
+        # Check the port range. Port 0 lets the operating system pick a free port.
         if not 0 <= self.port <= 65535:
             raise ConfigError(f"port must be between 0 and 65535, got {self.port}")
+        # A timeout no longer than its interval would expire between two healthy messages.
         if self.heartbeat_timeout <= self.heartbeat_interval:
             raise ConfigError("heartbeat_timeout must be greater than heartbeat_interval")
         if self.peer_timeout <= self.status_interval:
             raise ConfigError("peer_timeout must be greater than status_interval")
+        # TLS needs both files, or neither.
         if bool(self.tls_cert) != bool(self.tls_key):
             raise ConfigError("TLS needs both a certificate and a key")
         self._check_authentication()
+        # A listener that other machines can reach needs TLS, unless ``allow_insecure`` is set.
         if not is_loopback(self.host) and not self.tls_enabled and not self.allow_insecure:
             raise ConfigError(
                 f"refusing to listen on {self.host or 'all interfaces'} without TLS: "
@@ -168,6 +175,8 @@ class CloudConfig:
 
     def _check_authentication(self) -> None:
         """Authentication is on unless the operator asked for dev mode on this machine only."""
+        # Dev mode turns authentication off, so it refuses a secret and any listener that other
+        # machines can reach.
         if self.dev:
             if self.auth_secret:
                 raise ConfigError(
@@ -178,6 +187,7 @@ class CloudConfig:
                     "--dev runs without authentication and only listens on a loopback "
                     f"address, got {self.host or 'all interfaces'}: set {SECRET_ENV}"
                 )
+        # Otherwise a secret is required, and it must be long enough to resist guessing.
         elif not self.auth_secret:
             raise ConfigError(
                 f"no auth secret: set {SECRET_ENV}, or pass --dev to run without authentication"
@@ -191,10 +201,12 @@ class CloudConfig:
 
     @property
     def tls_enabled(self) -> bool:
+        """True when both a certificate and a key are set."""
         return bool(self.tls_cert and self.tls_key)
 
     @property
     def auth_enabled(self) -> bool:
+        """True unless dev mode (``--dev``) turned authentication off."""
         return not self.dev
 
     @property
@@ -224,6 +236,11 @@ class CloudConfig:
 
     @classmethod
     def from_args(cls, argv: Sequence[str] | None = None) -> CloudConfig:
+        """Build the configuration from ``argv`` and the ``MESH_*`` variables.
+
+        A flag wins over its variable, which wins over the default. The secret comes from
+        ``MESH_AUTH_SECRET`` only. The variables that pass to every Player are checked too.
+        """
         args = resolve_environment(build_parser().parse_args(argv))
         config = cls(auth_secret=env_str("AUTH_SECRET"), **vars(args))
         _check_player_environment()
@@ -286,6 +303,9 @@ ENVIRONMENT_ONLY = {
 
 
 def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
+    """Add the flags for the listen address, the log level and the two capacity limits."""
+    # Each default is a ``FromEnv``: the flag wins, then its ``MESH_*`` variable, then the default
+    # in ``d``.
     group = parser.add_argument_group("listen")
     group.add_argument("--host", default=FromEnv("HOST", TEXT, d.host), help="default %(default)s")
     group.add_argument(
@@ -297,6 +317,7 @@ def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
         choices=LOG_LEVELS,
         help="default %(default)s",
     )
+    # The two capacity limits. All connections together are capped at their sum.
     group.add_argument(
         "--max-connections",
         type=int,
@@ -312,9 +333,11 @@ def _add_listen_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
 
 
 def _add_security_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add ``--dev``, ``--allow-insecure`` and the TLS files. The auth secret has no flag."""
     group = parser.add_argument_group(
         "security", f"The auth secret is read from {SECRET_ENV} and has no flag."
     )
+    # Both switches also have a ``--no-`` form, which wins over a variable that turned them on.
     group.add_argument(
         "--dev",
         action=Switch,
@@ -327,6 +350,7 @@ def _add_security_arguments(parser: argparse.ArgumentParser) -> None:
         default=FromEnv("ALLOW_INSECURE", BOOLEAN, False),
         help="allow a non loopback listen address without TLS, default off",
     )
+    # A certificate and a key turn TLS on. ``--tls-ca`` only travels to the Players.
     group.add_argument("--tls-cert", default=FromEnv("TLS_CERT"), help="server certificate (PEM)")
     group.add_argument("--tls-key", default=FromEnv("TLS_KEY"), help="server private key (PEM)")
     group.add_argument(
@@ -337,7 +361,9 @@ def _add_security_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_timing_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
+    """Add a float flag, in seconds, for each timing an operator may tune."""
     group = parser.add_argument_group("timing (seconds)")
+    # Flag and ``CloudConfig`` field of each timing.
     for flag, name in (
         ("--heartbeat-interval", "heartbeat_interval"),
         ("--heartbeat-timeout", "heartbeat_timeout"),
@@ -351,11 +377,14 @@ def _add_timing_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
         ("--peer-timeout", "peer_timeout"),
         ("--command-ttl", "command_ttl"),
     ):
+        # An absent flag reads ``MESH_`` plus the field name in capitals.
         default = FromEnv(name.upper(), NUMBER, getattr(d, name))
         group.add_argument(flag, type=float, default=default, help="default %(default)s")
 
 
 def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> None:
+    """Add the flags for each Player's bind host, advertised host and dial back URL."""
+    # Every value reaches each Player through its environment.
     group = parser.add_argument_group("player processes")
     group.add_argument(
         "--player-bind-host",
@@ -368,6 +397,7 @@ def _add_player_arguments(parser: argparse.ArgumentParser, d: CloudConfig) -> No
         help="address robots and users dial to reach a Player, required with a wildcard "
         "bind host, default: the bind host",
     )
+    # ``CloudConfig`` checks the URL, so a bad one stops the service at startup.
     group.add_argument(
         "--player-cloud-url",
         default=FromEnv("PLAYER_CLOUD_URL", CLOUD_URL),
