@@ -89,6 +89,30 @@ async def test_a_close_remembers_whether_it_left_a_stop_unconfirmed(moving: bool
         await harness.close()
 
 
+async def test_an_unconfirmed_stop_outlives_an_interrupted_disconnect() -> None:
+    # Ctrl+C at that moment: close() then finds no session to learn the outcome from.
+    harness = MemberHarness(Role.USER, command_ttl=0.3)
+    client, cloud, hello = await _start_client(
+        harness, _fast_config(stop_confirm_timeout=UNCONFIRMED)
+    )
+    try:
+        hs, session = await _connect_session(harness, client, cloud, hello.public_key)
+        await _moving_and_deaf(hs, session)
+        disconnecting = asyncio.create_task(client.disconnect())
+        await cloud.expect(DisconnectRobot, timeout=PATIENT)
+        await cloud.send(SessionClosed(session_id=hs.session_id, reason="user_requested"))
+        await eventually(lambda: client.session is None, what="the end of the session")
+        disconnecting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await disconnecting
+        await client.close()
+        assert client.stop_unconfirmed
+        await hs.close()
+    finally:
+        await client.close()
+        await harness.close()
+
+
 @pytest.mark.parametrize("first", ["push", "answer"])
 @pytest.mark.parametrize("leave", ["disconnect", "close"])
 async def test_a_session_the_cloud_service_ended_before_it_read_the_disconnect_is_over(

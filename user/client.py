@@ -321,6 +321,10 @@ class UserClient:
         stopped = True
         if session.stop_owed or session.last_seen_moving:
             stopped = await session.stop()
+        if not stopped:
+            # Noted at once: the end of the session below clears ``_session``, and a Ctrl+C
+            # during it would leave ``close`` nothing to learn the outcome from.
+            self._stop_unconfirmed = True
         if self._session is not session:
             return stopped and not session.stop_owed
         try:

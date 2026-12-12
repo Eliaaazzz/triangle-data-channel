@@ -26,6 +26,7 @@ from common.teleop import (
     MOTION_COMMANDS,
     REJECT_INVALID_COMMAND,
     STATE_IDLE,
+    STATE_OFFLINE,
     STOP,
     Command,
     CommandError,
@@ -118,7 +119,9 @@ class UserSession:
 
         self._intent: Command | None = None
         self._intent_id = 0
-        self._intent_seqs: set[int] = set()
+        # The number of the first command of the intent. The intent's commands, the first and
+        # its renewals, have this number or a higher one, and no other command does.
+        self._intent_floor = 0
         self._renewal_task: asyncio.Task[Any] | None = None
         self._tasks = TaskSet(self._logger)
         self._release = Teardown(self._tasks.close, name=f"user-session-close-{mesh.session_id}")
@@ -244,19 +247,21 @@ class UserSession:
         self._clear_intent()
         intent_id = self._intent_id
         self._intent = command
+        # Set before the publish: the robot's answer can come back before the publish returns.
+        self._intent_floor = self._mesh.last_sequence(Topic.COMMAND) + 1
 
         try:
-            seq = await self._publish_motion(payload)
+            await self._publish_motion(payload)
         except BaseException:
             # This request is over, so there is no motion to renew or to report.
             if self._intent_id == intent_id:
                 self._clear_intent()
             raise
         if self._intent_id != intent_id or self._closed:
-            # A stop, a later drive, a safety stop of the robot or the end of the session
-            # came while the command was on its way. The caller must not take it for motion.
+            # A stop, a later drive, a safety stop or a rejection by the robot, or the end of
+            # the session came while the command was on its way. The caller must not take it
+            # for motion.
             raise SessionNotReady("the motion was cancelled while its command was on the way")
-        self._intent_seqs.add(seq)
         self._renewal_task = self._tasks.spawn(
             self._renew_loop(intent_id, payload),
             name=f"renew-{self.session_id}",
@@ -324,7 +329,9 @@ class UserSession:
         if message.sender is not Role.ROBOT:
             return
         status = RobotStatus.from_payload(message.payload)
-        if status is None:
+        if status is None or status.state == STATE_OFFLINE:
+            # A goodbye has its own state, offline, in place of the robot's. It tells nothing
+            # about the wheels, and the loss of the robot has already cleared what it said.
             return
         self._robot = status
         self._last_seen_moving = status.moving
@@ -358,7 +365,7 @@ class UserSession:
         if (
             status.event == EVENT_COMMAND_REJECTED
             and status.command_seq is not None
-            and status.command_seq in self._intent_seqs
+            and self._intent_floor <= status.command_seq <= self._mesh.last_sequence(Topic.COMMAND)
         ):
             self._cancel_intent(
                 CANCEL_COMMAND_REJECTED,
@@ -457,17 +464,14 @@ class UserSession:
             if self._closed or self._intent_id != intent_id or self._intent is None:
                 return
             try:
-                seq = await self._publish_motion(payload)
+                await self._publish_motion(payload)
             except MeshError as exc:
                 self._logger.debug("motion renewal stopped: %s", exc)
                 return
-            if self._intent_id == intent_id:
-                self._intent_seqs.add(seq)
 
     def _clear_intent(self) -> None:
         self._intent_id += 1
         self._intent = None
-        self._intent_seqs.clear()
         task, self._renewal_task = self._renewal_task, None
         if task is not None and not task.done():
             task.cancel()

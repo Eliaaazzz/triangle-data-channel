@@ -15,7 +15,15 @@ import pytest
 from common.mesh import MeshMessage
 from common.pubsub.base import MessageHandler, NodeIdentity, PubSubNode, Transport
 from common.pubsub.memory import MemoryNetwork
-from common.teleop import EVENT_COMMAND_EXECUTED, STATE_OFFLINE, STOP
+from common.teleop import (
+    EVENT_COMMAND_EXECUTED,
+    EVENT_COMMAND_REJECTED,
+    FAULT_STOP_FAILED,
+    REJECT_INVALID_COMMAND,
+    STATE_OFFLINE,
+    STOP,
+    robot_status_fields,
+)
 from common.topics import Role, Topic
 from tests.helpers import Trio, eventually, start_trio
 from tests.unit.test_user_cli import _RecordingConsole
@@ -31,13 +39,17 @@ class _Outbox(Transport):
 
     ``hold`` counts the motion commands from 1 and names the one to hold until ``release``
     is set. With ``lose_cancellation`` a cancelled hold sends its command all the same, as a
-    send inside ``asyncio.wait_for`` can before Python 3.12.
+    send inside ``asyncio.wait_for`` can before Python 3.12. With ``after_sending`` the held
+    command has left: only its publish waits.
     """
 
-    def __init__(self, *, hold: int, lose_cancellation: bool = False) -> None:
+    def __init__(
+        self, *, hold: int, lose_cancellation: bool = False, after_sending: bool = False
+    ) -> None:
         self._inner = MemoryNetwork().transport()
         self._hold = hold
         self._lose_cancellation = lose_cancellation
+        self.after_sending = after_sending
         self._motions = 0
         self.holding, self.release = asyncio.Event(), asyncio.Event()
 
@@ -80,8 +92,12 @@ class _OutboxNode(PubSubNode):
 
     async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
         async with self._order:  # one message after the other, in the order of the calls
-            await self._owner.pass_on(topic, payload)
-            await self._inner.publish(topic, header, payload)
+            if self._owner.after_sending:
+                await self._inner.publish(topic, header, payload)
+                await self._owner.pass_on(topic, payload)
+            else:
+                await self._owner.pass_on(topic, payload)
+                await self._inner.publish(topic, header, payload)
 
     async def close(self) -> None:
         await self._inner.close()
@@ -205,6 +221,54 @@ async def test_a_renewal_whose_cancellation_was_lost_ends_by_itself(end: str) ->
         assert session.stop_owed is (end != "stop")
         if end == "stop":
             assert _names(received) == ["forward", "forward", "stop"]
+    finally:
+        await _shut(trio, session)
+
+
+async def test_a_rejection_that_comes_back_before_the_publish_returns_ends_the_motion() -> None:
+    outbox = _Outbox(hold=1, after_sending=True)  # the drive's command left, its publish waits
+    trio, session, received = await _drivable(outbox)
+    robot = trio.robot
+
+    async def refuse(message: MeshMessage) -> None:
+        received.append(message)
+        await robot.publish_status(
+            event=EVENT_COMMAND_REJECTED, command_seq=message.seq, reason=REJECT_INVALID_COMMAND
+        )
+
+    robot.on(Topic.COMMAND, refuse)
+    try:
+        drive = asyncio.create_task(session.drive("forward"))
+        await asyncio.wait_for(outbox.holding.wait(), PATIENT)
+        await eventually(lambda: session.intent is None, what="the end of the motion")
+        outbox.release.set()
+        with pytest.raises(SessionNotReady, match="cancelled"):
+            await asyncio.wait_for(drive, PATIENT)
+        assert _names(received) == ["forward"]
+        assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("renew-")]
+    finally:
+        outbox.release.set()
+        await _shut(trio, session)
+
+
+async def test_a_goodbye_leaves_what_the_robot_said_about_its_wheels_in_force() -> None:
+    # A robot whose driver failed to stop leaves the session. Its goodbye says offline, and the
+    # wheels may still run as its last status said.
+    trio = await start_trio(MemoryNetwork().transport())
+    await trio.wait_ready()
+    session = UserSession(trio.user, command_ttl=TTL)
+    try:
+        moving = robot_status_fields(
+            moving=True, armed=False, epoch=2, command="forward", left=0.5, right=0.5
+        )
+        stuck = {**moving, "fault": FAULT_STOP_FAILED}
+        trio.robot.set_status_provider(lambda: stuck)
+        await trio.robot.publish_status()
+        await eventually(lambda: session.last_seen_moving, what="the moving robot")
+        await trio.robot.close()  # the goodbye: these fields, with the state offline
+        await eventually(lambda: not trio.user.peer_alive(Role.ROBOT), what="the goodbye")
+        assert session.last_seen_moving
+        assert session.robot is None  # a drive after its return waits for a new status
     finally:
         await _shut(trio, session)
 

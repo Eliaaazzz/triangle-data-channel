@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from common.errors import ErrorCode
+from common.errors import ConfigError, ErrorCode
 from common.protocol import (
     ConnectRobot,
     Disconnected,
@@ -26,6 +26,7 @@ from common.protocol import (
     SessionClosed,
     Welcome,
 )
+from common.pubsub.zmq_node import ZmqTransport
 from common.teleop import (
     EVENT_COMMAND_EXECUTED,
     EVENT_COMMAND_REJECTED,
@@ -557,6 +558,21 @@ async def test_stdin_line_source_reads_from_stream_and_stops_on_eof() -> None:
 def test_main_returns_config_error_on_bad_usage() -> None:
     assert main(["--unknown-flag"]) == EXIT_CONFIG_ERROR
     assert main(["--bind-host", "0.0.0.0", "list"]) == EXIT_CONFIG_ERROR
+
+
+def test_main_builds_the_zeromq_transport_on_the_loop_it_runs_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On Windows the transport checks that loop. Before it runs, only a guess is possible.
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def for_hosts(bind_host: str, advertise_host: str | None = None) -> ZmqTransport:
+        loops.append(asyncio.get_running_loop())
+        raise ConfigError("the test ends the run here")
+
+    monkeypatch.setattr(ZmqTransport, "for_hosts", staticmethod(for_hosts))
+    assert main(["list"]) == EXIT_CONFIG_ERROR
+    assert len(loops) == 1
 
 
 async def test_run_connect_script_without_quit_still_exits_cleanly() -> None:

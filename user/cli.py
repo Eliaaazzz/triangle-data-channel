@@ -612,20 +612,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG_ERROR
     setup_logging(args.log_level)
     interrupt_on_break()
-    try:
-        transport = ZmqTransport.for_hosts(args.bind_host, args.advertise_host)
-        connect = websocket_connector(args.cloud_url, tls_ca=args.tls_ca)
-    except ConfigError as exc:
-        console.write(f"Configuration error: {exc}")
-        return EXIT_CONFIG_ERROR
     outcome = Outcome()
     try:
-        return event_loop.run(
-            run(args, transport=transport, connect=connect, console=console, outcome=outcome)
-        )
+        return event_loop.run(_start(args, console=console, outcome=outcome))
     except KeyboardInterrupt:
         # The robot's program gives the same rule: a stop in doubt outranks the interrupt.
         if outcome.stop_unconfirmed:
             console.write(f"{STOP_UNCONFIRMED} Its motion lease ends by itself.")
             return EXIT_STOP_UNCONFIRMED
         return EXIT_INTERRUPTED
+
+
+async def _start(args: argparse.Namespace, *, console: Console, outcome: Outcome) -> int:
+    """Wire the transports on the running loop and run the command.
+
+    On Windows the ZeroMQ transport checks the event loop it will run on. Before the loop
+    runs, it could only assume asyncio's default, which needs the ``tornado`` package.
+    """
+    try:
+        transport = ZmqTransport.for_hosts(args.bind_host, args.advertise_host)
+        connect = websocket_connector(args.cloud_url, tls_ca=args.tls_ca)
+    except ConfigError as exc:
+        console.write(f"Configuration error: {exc}")
+        return EXIT_CONFIG_ERROR
+    return await run(args, transport=transport, connect=connect, console=console, outcome=outcome)
