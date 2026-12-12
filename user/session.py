@@ -52,6 +52,7 @@ CANCEL_EPOCH_CHANGED = "epoch_changed"
 CANCEL_COMMAND_REJECTED = "command_rejected"
 CANCEL_ROBOT_LOST = "robot_lost"
 CANCEL_SESSION_CLOSED = "session_closed"
+CANCEL_STATUS_STALE = "status_stale"
 
 _ROBOT_EVENTS = frozenset({EVENT_COMMAND_EXECUTED, EVENT_COMMAND_REJECTED, EVENT_SAFETY_STOP})
 
@@ -107,6 +108,10 @@ class UserSession:
         self._close_detail = ""
         self._closed_event = asyncio.Event()
         self._robot: RobotStatus | None = None
+        # When ``_robot`` arrived. Sensor data keeps the robot alive in the mesh, and only a
+        # status says what its wheels do: a status older than the peer timeout counts as none.
+        self._status_at = 0.0
+        self._status_timeout = mesh.timings.peer_timeout
         # What the last status of the robot said. Unlike ``_robot`` it survives a loss of the
         # robot: whoever ends the session must still ask a robot last seen moving to stop.
         self._last_seen_moving = False
@@ -153,7 +158,8 @@ class UserSession:
 
     @property
     def robot(self) -> RobotStatus | None:
-        return self._robot
+        """The latest status of the robot, or None if none arrived within the peer timeout."""
+        return None if self._status_stale() else self._robot
 
     @property
     def last_seen_moving(self) -> bool:
@@ -340,6 +346,7 @@ class UserSession:
             # about the wheels, and the loss of the robot has already cleared what it said.
             return
         self._robot = status
+        self._status_at = self._clock()
         self._last_seen_moving = status.moving
         if (
             status.event == EVENT_COMMAND_EXECUTED
@@ -425,6 +432,10 @@ class UserSession:
                 raise SessionNotReady(problem)
             await self._wait_status_change(remaining)
 
+    def _status_stale(self) -> bool:
+        """True if no status of the robot arrived within the peer timeout."""
+        return self._robot is None or self._clock() - self._status_at > self._status_timeout
+
     async def _wait_for_stop_or_retry(self, first: int, deadline: float) -> bool:
         next_retry = min(self._clock() + self._stop_retry_interval, deadline)
         while True:
@@ -481,6 +492,11 @@ class UserSession:
             # cancellation was lost. A lost robot clears the intent (``_on_peer_lost``), so
             # the same check covers that loss.
             if self._closed or self._intent_id != intent_id or self._intent is None:
+                return
+            if self._status_stale():
+                # Sensor data may still arrive, and yet nothing says what the wheels do. As
+                # after a loss of the robot, the renewals end, and the lease stops the wheels.
+                self._cancel_intent(CANCEL_STATUS_STALE)
                 return
             try:
                 await self._publish_motion(payload)

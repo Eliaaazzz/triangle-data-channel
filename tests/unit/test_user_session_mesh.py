@@ -8,7 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Collection
+import time
+from collections.abc import Callable, Collection
 
 import pytest
 
@@ -29,7 +30,13 @@ from tests.helpers import Trio, eventually, start_trio
 from tests.unit.test_user_cli import _RecordingConsole
 from tests.unit.test_user_session import PATIENT, _RobotState
 from user.cli import CommandInterpreter, stop_unconfirmed_text
-from user.session import SessionNotReady, UserSession
+from user.session import (
+    CANCEL_STATUS_STALE,
+    EVENT_MOTION_CANCELLED,
+    SessionEvent,
+    SessionNotReady,
+    UserSession,
+)
 
 TTL = 0.3
 
@@ -103,8 +110,49 @@ class _OutboxNode(PubSubNode):
         await self._inner.close()
 
 
+class _RobotStatusFilter(Transport):
+    """Wraps a transport. While ``passing`` is False, the robot's status messages are lost.
+
+    Its other messages still arrive, so the robot stays alive in the mesh of every peer.
+    """
+
+    def __init__(self) -> None:
+        self._inner = MemoryNetwork().transport()
+        self.passing = True
+
+    def new_identity(self) -> NodeIdentity:
+        return self._inner.new_identity()
+
+    def create_node(self, identity: NodeIdentity) -> PubSubNode:
+        return _RobotStatusFilterNode(self._inner.create_node(identity), self)
+
+
+class _RobotStatusFilterNode(PubSubNode):
+    def __init__(self, inner: PubSubNode, owner: _RobotStatusFilter) -> None:
+        self._inner = inner
+        self._owner = owner
+
+    async def start(self, *, authorized_keys: Collection[str], on_message: MessageHandler) -> str:
+        return await self._inner.start(authorized_keys=authorized_keys, on_message=on_message)
+
+    async def connect(
+        self, *, peer_id: str, endpoint: str, public_key: str, topics: Collection[str]
+    ) -> None:
+        await self._inner.connect(
+            peer_id=peer_id, endpoint=endpoint, public_key=public_key, topics=topics
+        )
+
+    async def publish(self, topic: str, header: bytes, payload: bytes) -> None:
+        robot_status = topic.endswith("/status") and json.loads(header)["sender"] == "robot"
+        if self._owner.passing or not robot_status:
+            await self._inner.publish(topic, header, payload)
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
 async def _drivable(
-    transport: Transport | None = None,
+    transport: Transport | None = None, *, clock: Callable[[], float] = time.monotonic
 ) -> tuple[Trio, UserSession, list[MeshMessage]]:
     """An active session, an armed robot that confirms every stop, and the commands it got."""
     trio = await start_trio(transport or MemoryNetwork().transport())
@@ -115,6 +163,7 @@ async def _drivable(
         arm_wait_timeout=PATIENT,
         stop_retry_interval=PATIENT,
         stop_confirm_timeout=PATIENT,
+        clock=clock,
     )
     session.mark_active()
     received: list[MeshMessage] = []
@@ -144,6 +193,39 @@ def _renewals(session: UserSession) -> asyncio.Task[object]:
 
 def _names(received: list[MeshMessage]) -> list[str]:
     return [message.payload["command"] for message in received]
+
+
+async def test_a_status_that_stops_while_the_robot_stays_alive_ends_the_renewals() -> None:
+    """Sensor data keeps the robot alive in the mesh. Only a status says what the wheels do."""
+    network = _RobotStatusFilter()
+    now = 0.0
+    trio, session, received = await _drivable(network, clock=lambda: now)
+    events: list[SessionEvent] = []
+    session.add_listener(events.append)
+    readings: list[MeshMessage] = []
+    session.on_data(Topic.SENSOR, readings.append)
+    try:
+        await session.drive("forward")
+        await eventually(lambda: len(received) >= 2, what="a renewal")
+        network.passing = False
+        await trio.robot.publish(Topic.SENSOR, {"state": 25.5})
+        # One queue carries all messages of the robot: the statuses sent before are in.
+        await eventually(lambda: readings != [], what="the reading")
+        now += trio.user.timings.peer_timeout + 1
+        assert session.robot is None
+        assert trio.user.peer_alive(Role.ROBOT)
+        await eventually(lambda: session.intent is None, what="the end of the renewals")
+        cancelled = [e.reason for e in events if e.kind == EVENT_MOTION_CANCELLED]
+        assert cancelled == [CANCEL_STATUS_STALE]
+        sent = len(received)
+        await asyncio.sleep(TTL)  # three renewal intervals
+        assert len(received) == sent
+        assert session.stop_owed  # the lease stops the wheels, and a stop is still due
+
+        network.passing = True
+        await eventually(lambda: session.robot is not None, what="the next status")
+    finally:
+        await _shut(trio, session)
 
 
 async def test_a_drive_on_a_session_whose_mesh_stopped_fails_and_owes_no_stop() -> None:
